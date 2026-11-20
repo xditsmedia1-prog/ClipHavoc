@@ -1,0 +1,41 @@
+{
+  "name": "reach_zero_logo",
+  "description": "Reach campaign compliance preset with zero watermarks or badges, clean Frame 0, and cyan creator hook tag.",
+  "typography": {
+    "fontFamily": "Montserrat, sans-serif",
+    "baseFontSize": 82,
+    "screamFontSize": 90,
+    "activeWordColor": "#FFE600",
+    "inactiveWordColor": "#FFFFFF",
+    "screamColor": "#39FF14",
+    "screamFontItalic": true,
+    "profanityColor": "#FF3333",
+    "strokeWidth": 3,
+    "bounceOnActive": true,
+    "activeWordGlow": "0 0 20px rgba(255, 235, 59, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
+    "screamGlow": "0 0 28px #39FF14, 0 0 45px #FFE600, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
+    "profanityGlow": "0 0 24px #FF0000, 0 0 44px rgba(255, 0, 0, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
+    "normalGlow": "0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000"
+  },
+  "layout": {
+    "splitRatio": "50/50",
+    "seamColor": "#FFFFFF",
+    "seamGlow": "0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)",
+    "seamThickness": 4,
+    "captionY": 960,
+    "narratorTagY": 850,
+    "narratorTagColor": "#00F0FF"
+  },
+  "branding": {
+    "gameBadge": "",
+    "gameBadgeColor": "",
+    "watermark": "",
+    "hideLogos": true
+  },
+  "pacing": {
+    "trimDeadAir": true,
+    "sfxIntensity": "medium",
+    "maxSfxCues": 4,
+    "climaxFreezeEmoji": "💀"
+  }
+}

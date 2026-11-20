@@ -37,6 +37,7 @@ remotion/node_modules/
 remotion/dist/
 remotion/.cache/
 remotion/public/job/
+remotion/public/sfx/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
@@ -49,12 +50,14 @@ _archive/
 *.avi
 *.mov
 *.webm
-*.ts
+*.m2ts
 *.m3u8
+!remotion/**/*.ts
+!remotion/**/*.tsx
 
 # Keep essential starter sound assets in assets/
-!assets/sfx/*.wav
-!assets/bgm/*.wav
+!assets/sfx/**
+!assets/bgm/**
 
 # IDE & OS junk
 .DS_Store

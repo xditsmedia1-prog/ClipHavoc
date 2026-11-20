@@ -1,0 +1,118 @@
+import { z } from 'zod';
+
+export const WordSchema = z.object({
+  text: z.string(),
+  start: z.number(),
+  end: z.number(),
+  style: z.enum(['normal', 'scream', 'profanity']).default('normal'),
+});
+
+export const NarratorTagSchema = z.object({
+  text: z.string(),
+  start: z.number(),
+  end: z.number(),
+});
+
+export const ImpactSchema = z.object({
+  time: z.number(),
+  type: z.enum(['flash_cut', 'scream_zoom', 'micro_shake']),
+});
+
+export const SfxCueSchema = z.object({
+  time: z.number(),
+  sfxFile: z.string(),
+  role: z.enum(['impact', 'riser', 'whoosh', 'comedy']).default('impact'),
+  volume: z.number().default(0.85),
+  reason: z.string().optional().default(''),
+});
+
+export const ClimaxFreezeSchema = z.object({
+  enabled: z.boolean().default(false),
+  startTime: z.number().default(0),
+  emoji: z.string().default('😂'),
+});
+
+export const CropSchema = z.object({
+  xPct: z.number(),
+  yPct: z.number(),
+  wPct: z.number(),
+  hPct: z.number(),
+});
+
+export const TypographyConfigSchema = z.object({
+  fontFamily: z.string().default("'Montserrat', sans-serif"),
+  baseFontSize: z.number().default(82),
+  screamFontSize: z.number().default(90),
+  activeWordColor: z.string().default('#FFFFFF'),
+  inactiveWordColor: z.string().default('#FFFFFF'),
+  screamColor: z.string().default('#39FF14'),
+  screamFontItalic: z.boolean().default(true),
+  profanityColor: z.string().default('#FF3333'),
+  strokeWidth: z.number().default(3),
+  bounceOnActive: z.boolean().default(true),
+  activeWordGlow: z.string().default('0 0 20px rgba(255, 235, 59, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000'),
+  screamGlow: z.string().default('0 0 28px #39FF14, 0 0 45px #FFE600, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000'),
+  profanityGlow: z.string().default('0 0 24px #FF0000, 0 0 44px rgba(255, 0, 0, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000'),
+  normalGlow: z.string().default('0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000'),
+});
+
+export const LayoutConfigSchema = z.object({
+  splitRatio: z.string().default('50/50'),
+  seamColor: z.string().default('#FFFFFF'),
+  seamGlow: z.string().default('0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)'),
+  seamThickness: z.number().default(4),
+  captionY: z.number().default(960),
+  narratorTagY: z.number().default(850),
+  narratorTagColor: z.string().default('#00F0FF'),
+});
+
+export const BrandingConfigSchema = z.object({
+  gameBadge: z.string().default('GTA 6'),
+  gameBadgeColor: z.string().default('#FF66C4'),
+  watermark: z.string().default('CLIPHAVOC'),
+  hideLogos: z.boolean().default(false),
+});
+
+export const PacingConfigSchema = z.object({
+  trimDeadAir: z.boolean().default(true),
+  sfxIntensity: z.string().default('high'),
+  maxSfxCues: z.number().default(5),
+  climaxFreezeEmoji: z.string().default('💀'),
+});
+
+export const StyleConfigSchema = z.object({
+  name: z.string().default('gaming_hype'),
+  description: z.string().optional().default(''),
+  typography: TypographyConfigSchema.optional(),
+  layout: LayoutConfigSchema.optional(),
+  branding: BrandingConfigSchema.optional(),
+  pacing: PacingConfigSchema.optional(),
+});
+
+export const ClipManifestSchema = z.object({
+  videoSrc: z.string().default('job/source_clip.mp4'),
+  topVideoSrc: z.string().optional().default(''),
+  bottomVideoSrc: z.string().optional().default(''),
+  durationSec: z.number().default(30),
+  fps: z.number().default(60),
+  gameBadge: z.string().default('GTA 6'),
+  watermark: z.string().default('CLIPHAVOC'),
+  facecamCrop: CropSchema.default({ xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 }),
+  gameplayCrop: CropSchema.default({ xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 }),
+  words: z.array(WordSchema).default([]),
+  narratorTags: z.array(NarratorTagSchema).default([]),
+  impacts: z.array(ImpactSchema).default([]),
+  sfxCues: z.array(SfxCueSchema).default([]),
+  styleConfig: StyleConfigSchema.optional(),
+  climaxFreeze: ClimaxFreezeSchema.default({ enabled: false, startTime: 0, emoji: '😂' }),
+  bgmSrc: z.string().optional().default(''),
+  bgmVolume: z.number().default(0.055),
+  campaign: z.string().default(''),
+  hideLogos: z.boolean().default(false),
+});
+
+export type ClipManifest = z.infer<typeof ClipManifestSchema>;
+export type Word = z.infer<typeof WordSchema>;
+export type Impact = z.infer<typeof ImpactSchema>;
+export type SfxCue = z.infer<typeof SfxCueSchema>;
+export type StyleConfig = z.infer<typeof StyleConfigSchema>;

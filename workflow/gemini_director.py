@@ -18,6 +18,8 @@ import sys
 import json
 import re
 import time
+import subprocess
+import copy
 import concurrent.futures
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -28,7 +30,8 @@ if _REPO_ROOT not in sys.path:
 import dotenv
 dotenv.load_dotenv(os.path.join(_REPO_ROOT, ".env"))
 
-from workflow.media_utils import mask_profanity, devanagari_to_hinglish
+from workflow.media_utils import FFMPEG_BIN, mask_profanity, devanagari_to_hinglish
+from workflow.sfx_scanner import scan_sfx_catalog
 
 # Try importing google-genai SDK
 try:
@@ -38,7 +41,7 @@ try:
 except ImportError:
     _GENAI_AVAILABLE = False
 
-# Strict model priority chain: gemini-3.8-flash first, followed by active models
+# Strict model priority chain: active free-tier Flash models
 MODEL_PRIORITY_CHAIN = [
     "gemini-3.8-flash",
     "gemini-3.5-flash",
@@ -296,8 +299,128 @@ def _heuristic_story_arcs(
     }]
 
 
+def extract_clip_audio_mp3(video_path: str, output_mp3: str) -> str:
+    """Extract a lightweight 64kbps mono MP3 for multimodal Gemini listening."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_mp3)), exist_ok=True)
+    cmd = [
+        FFMPEG_BIN, "-y",
+        "-i", video_path,
+        "-vn",
+        "-ac", "1",
+        "-ar", "24000",
+        "-b:a", "64k",
+        output_mp3
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return output_mp3
+
+
+def deep_merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively deep merge override dictionary onto base dictionary."""
+    merged = copy.deepcopy(base)
+    for k, v in override.items():
+        if k in merged and isinstance(merged[k], dict) and isinstance(v, dict):
+            merged[k] = deep_merge_dict(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def apply_style_prompt_override(
+    base_preset: Dict[str, Any],
+    style_prompt: str,
+    no_ai: bool = False
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Applies natural language style adjustments on top of a base preset.
+    Queries Gemini for structured JSON diff, or falls back to robust heuristic overrides.
+    Returns (merged_preset, diff).
+    """
+    if not style_prompt or not style_prompt.strip():
+        return base_preset, {}
+
+    prompt_clean = style_prompt.strip()
+
+    if is_ai_enabled(no_ai):
+        client = get_gemini_client()
+        if client:
+            system_inst = (
+                "You are an elite video styling director for high-converting 9:16 Shorts. "
+                "Your task is to translate a user's natural language style prompt into a clean JSON diff "
+                "that overrides specific visual, typography, branding, or pacing properties of a base preset. "
+                "RULES:\n"
+                "1. Return ONLY keys that need to change. Do NOT repeat unchanged keys.\n"
+                "2. Valid top-level sections: 'typography', 'layout', 'branding', 'pacing'.\n"
+                "3. Ensure all color values are valid hex codes (e.g., '#FFE600', '#FF3333').\n"
+                "4. Font sizes must be numbers. Stroke widths must be numbers.\n"
+                "5. If user mentions 'bigger', increase baseFontSize by 6-10. If 'smaller', decrease by 6-10.\n"
+                "6. If user mentions 'no glow' or 'subtle glow', update activeWordGlow and normalGlow with subtle shadows."
+            )
+            content_prompt = f"""BASE PRESET:
+{json.dumps(base_preset, indent=2)}
+
+USER STYLE PROMPT:
+"{prompt_clean}"
+
+Return a JSON object containing ONLY the partial keys to update in the preset."""
+            try:
+                print(f"[gemini_director:style] Translating style prompt '{prompt_clean}' to JSON diff via Gemini...")
+                diff = _generate_json_with_fallback(client, content_prompt, system_instruction=system_inst)
+                diff.pop("_model_used", None)
+                if isinstance(diff, dict) and diff:
+                    merged = deep_merge_dict(base_preset, diff)
+                    print(f"[gemini_director:style] Applied Gemini style diff: {json.dumps(diff, indent=2)}")
+                    return merged, diff
+            except Exception as e:
+                print(f"[gemini_director:style:warning] Failed to generate AI style diff: {e}. Using heuristic fallback.")
+
+    # Heuristic fallback for style prompt
+    diff: Dict[str, Any] = {"typography": {}, "branding": {}, "pacing": {}, "layout": {}}
+    p_lower = prompt_clean.lower()
+
+    if "bigger" in p_lower or "large" in p_lower:
+        cur_base = base_preset.get("typography", {}).get("baseFontSize", 82)
+        diff["typography"]["baseFontSize"] = cur_base + 8
+        diff["typography"]["screamFontSize"] = cur_base + 16
+    elif "smaller" in p_lower or "tiny" in p_lower:
+        cur_base = base_preset.get("typography", {}).get("baseFontSize", 82)
+        diff["typography"]["baseFontSize"] = max(50, cur_base - 8)
+        diff["typography"]["screamFontSize"] = max(58, cur_base)
+
+    if "yellow" in p_lower:
+        diff["typography"]["activeWordColor"] = "#FFE600"
+        diff["typography"]["activeWordGlow"] = (
+            "0 0 24px #FFE600, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000"
+        )
+    elif "white" in p_lower:
+        diff["typography"]["activeWordColor"] = "#FFFFFF"
+    elif "cyan" in p_lower or "blue" in p_lower:
+        diff["typography"]["activeWordColor"] = "#00F0FF"
+
+    if "red scream" in p_lower or "red" in p_lower:
+        diff["typography"]["screamColor"] = "#FF3333"
+
+    if "no glow" in p_lower or "minimal" in p_lower:
+        diff["typography"]["activeWordGlow"] = (
+            "0 2px 8px rgba(0,0,0,0.85), -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000"
+        )
+        diff["typography"]["normalGlow"] = (
+            "0 2px 8px rgba(0,0,0,0.85), -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000"
+        )
+        diff["layout"]["seamGlow"] = "0 2px 8px rgba(0,0,0,0.5)"
+
+    if "punchy climax" in p_lower or "skull" in p_lower:
+        diff["pacing"]["climaxFreezeEmoji"] = "💀"
+        diff["pacing"]["sfxIntensity"] = "high"
+
+    clean_diff = {k: v for k, v in diff.items() if v}
+    merged = deep_merge_dict(base_preset, clean_diff)
+    print(f"[gemini_director:style] Applied heuristic style diff: {json.dumps(clean_diff, indent=2)}")
+    return merged, clean_diff
+
+
 # ---------------------------------------------------------------------------
-# 2 & 3. Single-Call AI Director for Short (Captions + Manifest + Metadata)
+# 2 & 3. Single-Call AI Director for Short (Audio Listen + SFX + Captions + Manifest)
 # ---------------------------------------------------------------------------
 
 def direct_short_ai(
@@ -308,6 +431,8 @@ def direct_short_ai(
     region: str = "intl",
     spoken_language: str = "en",
     audio_peaks: Optional[List[float]] = None,
+    clip_video_path: Optional[str] = None,
+    sfx_catalog: Optional[List[Dict[str, Any]]] = None,
     no_ai: bool = False,
     campaign: str = ""
 ) -> Dict[str, Any]:
@@ -324,13 +449,36 @@ def direct_short_ai(
     is_hindi_mode = (spoken_language == "hi" or region == "in")
     is_lacy_campaign = (campaign.lower() == "lacy" or streamer_name.lower() == "lacy")
 
+    # 1. Resolve available SFX catalog
+    if not sfx_catalog:
+        sfx_catalog = scan_sfx_catalog()
+    catalog_lines = [f"- {item['rel_path']} (role: {item['role']})" for item in sfx_catalog]
+    catalog_str = "\n".join(catalog_lines)
+
     if not is_ai_enabled(no_ai) or not words_data:
         print("[gemini_director] AI disabled or API key missing; applying heuristic caption polish and manifest fields.")
-        return _heuristic_director_result(words_data, clip_duration, streamer_name, game, is_hindi_mode, campaign=campaign)
+        return _heuristic_director_result(words_data, clip_duration, streamer_name, game, is_hindi_mode, campaign=campaign, sfx_catalog=sfx_catalog)
 
     client = get_gemini_client()
     if not client:
-        return _heuristic_director_result(words_data, clip_duration, streamer_name, game, is_hindi_mode, campaign=campaign)
+        return _heuristic_director_result(words_data, clip_duration, streamer_name, game, is_hindi_mode, campaign=campaign, sfx_catalog=sfx_catalog)
+
+    # 2. Extract 64kbps mono MP3 for multimodal Gemini listening if video path provided
+    audio_part = None
+    temp_mp3 = None
+    if clip_video_path and os.path.isfile(clip_video_path):
+        try:
+            temp_dir = os.path.join(_REPO_ROOT, "output", "_temp")
+            os.makedirs(temp_dir, exist_ok=True)
+            temp_mp3 = os.path.join(temp_dir, f"gemini_listen_{int(time.time() * 1000)}.mp3")
+            extract_clip_audio_mp3(clip_video_path, temp_mp3)
+            with open(temp_mp3, "rb") as f:
+                audio_bytes = f.read()
+            if audio_bytes and _GENAI_AVAILABLE:
+                audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/mp3")
+                print(f"[gemini_director:audio] Extracted and attached {len(audio_bytes)/1024:.1f}KB mono MP3 for multimodal listening.")
+        except Exception as e:
+            print(f"[gemini_director:audio:warning] Failed to prepare audio for multimodal listening: {e}")
 
     # Build indexed words list for strict 1-to-1 mapping
     indexed_words = []
@@ -356,26 +504,31 @@ def direct_short_ai(
 
     system_inst = (
         "You are an After Effects & Remotion master director creating ultra-viral 9:16 gaming Shorts. "
-        "Your task is to analyze the indexed transcript of a short video and return a single, structured JSON payload. "
+        "Your task is to analyze the audio track and indexed transcript of a short video and return a single, structured JSON payload. "
         "\nCRITICAL RULES:\n"
-        "1. CAPTION POLISH (STRICT 1-TO-1): "
-        "   - Fix obvious Whisper ASR errors (e.g. 'core' -> 'CAR', 'six' -> '6', phonetic transcription glitches). "
-        "   - If Hindi/Indian streamer, convert any Devanagari or awkward transliteration into clean, readable Romanized Hinglish. "
-        "   - Return replacements ONLY in 'caption_fixes' keyed strictly by stringified integer index: { \"<idx>\": \"<CORRECTED_WORD>\" }. "
-        "   - NEVER merge, split, delete, or shift word indices or timestamps. "
+        "1. AUDIO-DRIVEN SFX CUES (LISTEN CAREFULLY):\n"
+        "   - Listen to the streamer's actual vocal inflection, screams, sudden gasps, laughter, jumpscares, and comedic timing.\n"
+        "   - Select 3 to 5 SFX cues from the provided SFX CATALOG to accent real high-energy moments or punchlines.\n"
+        "   - Return under 'sfxCues': [ { 'approxTime': <seconds>, 'sfxFile': '<exact filename from catalog>', 'role': 'impact|riser|whoosh|comedy', 'volume': 0.85, 'reason': '<brief note>' } ].\n"
+        "   - ENFORCE RESTRAINT: Max 3-5 SFX cues total per short. Minimum 4.5s spacing between major impacts. NEVER place on Frame 0 (approxTime must be >= 1.0s).\n"
+        "2. CAPTION POLISH (STRICT 1-TO-1):\n"
+        "   - Fix obvious Whisper ASR errors (e.g. 'core' -> 'CAR', 'six' -> '6', phonetic transcription glitches).\n"
+        "   - If Hindi/Indian streamer, convert any Devanagari or awkward transliteration into clean, readable Romanized Hinglish.\n"
+        "   - Return replacements ONLY in 'caption_fixes' keyed strictly by stringified integer index: { \"<idx>\": \"<CORRECTED_WORD>\" }.\n"
+        "   - NEVER merge, split, delete, or shift word indices or timestamps.\n"
         "   - INSTAGRAM-SAFE ASTERISK MASKING: All explicit English or Hindi profanity MUST be masked with asterisks "
-        "     (e.g. FU**KING, F**K, SH*T, AS*, B*TCH, BH*NCHOD, M*DA*CHOD, CH*TIYA, G*ND, L*UDA). "
-        "2. NARRATOR TAGS (PLOT-TWIST CALLOUTS): "
-        "   - Return 1 to 2 short punchy ALL-CAPS plot-twist callouts wrapped in asterisks (e.g. '*LACY VS GTA 6 ALLIGATOR*', '*HE WAS NOT READY*'). "
-        "   - Must have accurate 'start' and 'end' timestamps within the clip duration. "
-        "3. SCREAM WORDS: "
-        "   - 'screamWordIndices': array of word integer indices where the streamer screams, yells, or delivers intense vocal energy. "
-        "4. SMART CLIMAX FREEZE: "
-        "   - 'climaxFreeze': { 'enabled': true, 'startTime': <timestamp of funniest punchline/scream payoff reaction>, 'emoji': '<single emoji: 😂, 💀, 😭, or 🤯>' }. "
-        "   - Must freeze at the true reaction punchline/scream, never on dead air or silence. "
-        "5. METADATA: "
-        "   - 'title': Viral high-CTR title (max 65 chars) ending with '#Shorts'. "
-        "   - 'description': Engaging positive 1-line description inviting comments. "
+        "     (e.g. FU**KING, F**K, SH*T, AS*, B*TCH, BH*NCHOD, M*DA*CHOD, CH*TIYA, G*ND, L*UDA).\n"
+        "3. NARRATOR TAGS (PLOT-TWIST CALLOUTS):\n"
+        "   - Return 1 to 2 short punchy ALL-CAPS plot-twist callouts wrapped in asterisks (e.g. '*LACY VS GTA 6 ALLIGATOR*', '*HE WAS NOT READY*').\n"
+        "   - Must have accurate 'start' and 'end' timestamps within the clip duration.\n"
+        "4. SCREAM WORDS:\n"
+        "   - 'screamWordIndices': array of word integer indices where the streamer screams, yells, or delivers intense vocal energy.\n"
+        "5. SMART CLIMAX FREEZE:\n"
+        "   - 'climaxFreeze': { 'enabled': true, 'startTime': <timestamp of funniest punchline/scream payoff reaction>, 'emoji': '<single emoji: 😂, 💀, 😭, or 🤯>' }.\n"
+        "   - Must freeze at the true reaction punchline/scream, never on dead air or silence.\n"
+        "6. METADATA:\n"
+        "   - 'title': Viral high-CTR title (max 65 chars) ending with '#Shorts'.\n"
+        "   - 'description': Engaging positive 1-line description inviting comments.\n"
         "   - 'hashtags': 5 clean viral hashtags."
         f"{lacy_specific_rules}"
     )
@@ -387,11 +540,23 @@ CLIP DURATION: {clip_duration:.2f} seconds
 CAMPAIGN: {campaign}
 {peaks_info}
 
+AVAILABLE SFX CATALOG:
+{catalog_str}
+
 INDEXED TRANSCRIPT:
 {json.dumps(indexed_words, indent=2)}
 
 Return a JSON object adhering exactly to this structure:
 {{
+  "sfxCues": [
+    {{
+      "approxTime": 14.2,
+      "sfxFile": "impacts/sub_boom.wav",
+      "role": "impact",
+      "volume": 0.85,
+      "reason": "Vocal scream when streamer reacts"
+    }}
+  ],
   "caption_fixes": {{
     "3": "SH*T!"
   }},
@@ -415,10 +580,64 @@ Return a JSON object adhering exactly to this structure:
   }}
 }}"""
 
+    contents = [audio_part, prompt] if audio_part else prompt
+
     try:
-        print(f"[gemini_director] Sending single-call AI director request for '{streamer_name}' ({clip_duration:.1f}s)...")
-        data = _generate_json_with_fallback(client, prompt, system_instruction=system_inst)
-        model_used = data.get("_model_used", "gemini-3.5-flash")
+        print(f"[gemini_director] Sending single-call AI director request for '{streamer_name}' ({clip_duration:.1f}s, multimodal audio: {bool(audio_part)})...")
+        data = _generate_json_with_fallback(client, contents, system_instruction=system_inst)
+        model_used = data.get("_model_used", "gemini-3.8-flash")
+
+        # Parse and sanitize sfxCues
+        raw_sfx_cues = data.get("sfxCues", [])
+        clean_sfx_cues = []
+        if isinstance(raw_sfx_cues, list):
+            for cue in raw_sfx_cues:
+                if isinstance(cue, dict) and cue.get("approxTime") is not None:
+                    try:
+                        t = float(cue["approxTime"])
+                    except (ValueError, TypeError):
+                        continue
+                    if t < 1.0 or t > clip_duration - 0.2:
+                        continue
+                    sfx_f = str(cue.get("sfxFile", "")).strip()
+                    matching_file = None
+                    if sfx_catalog:
+                        for cat_item in sfx_catalog:
+                            if sfx_f.lower() in cat_item["rel_path"].lower() or cat_item["filename"].lower() in sfx_f.lower():
+                                matching_file = cat_item["rel_path"]
+                                break
+                    if not matching_file:
+                        matching_file = sfx_catalog[0]["rel_path"] if sfx_catalog else "impacts/sub_boom.wav"
+
+                    role = str(cue.get("role", "impact")).lower()
+                    if role not in ("impact", "riser", "whoosh", "comedy"):
+                        role = "impact"
+
+                    vol = float(cue.get("volume", 0.85))
+                    vol = max(0.4, min(1.0, vol))
+
+                    clean_sfx_cues.append({
+                        "approxTime": round(t, 2),
+                        "sfxFile": matching_file,
+                        "role": role,
+                        "volume": round(vol, 2),
+                        "reason": str(cue.get("reason", "Vocal inflection"))
+                    })
+
+        # Enforce pacing restraint: max 5 cues, min 4.5s spacing between major impacts
+        clean_sfx_cues.sort(key=lambda x: x["approxTime"])
+        paced_cues = []
+        last_impact_t = -10.0
+        for c in clean_sfx_cues:
+            if c["role"] in ("impact", "comedy"):
+                if c["approxTime"] - last_impact_t >= 4.5:
+                    paced_cues.append(c)
+                    last_impact_t = c["approxTime"]
+            else:
+                paced_cues.append(c)
+            if len(paced_cues) >= 5:
+                break
+        clean_sfx_cues = paced_cues
 
         # Validate and sanitize payload
         caption_fixes = data.get("caption_fixes", {})
@@ -504,8 +723,9 @@ Return a JSON object adhering exactly to this structure:
             "hashtags": raw_hashtags
         }
 
-        print(f"[gemini_director] Gemini AI Director succeeded ({model_used}): {len(caption_fixes)} word fixes, {len(clean_narrator)} narrator tags, {len(scream_indices)} scream words.")
+        print(f"[gemini_director] Gemini AI Director succeeded ({model_used}): {len(clean_sfx_cues)} SFX cues, {len(caption_fixes)} word fixes, {len(clean_narrator)} narrator tags, {len(scream_indices)} scream words.")
         return {
+            "sfxCues": clean_sfx_cues,
             "caption_fixes": caption_fixes,
             "narratorTags": clean_narrator,
             "screamWordIndices": scream_indices,
@@ -516,7 +736,13 @@ Return a JSON object adhering exactly to this structure:
 
     except Exception as e:
         print(f"[gemini_director:warning] Gemini AI Director failed: {e}. Falling back to heuristic mode.")
-        return _heuristic_director_result(words_data, clip_duration, streamer_name, game, is_hindi_mode, campaign=campaign)
+        return _heuristic_director_result(words_data, clip_duration, streamer_name, game, is_hindi_mode, campaign=campaign, sfx_catalog=sfx_catalog)
+    finally:
+        if temp_mp3 and os.path.isfile(temp_mp3):
+            try:
+                os.remove(temp_mp3)
+            except Exception:
+                pass
 
 
 def _heuristic_director_result(
@@ -525,7 +751,8 @@ def _heuristic_director_result(
     streamer_name: str,
     game: str,
     is_hindi_mode: bool,
-    campaign: str = ""
+    campaign: str = "",
+    sfx_catalog: Optional[List[Dict[str, Any]]] = None
 ) -> Dict[str, Any]:
     """Graceful local heuristic fallback when AI is disabled or fails."""
     scream_indices = []
@@ -546,6 +773,40 @@ def _heuristic_director_result(
         upper = cleaned_text.upper()
         if "!" in upper or upper in ("BRO", "NO", "WAIT", "OMG", "LOOK", "WHAT", "AH", "YOO", "AYO"):
             scream_indices.append(i)
+
+    # Heuristic SFX cues
+    heuristic_sfx_cues = []
+    freeze_start = round(max(0.0, clip_duration - 1.4), 2)
+    if clip_duration >= 4.0 and freeze_start >= 1.0:
+        heuristic_sfx_cues.append({
+            "approxTime": freeze_start,
+            "sfxFile": "impacts/sub_boom.wav",
+            "role": "impact",
+            "volume": 0.85,
+            "reason": "Heuristic climax freeze reaction thump"
+        })
+
+    if scream_indices:
+        first_sc = scream_indices[0]
+        if first_sc < len(words_data):
+            sc_t = float(words_data[first_sc].get("start", 0.0))
+            if sc_t >= 1.0 and abs(sc_t - freeze_start) >= 4.5:
+                heuristic_sfx_cues.insert(0, {
+                    "approxTime": round(sc_t, 2),
+                    "sfxFile": "impacts/impact_boom.wav",
+                    "role": "impact",
+                    "volume": 0.85,
+                    "reason": "Heuristic vocal scream energy peak"
+                })
+
+    if clip_duration >= 3.0 and not is_lacy:
+        heuristic_sfx_cues.insert(0, {
+            "approxTime": 1.25,
+            "sfxFile": "whooshes/whoosh.wav",
+            "role": "whoosh",
+            "volume": 0.70,
+            "reason": "Opening teaser whoosh"
+        })
 
     # Heuristic title & desc
     clean_handle = streamer_name.replace(" ", "")
@@ -568,12 +829,13 @@ def _heuristic_director_result(
         narrator_tags = []
 
     return {
+        "sfxCues": heuristic_sfx_cues,
         "caption_fixes": caption_fixes,
         "narratorTags": narrator_tags,
         "screamWordIndices": scream_indices,
         "climaxFreeze": {
             "enabled": (clip_duration >= 4.0),
-            "startTime": round(max(0.0, clip_duration - 1.4), 2),
+            "startTime": freeze_start,
             "emoji": "😂"
         },
         "metadata": {

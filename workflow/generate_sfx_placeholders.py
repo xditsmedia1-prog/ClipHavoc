@@ -7,6 +7,7 @@ Creates:
 """
 
 import os
+import shutil
 import subprocess
 import sys
 
@@ -18,9 +19,14 @@ from workflow.media_utils import FFMPEG_BIN
 
 def generate_sfx(output_dir: str = r"c:\gta clip\assets\sfx") -> None:
     os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(os.path.join(output_dir, "impacts"), exist_ok=True)
+    os.makedirs(os.path.join(output_dir, "whooshes"), exist_ok=True)
+    os.makedirs(os.path.join(output_dir, "risers"), exist_ok=True)
+    os.makedirs(os.path.join(output_dir, "comedy"), exist_ok=True)
+    os.makedirs(os.path.join(output_dir, "transitions"), exist_ok=True)
 
     # 1. sub_boom.wav: deeper, punchier 80Hz -> 38Hz sine sweep + soft saturation (tanh)
-    sub_boom_path = os.path.join(output_dir, "sub_boom.wav")
+    sub_boom_path = os.path.join(output_dir, "impacts", "sub_boom.wav")
     cmd_sub_boom = [
         FFMPEG_BIN, "-y",
         "-f", "lavfi",
@@ -30,10 +36,11 @@ def generate_sfx(output_dir: str = r"c:\gta clip\assets\sfx") -> None:
         sub_boom_path
     ]
     subprocess.run(cmd_sub_boom, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.copy2(sub_boom_path, os.path.join(output_dir, "sub_boom.wav"))
     print(f"[sfx] Generated punchy sub_boom.wav -> {sub_boom_path}")
 
     # 2. whoosh.wav: filtered noise sweep
-    whoosh_path = os.path.join(output_dir, "whoosh.wav")
+    whoosh_path = os.path.join(output_dir, "whooshes", "whoosh.wav")
     cmd_whoosh = [
         FFMPEG_BIN, "-y",
         "-f", "lavfi",
@@ -43,10 +50,11 @@ def generate_sfx(output_dir: str = r"c:\gta clip\assets\sfx") -> None:
         whoosh_path
     ]
     subprocess.run(cmd_whoosh, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.copy2(whoosh_path, os.path.join(output_dir, "whoosh.wav"))
     print(f"[sfx] Generated whoosh.wav -> {whoosh_path}")
 
     # 3. riser.wav: 1.5s pitch riser
-    riser_path = os.path.join(output_dir, "riser.wav")
+    riser_path = os.path.join(output_dir, "risers", "riser.wav")
     cmd_riser = [
         FFMPEG_BIN, "-y",
         "-f", "lavfi",
@@ -56,6 +64,7 @@ def generate_sfx(output_dir: str = r"c:\gta clip\assets\sfx") -> None:
         riser_path
     ]
     subprocess.run(cmd_riser, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.copy2(riser_path, os.path.join(output_dir, "riser.wav"))
     print(f"[sfx] Generated riser.wav -> {riser_path}")
 
 if __name__ == "__main__":

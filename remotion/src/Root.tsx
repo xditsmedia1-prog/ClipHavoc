@@ -28,6 +28,7 @@ const defaultManifest: ClipManifest = {
     { time: 1.15, type: 'scream_zoom' },
     { time: 2.1, type: 'micro_shake' },
   ],
+  sfxCues: [],
   climaxFreeze: { enabled: true, startTime: 28.5, emoji: '😂' },
   bgmSrc: 'job/bgm.wav',
   bgmVolume: 0.09,

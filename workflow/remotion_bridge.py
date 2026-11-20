@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 from typing import List, Dict, Any, Optional
+import numpy as np
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
@@ -17,9 +18,11 @@ if _REPO_ROOT not in sys.path:
 from workflow.media_utils import (
     FFMPEG_BIN,
     probe_media,
+    load_audio_pcm,
     mask_profanity,
     devanagari_to_hinglish
 )
+from workflow.sfx_scanner import sync_sfx_to_remotion, scan_sfx_catalog
 
 REMOTION_DIR = os.path.join(_REPO_ROOT, "remotion")
 REMOTION_PUBLIC_DIR = os.path.join(REMOTION_DIR, "public")
@@ -31,14 +34,94 @@ def sync_assets_to_remotion():
     """Ensure essential SFX and overlay assets exist in Remotion public folder."""
     os.makedirs(REMOTION_SFX_DIR, exist_ok=True)
     os.makedirs(REMOTION_JOB_DIR, exist_ok=True)
+    sync_sfx_to_remotion()
 
-    src_sfx_dir = os.path.join(_REPO_ROOT, "assets", "sfx")
-    if os.path.isdir(src_sfx_dir):
-        for sfx_name in ["sub_boom.wav", "whoosh.wav", "riser.wav"]:
-            src_f = os.path.join(src_sfx_dir, sfx_name)
-            dst_f = os.path.join(REMOTION_SFX_DIR, sfx_name)
-            if os.path.isfile(src_f):
-                shutil.copy2(src_f, dst_f)
+
+def snap_sfx_cues_to_transients(
+    sfx_cues: List[Dict[str, Any]],
+    source_clip_path: str
+) -> List[Dict[str, Any]]:
+    """
+    Computes a high-resolution NumPy RMS energy envelope (20ms hop) from the clip's
+    audio PCM and snaps each SFX cue to the exact millisecond local transient peak.
+    - Impacts/Comedy: Snaps approxTime within a +-0.6s window to local RMS peak.
+    - Risers: Aligns file duration so the riser finishes right ON the target peak.
+    """
+    if not sfx_cues:
+        return []
+
+    try:
+        pcm = load_audio_pcm(source_clip_path, sample_rate=16000)
+    except Exception as e:
+        print(f"[transient_snap:warning] Could not load audio PCM ({e}); preserving original timestamps.")
+        return [dict(c, time=c.get("approxTime", 1.0)) for c in sfx_cues]
+
+    if len(pcm) == 0:
+        return [dict(c, time=c.get("approxTime", 1.0)) for c in sfx_cues]
+
+    sr = 16000
+    hop_sec = 0.020  # 20ms
+    win_sec = 0.040  # 40ms
+    hop_samples = int(hop_sec * sr)
+    win_samples = int(win_sec * sr)
+
+    total_samples = len(pcm)
+    if total_samples < win_samples:
+        return [dict(c, time=c.get("approxTime", 1.0)) for c in sfx_cues]
+
+    num_frames = (total_samples - win_samples) // hop_samples + 1
+    times = (np.arange(num_frames) * hop_samples + win_samples / 2.0) / sr
+
+    shape = (num_frames, win_samples)
+    strides = (pcm.strides[0] * hop_samples, pcm.strides[0])
+    frames = np.lib.stride_tricks.as_strided(pcm, shape=shape, strides=strides)
+    rms_envelope = np.sqrt(np.mean(frames ** 2, axis=1))
+
+    snapped_cues = []
+    for cue in sfx_cues:
+        c = dict(cue)
+        approx_t = float(c.get("approxTime") or c.get("time") or 0.0)
+        role = c.get("role", "impact")
+        sfx_f = c.get("sfxFile", "")
+
+        if role in ("impact", "comedy"):
+            mask = (times >= max(0.0, approx_t - 0.6)) & (times <= approx_t + 0.6)
+            if np.any(mask):
+                sub_rms = rms_envelope[mask]
+                sub_times = times[mask]
+                max_idx = np.argmax(sub_rms)
+                snapped_t = round(float(sub_times[max_idx]), 3)
+                print(f"[transient_snap] Snapped {role} '{sfx_f}' ({c.get('reason', '')}): approx={approx_t:.2f}s -> {snapped_t:.3f}s (delta: {(snapped_t - approx_t)*1000:+.0f}ms)")
+                c["time"] = snapped_t
+            else:
+                c["time"] = round(approx_t, 3)
+
+        elif role == "riser":
+            riser_dur = 1.5
+            abs_riser_path = os.path.join(_REPO_ROOT, "assets", "sfx", sfx_f)
+            if os.path.isfile(abs_riser_path):
+                r_probe = probe_media(abs_riser_path)
+                riser_dur = float(r_probe.get("duration", 1.5) or 1.5)
+
+            mask = (times >= max(0.0, approx_t - 0.5)) & (times <= approx_t + 0.5)
+            peak_t = approx_t
+            if np.any(mask):
+                sub_rms = rms_envelope[mask]
+                sub_times = times[mask]
+                peak_t = float(sub_times[np.argmax(sub_rms)])
+
+            snapped_start = max(0.0, peak_t - riser_dur)
+            snapped_t = round(snapped_start, 3)
+            print(f"[transient_snap] Aligned riser '{sfx_f}' (dur: {riser_dur:.2f}s): starts at {snapped_t:.3f}s, peaks at {peak_t:.3f}s")
+            c["time"] = snapped_t
+
+        else:
+            c["time"] = round(approx_t, 3)
+
+        snapped_cues.append(c)
+
+    snapped_cues.sort(key=lambda x: x["time"])
+    return snapped_cues
 
 
 def preprocess_intermediate_panes(
@@ -130,7 +213,9 @@ def build_clip_manifest(
     bgm_path: Optional[str] = None,
     bgm_volume: float = 0.055,
     ai_director_data: Optional[Dict[str, Any]] = None,
-    campaign: str = ""
+    campaign: str = "",
+    sfx_cues: Optional[List[Dict[str, Any]]] = None,
+    style_config: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -357,6 +442,22 @@ def build_clip_manifest(
                 if len(shake_times) >= 2:
                     break
 
+    # 8. Dynamic SFX Cues & Millisecond Transient Snapping
+    active_sfx_cues = sfx_cues or (ai_director_data.get("sfxCues", []) if ai_director_data else [])
+    snapped_cues = snap_sfx_cues_to_transients(active_sfx_cues, source_clip_path)
+
+    # Sync camera shake/zoom impacts from snapped SFX cues
+    for cue in snapped_cues:
+        ct = cue.get("time", 0.0)
+        crole = cue.get("role", "impact")
+        if ct >= 1.0:
+            if crole in ("impact", "comedy"):
+                if not any(abs(imp["time"] - ct) < 1.0 for imp in impacts):
+                    impacts.append({"time": round(ct, 2), "type": "scream_zoom"})
+            elif crole == "whoosh":
+                if not any(abs(imp["time"] - ct) < 1.0 for imp in impacts):
+                    impacts.append({"time": round(ct, 2), "type": "flash_cut"})
+
     # Guard: Filter out any impacts before t = 1.0s
     impacts = [imp for imp in impacts if imp["time"] >= 1.0]
     impacts.sort(key=lambda x: x["time"])
@@ -374,6 +475,8 @@ def build_clip_manifest(
         "words": formatted_words,
         "narratorTags": narrator_tags,
         "impacts": impacts,
+        "sfxCues": snapped_cues,
+        "styleConfig": style_config or {},
         "climaxFreeze": climax_freeze,
         "bgmSrc": rel_bgm_src,
         "bgmVolume": bgm_volume,

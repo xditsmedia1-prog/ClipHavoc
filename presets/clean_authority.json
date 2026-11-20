@@ -1,0 +1,41 @@
+{
+  "name": "clean_authority",
+  "description": "Minimalist typography, subtle shadow instead of heavy neon glow, restrained SFX, and zero clutter.",
+  "typography": {
+    "fontFamily": "Montserrat, sans-serif",
+    "baseFontSize": 76,
+    "screamFontSize": 82,
+    "activeWordColor": "#FFFFFF",
+    "inactiveWordColor": "#D8D8D8",
+    "screamColor": "#FFFFFF",
+    "screamFontItalic": false,
+    "profanityColor": "#FF5555",
+    "strokeWidth": 2,
+    "bounceOnActive": false,
+    "activeWordGlow": "0 2px 8px rgba(0,0,0,0.85), -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000",
+    "screamGlow": "0 2px 8px rgba(0,0,0,0.85), -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000",
+    "profanityGlow": "0 2px 8px rgba(0,0,0,0.85), -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000",
+    "normalGlow": "0 2px 8px rgba(0,0,0,0.85), -2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000"
+  },
+  "layout": {
+    "splitRatio": "50/50",
+    "seamColor": "#FFFFFF",
+    "seamGlow": "0 2px 8px rgba(0, 0, 0, 0.5)",
+    "seamThickness": 2,
+    "captionY": 960,
+    "narratorTagY": 860,
+    "narratorTagColor": "#FFFFFF"
+  },
+  "branding": {
+    "gameBadge": "",
+    "gameBadgeColor": "",
+    "watermark": "",
+    "hideLogos": true
+  },
+  "pacing": {
+    "trimDeadAir": true,
+    "sfxIntensity": "restrained",
+    "maxSfxCues": 2,
+    "climaxFreezeEmoji": "😂"
+  }
+}

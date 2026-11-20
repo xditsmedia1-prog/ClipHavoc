@@ -57,8 +57,40 @@ from workflow.media_utils import (
 from workflow.gemini_director import (
     direct_short_ai,
     apply_ai_director_to_words,
+    apply_style_prompt_override,
     is_ai_enabled
 )
+from workflow.sfx_scanner import scan_sfx_catalog, sync_sfx_to_remotion
+from workflow.dead_air_cutter import trim_dead_air
+
+
+def load_json_preset(preset_name: str) -> Dict[str, Any]:
+    """Load styling preset from presets/<preset_name>.json or file path."""
+    if not preset_name:
+        preset_name = "gaming_hype"
+
+    if os.path.isfile(preset_name):
+        try:
+            with open(preset_name, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    presets_dir = os.path.join(_REPO_ROOT, "presets")
+    clean = os.path.splitext(os.path.basename(preset_name))[0].lower()
+    target = os.path.join(presets_dir, f"{clean}.json")
+    if os.path.isfile(target):
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    fallback = os.path.join(presets_dir, "gaming_hype.json")
+    if os.path.isfile(fallback):
+        with open(fallback, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
 
 # ---------------------------------------------------------------------------
 # Dynamic Streamer Facecam Detector (Cross-Streamer Auto Crop)
@@ -694,7 +726,10 @@ def render_viral_short(
     no_ai: bool = False,
     dry_run: bool = False,
     campaign: Optional[str] = None,
-    bgm: str = "auto"
+    bgm: str = "auto",
+    preset: Optional[str] = None,
+    style_prompt: Optional[str] = None,
+    trim_dead_air_flag: Optional[bool] = None
 ) -> Dict[str, Any]:
     """
     End-to-end decoupled rendering pipeline:
@@ -769,6 +804,42 @@ def render_viral_short(
         duration_sec = min(35.0, total_media_dur - start_sec)
     clip_duration = min(duration_sec, total_media_dur - start_sec)
 
+    # 2. Resolve JSON Preset & Style Prompt Overrides
+    if preset:
+        chosen_preset_name = preset
+    elif is_lacy:
+        chosen_preset_name = "reach_zero_logo"
+    else:
+        chosen_preset_name = "gaming_hype"
+
+    base_preset = load_json_preset(chosen_preset_name)
+    style_diff = {}
+    if style_prompt and style_prompt.strip():
+        style_cfg_merged, style_diff = apply_style_prompt_override(base_preset, style_prompt, no_ai=no_ai)
+    else:
+        style_cfg_merged = base_preset
+
+    print(f"\n[pipeline:preset] Active Preset: '{chosen_preset_name}' (Style Prompt: '{style_prompt or 'none'}')")
+    if style_diff:
+        print(f"[pipeline:preset] Overrides Applied: {json.dumps(style_diff, indent=2)}")
+
+    # 3. Surgical Dead-Air Jump Cutter
+    should_trim_dead_air = (
+        trim_dead_air_flag
+        if trim_dead_air_flag is not None
+        else style_cfg_merged.get("pacing", {}).get("trimDeadAir", True)
+    )
+    num_dead_air_cuts = 0
+    if should_trim_dead_air:
+        base_name_tmp = os.path.splitext(os.path.basename(output_path))[0]
+        dead_air_out = os.path.join(temp_dir, f"{base_name_tmp}_dead_air_trimmed.mp4")
+        trimmed_path, num_dead_air_cuts = trim_dead_air(input_media, dead_air_out)
+        if num_dead_air_cuts > 0:
+            input_media = trimmed_path
+            media_info = probe_media(input_media)
+            total_media_dur = media_info["duration"]
+            clip_duration = min(clip_duration, total_media_dur - start_sec)
+
     # 2. Resolve Visual Style & Credit
     chosen_style_key, style_reason = resolve_auto_style(input_media, style_name, facecam_crop=facecam_crop)
     style_cfg = load_style(chosen_style_key)
@@ -840,6 +911,8 @@ def render_viral_short(
         region=region,
         spoken_language=spoken_language,
         audio_peaks=[peak_rel_sec] if peak_rel_sec else None,
+        clip_video_path=input_media,
+        sfx_catalog=scan_sfx_catalog(),
         no_ai=no_ai,
         campaign=effective_campaign
     )
@@ -953,7 +1026,9 @@ def render_viral_short(
             bgm_path=final_bgm_track,
             bgm_volume=final_bgm_vol,
             ai_director_data=ai_director_result,
-            campaign=effective_campaign
+            campaign=effective_campaign,
+            sfx_cues=ai_director_result.get("sfxCues", []),
+            style_config=style_cfg_merged
         )
 
         if dry_run:
@@ -1107,6 +1182,11 @@ def render_viral_short(
         "engine_used": engine,
         "credit_used": credit_cfg.get("credit_name"),
         "resolution": f"{out_probe['width']}x{out_probe['height']}",
+        "preset_used": chosen_preset_name,
+        "style_prompt": style_prompt,
+        "style_diff": style_diff,
+        "dead_air_cuts": num_dead_air_cuts,
+        "sfx_cues": ai_director_result.get("sfxCues", []),
         "ai_model_used": ai_director_result.get("model_used") or ai_director_result.get("_model_used", "heuristic"),
         "approved": False  # Approval gate required before Zernio scheduling
     }
@@ -1172,6 +1252,10 @@ def main():
     parser.add_argument("--words-json", help="Path to precomputed Whisper words JSON")
     parser.add_argument("--campaign", default=None, help="Campaign compliance mode (e.g. 'lacy' for Reach zero-logo)")
     parser.add_argument("--bgm", default="auto", help="BGM track: auto (default), none (zero BGM), or path to audio file")
+    parser.add_argument("--preset", default=None, help="Preset name: gaming_hype, reach_zero_logo, clean_authority, or path to JSON")
+    parser.add_argument("--style-prompt", default=None, help="Natural language style adjustment prompt (e.g. 'bigger yellow active highlight')")
+    parser.add_argument("--trim-dead-air", dest="trim_dead_air", action="store_true", default=None, help="Force surgical dead-air trimming")
+    parser.add_argument("--no-trim-dead-air", dest="no_trim_dead_air", action="store_true", default=False, help="Disable dead-air trimming")
     parser.add_argument("--no-ai", action="store_true", help="Disable Gemini AI director and force heuristic fallback mode")
     parser.add_argument("--dry-run", action="store_true", help="Validate configs and build filtergraphs without rendering")
 
@@ -1219,7 +1303,10 @@ def main():
         no_ai=args.no_ai,
         dry_run=args.dry_run,
         campaign=args.campaign,
-        bgm=args.bgm
+        bgm=args.bgm,
+        preset=args.preset,
+        style_prompt=args.style_prompt,
+        trim_dead_air_flag=False if args.no_trim_dead_air else (True if args.trim_dead_air else None)
     )
 
 if __name__ == "__main__":

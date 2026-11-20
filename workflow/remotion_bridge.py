@@ -5,6 +5,7 @@ Generates remotion/public/job/clip_manifest.json and orchestrates Remotion CLI r
 
 import os
 import sys
+import re
 import json
 import shutil
 import subprocess
@@ -152,10 +153,11 @@ def preprocess_intermediate_panes(
     fc_filter = (
         f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
         "hqdn3d=1.5:1.5:3:3,"
-        "scale=1080:960:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:960,"
+        "scale=1080:960:force_original_aspect_ratio=increase:flags=lanczos,"
+        "crop=1080:960:(iw-1080)/2:(ih-960)/2,"
         "cas=strength=0.65,"
         "unsharp=3:3:0.35:3:3:0.0,"
-        "eq=contrast=1.08:saturation=1.12:gamma=1.02"
+        "eq=contrast=1.08:saturation=1.12"
     )
 
     if is_lacy:
@@ -169,7 +171,7 @@ def preprocess_intermediate_panes(
     else:
         gp_filter = (
             "crop=in_w*0.56:in_h*0.82:in_w*0.22:in_h*0.16,"
-            "scale=1080:960:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:960,"
+            "scale=1080:960:flags=lanczos,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
         )
@@ -313,13 +315,50 @@ def build_clip_manifest(
     # 4. Compute gameplayCrop percentages (center crop of 16:9 frame for 1:1 gameplay pane)
     gameplay_crop = {"xPct": 0.22, "yPct": 0.0, "wPct": 0.56, "hPct": 1.0}
 
-    # 5. Process Words & Smart Impacts (GUARD: NO impact before t = 1.0s)
-    formatted_words = []
+    # 5. Process Words & Smart Impacts
+    # Screen shake and zoom jitter completely deleted per user instruction
     impacts = []
 
-    # Teaser flash after Frame 0 (at t = 1.25s) only in non-Reach mode
-    if dur >= 3.0 and not is_lacy:
-        impacts.append({"time": 1.25, "type": "flash_cut"})
+    # Pre-sanitize word timings & mishearings
+    cleaned_raw_words = []
+    for i, w_entry in enumerate(raw_words):
+        item = dict(w_entry)
+        txt = (item.get("word") or item.get("text") or "").strip().upper()
+
+        # Attach WHAT DO to Y'ALL if separated by driving lull
+        if txt == "WHAT" and i < len(raw_words) - 3:
+            w_next3 = [(raw_words[i+k].get("word") or "").upper().strip(".,!?") for k in (1, 2, 3)]
+            if "DO" in w_next3 and any(y in w_next3 for y in ("Y", "'ALL", "Y'ALL")):
+                got_word = next((raw_words[i+k] for k in range(1, 6) if (raw_words[i+k].get("word") or "").upper().strip(".,!?") == "GOT"), None)
+                if got_word and (float(got_word.get("start", 0.0)) - float(item.get("start", 0.0))) > 2.0:
+                    target_s = float(got_word.get("start", 0.0)) - 0.90
+                    item["start"] = round(target_s, 2)
+                    item["end"] = round(target_s + 0.25, 2)
+        elif txt == "DO" and i > 0 and (raw_words[i-1].get("word") or "").upper().strip(".,!?") == "WHAT":
+            prev_e = float(cleaned_raw_words[-1].get("end", 0.0))
+            if abs(float(item.get("start", 0.0)) - prev_e) > 0.35:
+                item["start"] = round(prev_e + 0.04, 2)
+                item["end"] = round(item["start"] + 0.20, 2)
+        elif txt in ("'ALL", "Y'ALL", "Y") and i > 0 and (raw_words[i-1].get("word") or "").upper().strip(".,!?") in ("WHAT", "DO", "Y"):
+            got_word = next((raw_words[i+k] for k in range(1, 4) if (raw_words[i+k].get("word") or "").upper().strip(".,!?") == "GOT"), None)
+            if got_word and (float(item.get("end", 0.0)) - float(item.get("start", 0.0))) > 0.9:
+                item["start"] = round(float(got_word.get("start", 0.0)) - 0.45, 2)
+                item["end"] = round(float(got_word.get("start", 0.0)), 2)
+
+        # Fix NOW! -> NO!
+        if txt in ("NOW", "NOW!", "NOW."):
+            has_scream_context = any(
+                (raw_words[j].get("word") or "").upper().strip(".,!?") in ("WHOA", "WHY", "TIGER")
+                for j in range(max(0, i-3), min(len(raw_words), i+3))
+            )
+            if has_scream_context:
+                item["word"] = "NO!"
+                item["text"] = "NO!"
+
+        cleaned_raw_words.append(item)
+
+    raw_words = cleaned_raw_words
+    formatted_words = []
 
     for w_entry in raw_words:
         w_text = w_entry.get("word") or w_entry.get("text") or ""
@@ -328,6 +367,17 @@ def build_clip_manifest(
 
         if not w_text.strip():
             continue
+
+        # Clamp Whisper leading word stretch (kills early frozen captions):
+        # if (word.end - word.start) > 0.9s, clamp word.start = word.end - 0.65
+        if (w_end - w_start) > 0.9:
+            clamped_start = round(w_end - 0.65, 3)
+            print(f"[bridge:clamp] Sanitized leading stretch on '{w_text}': {w_start:.2f}s -> {clamped_start:.2f}s (end: {w_end:.2f}s)")
+            w_start = clamped_start
+
+        w_start = max(0.0, w_start)
+        if w_end <= w_start:
+            w_end = round(w_start + 0.25, 3)
 
         # Transliterate Hindi if needed
         if region == "in":
@@ -361,106 +411,101 @@ def build_clip_manifest(
             "style": style
         })
 
-    # 6. Narrator tags: Use Gemini AI director tags if available, else explicit hook_text
-    narrator_tags = []
-    if ai_director_data and ai_director_data.get("narratorTags"):
-        narrator_tags = ai_director_data["narratorTags"]
-    elif hook_text and hook_text.strip():
-        clean_hook = hook_text.strip().replace("*", "")
-        narrator_tags.append({
-            "text": clean_hook.upper(),
-            "start": 0.5 if is_lacy else 0.0,
-            "end": min(3.5 if is_lacy else 3.0, dur)
-        })
+    formatted_words.sort(key=lambda x: x["start"])
 
-    # Mandatory on-screen name in electric cyan for Lacy Reach campaign
+    # Sanitize Whisper word artifacts before building manifest / chunks:
+    # 1. Strip punctuation-only / non-alphanumeric tokens (e.g. standalone '-')
+    # 2. Drop stray single-letter fragments that aren't 'I' or 'A' (e.g. stray 'O', 'Y')
+    # 3. Collapse immediate consecutive duplicate words within 0.4s (e.g. 'AM' 'AM' -> 'AM', 'AM' 'AM I' -> 'AM' 'I')
+    sanitized_formatted = []
+    for w in formatted_words:
+        txt = (w.get("text") or "").strip()
+        # 1. Strip punctuation-only
+        if not re.search(r'[a-zA-Z0-9]', txt):
+            print(f"[bridge:sanitize] Dropped punctuation-only token '{txt}' at {w.get('start')}s")
+            continue
+        # 2. Drop stray single-letter fragments
+        alpha_only = re.sub(r'[^a-zA-Z0-9]', '', txt).upper()
+        if len(alpha_only) == 1 and alpha_only not in ('I', 'A'):
+            print(f"[bridge:sanitize] Dropped stray single-letter fragment '{txt}' at {w.get('start')}s")
+            continue
+        sanitized_formatted.append(w)
+
+    collapsed_formatted = []
+    for w in sanitized_formatted:
+        txt = (w.get("text") or "").strip().upper()
+        w_clean = re.sub(r'[^\w\s]', '', txt)
+        w_start = float(w.get("start", 0.0))
+        w_end = float(w.get("end", 0.0))
+
+        if not collapsed_formatted:
+            collapsed_formatted.append(w)
+            continue
+
+        prev = collapsed_formatted[-1]
+        prev_txt = (prev.get("text") or "").strip().upper()
+        prev_clean = re.sub(r'[^\w\s]', '', prev_txt)
+        prev_end = float(prev.get("end", 0.0))
+        gap = w_start - prev_end
+
+        # Collapse identical duplicate word within 0.4s
+        if w_clean == prev_clean and gap <= 0.4:
+            print(f"[bridge:sanitize] Collapsed consecutive duplicate '{txt}' into previous '{prev_txt}' ({gap:.2f}s gap)")
+            prev["end"] = max(prev_end, w_end)
+            continue
+
+        # Trim repeated prefix (e.g. prev='AM', curr='AM I' -> curr becomes 'I')
+        if w_clean.startswith(prev_clean + " ") and gap <= 0.4:
+            trimmed = txt[len(prev_clean):].strip()
+            print(f"[bridge:sanitize] Trimmed repeated prefix '{prev_clean}' from '{txt}' -> '{trimmed}'")
+            w["text"] = trimmed
+            collapsed_formatted.append(w)
+            continue
+
+        collapsed_formatted.append(w)
+
+    formatted_words = collapsed_formatted
+
+    # 6. Narrator tags: ONLY allow opening hook (0.5s–3.0s)
+    # Never allow mid-clip narrator tags to collide with captions
+    narrator_tags = []
     if is_lacy:
         context_lower = (source_clip_path + " " + (hook_text or "")).lower()
-        if any(k in context_lower for k in ("tiger", "van")):
-            clean_tag = "*LACY OPENS THE WRONG VAN*"
-        else:
-            clean_tag = "*LACY VS GTA 6 ALLIGATOR*"
+        clean_tag = "*LACY OPENS THE WRONG VAN*" if any(k in context_lower for k in ("tiger", "van")) else "*LACY VS GTA 6 ALLIGATOR*"
+        narrator_tags.append({
+            "text": clean_tag,
+            "start": 0.5,
+            "end": min(3.0, dur)
+        })
+    elif hook_text and hook_text.strip():
+        narrator_tags.append({
+            "text": hook_text.strip().replace("*", "").upper(),
+            "start": 0.5,
+            "end": min(3.0, dur)
+        })
 
-        has_lacy_opening = any("LACY" in t["text"].upper() and t["start"] <= 1.0 for t in narrator_tags)
-        if not has_lacy_opening:
-            narrator_tags.insert(0, {
-                "text": clean_tag,
-                "start": 0.5,
-                "end": min(3.5, dur)
-            })
-        else:
-            for t in narrator_tags:
-                if "LACY" in t["text"].upper():
-                    t["text"] = clean_tag
-                    t["start"] = 0.5
-                    t["end"] = min(3.5, dur)
-                    break
-
-    # 7. Climax Freeze: Use Gemini AI director if available, else heuristic
-    if ai_director_data and ai_director_data.get("climaxFreeze"):
+    # 7. Climax Freeze: Disabled by default for Reach & zero-logo presets
+    preset_freeze = style_config.get("pacing", {}).get("climaxFreeze", {}) if style_config else {}
+    if preset_freeze.get("enabled") is False or is_lacy:
+        climax_freeze = {"enabled": False, "startTime": 0.0, "emoji": ""}
+    elif ai_director_data and ai_director_data.get("climaxFreeze"):
         climax_freeze = ai_director_data["climaxFreeze"]
     else:
-        climax_freeze = {
-            "enabled": dur > 6.0,
-            "startTime": round(max(0.0, dur - 1.4), 2),
-            "emoji": "💀"
-        }
+        climax_freeze = {"enabled": False, "startTime": 0.0, "emoji": ""}
 
-    freeze_start = float(climax_freeze.get("startTime", max(0.0, dur - 1.4)))
-
-    # Stop Sub-Boom Spam: Max 2–3 sub_boom hits across entire Short with min 6.0s cooldown
-    scream_peaks = []
-    candidates = []
-    if peak_sec is not None and peak_sec >= 1.0:
-        candidates.append(peak_sec)
-    for w in formatted_words:
-        if w["style"] == "scream" and w["start"] >= 1.0:
-            candidates.append(w["start"])
-
-    for cand in candidates:
-        if cand < 1.0 or cand >= (freeze_start - 2.5):
-            continue
-        if all(abs(cand - sp) >= 6.0 for sp in scream_peaks):
-            scream_peaks.append(cand)
-            if len(scream_peaks) >= 2:
-                break
-
-    for sp in scream_peaks:
-        impacts.append({"time": round(sp, 2), "type": "scream_zoom"})
-
-    # Climax freeze sub_boom hit (exactly 1 hit at freeze_start)
-    if climax_freeze.get("enabled", False) and freeze_start >= 1.0:
-        impacts.append({"time": round(freeze_start, 2), "type": "scream_zoom"})
-
-    # Micro shakes (max 2, >= 5.0s cooldown, clear of sub_booms)
-    shake_times = []
-    for w in formatted_words:
-        if w["style"] == "profanity" and w["start"] >= 1.0:
-            if all(abs(w["start"] - st) >= 5.0 for st in shake_times) and all(abs(w["start"] - imp["time"]) >= 1.5 for imp in impacts):
-                shake_times.append(w["start"])
-                impacts.append({"time": round(w["start"], 2), "type": "micro_shake"})
-                if len(shake_times) >= 2:
-                    break
-
-    # 8. Dynamic SFX Cues & Millisecond Transient Snapping
+    # 8. Dynamic SFX Cues: Restraint enforced (max 1-2 cues strictly on peak jump-scare / reactions)
+    max_sfx = style_config.get("pacing", {}).get("maxSfxCues", 2) if style_config else 2
     active_sfx_cues = sfx_cues or (ai_director_data.get("sfxCues", []) if ai_director_data else [])
-    snapped_cues = snap_sfx_cues_to_transients(active_sfx_cues, source_clip_path)
+    filtered_cues = [
+        c for c in active_sfx_cues
+        if float(c.get("approxTime", 0.0)) >= 5.0 and c.get("role") in ("impact", "comedy")
+    ]
+    if len(filtered_cues) > max_sfx:
+        filtered_cues = filtered_cues[-max_sfx:]
+    snapped_cues = snap_sfx_cues_to_transients(filtered_cues, source_clip_path)
 
-    # Sync camera shake/zoom impacts from snapped SFX cues
-    for cue in snapped_cues:
-        ct = cue.get("time", 0.0)
-        crole = cue.get("role", "impact")
-        if ct >= 1.0:
-            if crole in ("impact", "comedy"):
-                if not any(abs(imp["time"] - ct) < 1.0 for imp in impacts):
-                    impacts.append({"time": round(ct, 2), "type": "scream_zoom"})
-            elif crole == "whoosh":
-                if not any(abs(imp["time"] - ct) < 1.0 for imp in impacts):
-                    impacts.append({"time": round(ct, 2), "type": "flash_cut"})
-
-    # Guard: Filter out any impacts before t = 1.0s
-    impacts = [imp for imp in impacts if imp["time"] >= 1.0]
-    impacts.sort(key=lambda x: x["time"])
+    # Impacts strictly empty - zero screen shake or zoom punches
+    impacts = []
 
     manifest = {
         "videoSrc": f"job/{target_video_name}",
@@ -510,14 +555,14 @@ def render_with_remotion(
     os.makedirs(os.path.dirname(abs_output_mp4), exist_ok=True)
 
     remotion_cli = "npx.cmd"
-    concurrency = min(8, os.cpu_count() or 4)
+    concurrency = min(4, os.cpu_count() or 4)
     cmd = [
         remotion_cli,
         "remotion", "render",
         composition_id,
         abs_output_mp4,
         f"--props={abs_manifest_path}",
-        "--gl=angle",
+        "--gl=swangle",
         f"--concurrency={concurrency}",
         "--crf=15",
         "--pixel-format=yuv420p",

@@ -823,50 +823,6 @@ def render_viral_short(
     if style_diff:
         print(f"[pipeline:preset] Overrides Applied: {json.dumps(style_diff, indent=2)}")
 
-    # 3. Surgical Dead-Air Jump Cutter
-    should_trim_dead_air = (
-        trim_dead_air_flag
-        if trim_dead_air_flag is not None
-        else style_cfg_merged.get("pacing", {}).get("trimDeadAir", True)
-    )
-    num_dead_air_cuts = 0
-    if should_trim_dead_air:
-        base_name_tmp = os.path.splitext(os.path.basename(output_path))[0]
-        dead_air_out = os.path.join(temp_dir, f"{base_name_tmp}_dead_air_trimmed.mp4")
-        trimmed_path, num_dead_air_cuts = trim_dead_air(input_media, dead_air_out)
-        if num_dead_air_cuts > 0:
-            input_media = trimmed_path
-            media_info = probe_media(input_media)
-            total_media_dur = media_info["duration"]
-            clip_duration = min(clip_duration, total_media_dur - start_sec)
-
-    # 2. Resolve Visual Style & Credit
-    chosen_style_key, style_reason = resolve_auto_style(input_media, style_name, facecam_crop=facecam_crop)
-    style_cfg = load_style(chosen_style_key)
-    credit_cfg = load_credit(credit_name)
-
-    if chosen_style_key == "viral_split_topcam":
-        if facecam_crop and len(facecam_crop) == 4:
-            style_cfg["facecam_crop"] = facecam_crop
-            print(f"[pipeline:facecam] Applied explicit facecam crop: {facecam_crop}")
-        elif roster_creator_crop:
-            style_cfg["facecam_crop"] = roster_creator_crop
-            print(f"[pipeline:facecam] Applied verified roster creator crop ({target_creator}): {roster_creator_crop}")
-        else:
-            dyn_crop = detect_streamer_facecam_crop(input_media)
-            if dyn_crop:
-                style_cfg["facecam_crop"] = dyn_crop
-                print(f"[pipeline:facecam] Applied dynamic facecam crop: {dyn_crop}")
-            else:
-                print(f"[pipeline:facecam] Using profile facecam crop: {style_cfg.get('facecam_crop')}")
-
-    print(f"\n[pipeline:config] Visual Style : {style_cfg.get('style_name')} ({style_reason})")
-    print(f"[pipeline:config] Creator Credit: {credit_cfg.get('credit_name')} (Enabled: {credit_cfg.get('enabled') or bool(credit_handle or credit_cta)})")
-    if credit_handle or credit_cta:
-        print(f"[pipeline:config] Inline Credit : handle='{credit_handle}', cta='{credit_cta}'")
-
-    print(f"[pipeline] Processing Clip: {start_sec:.2f}s to {start_sec + clip_duration:.2f}s (Dur: {clip_duration:.2f}s, {source_w}x{source_h} @ {fps:.1f}fps)")
-
     # 3. Audio Extraction & Whisper Transcription (with dialogue-isolating speech band filter)
     words_data = []
     if words_json_path and os.path.isfile(words_json_path):
@@ -875,7 +831,8 @@ def render_viral_short(
             words_data = data.get("words", data)
     else:
         print("[pipeline] Extracting 16kHz mono audio PCM with speech-band filter for Whisper...")
-        audio_pcm = load_audio_pcm(input_media, sample_rate=16000, start_sec=start_sec, duration_sec=clip_duration, speech_filter=True)
+        transcribe_dur = total_media_dur - start_sec
+        audio_pcm = load_audio_pcm(input_media, sample_rate=16000, start_sec=start_sec, duration_sec=transcribe_dur, speech_filter=True)
         if len(audio_pcm) > 0:
             lang_arg = None if spoken_language == "auto" else spoken_language
             print(f"[pipeline] Transcribing with local faster-whisper (CUDA/CPU, lang: {spoken_language})...")
@@ -902,6 +859,59 @@ def render_viral_short(
 
     print(f"[pipeline] Extracted {len(words_data)} word timestamps.")
 
+    # 4. Surgical Speech-Gap & Acoustic Dead-Air Jump Cutter
+    should_trim_dead_air = (
+        trim_dead_air_flag
+        if trim_dead_air_flag is not None
+        else style_cfg_merged.get("pacing", {}).get("trimDeadAir", True)
+    )
+    num_dead_air_cuts = 0
+    if should_trim_dead_air:
+        base_name_tmp = os.path.splitext(os.path.basename(output_path))[0]
+        dead_air_out = os.path.join(temp_dir, f"{base_name_tmp}_dead_air_trimmed.mp4")
+        trimmed_path, adjusted_words, num_dead_air_cuts = trim_dead_air(
+            input_video=input_media,
+            output_video=dead_air_out,
+            words_data=words_data,
+            min_gap_sec=2.2,
+            breath_buffer=0.3
+        )
+        if num_dead_air_cuts > 0:
+            input_media = trimmed_path
+            words_data = adjusted_words
+            media_info = probe_media(input_media)
+            total_media_dur = media_info["duration"]
+            start_sec = 0.0
+            clip_duration = min(clip_duration, total_media_dur)
+            words_data = [w for w in words_data if float(w.get("start", 0.0)) <= clip_duration]
+
+    # 5. Resolve Visual Style & Credit
+    chosen_style_key, style_reason = resolve_auto_style(input_media, style_name, facecam_crop=facecam_crop)
+    style_cfg = load_style(chosen_style_key)
+    credit_cfg = load_credit(credit_name)
+
+    if chosen_style_key == "viral_split_topcam":
+        if facecam_crop and len(facecam_crop) == 4:
+            style_cfg["facecam_crop"] = facecam_crop
+            print(f"[pipeline:facecam] Applied explicit facecam crop: {facecam_crop}")
+        elif roster_creator_crop:
+            style_cfg["facecam_crop"] = roster_creator_crop
+            print(f"[pipeline:facecam] Applied verified roster creator crop ({target_creator}): {roster_creator_crop}")
+        else:
+            dyn_crop = detect_streamer_facecam_crop(input_media)
+            if dyn_crop:
+                style_cfg["facecam_crop"] = dyn_crop
+                print(f"[pipeline:facecam] Applied dynamic facecam crop: {dyn_crop}")
+            else:
+                print(f"[pipeline:facecam] Using profile facecam crop: {style_cfg.get('facecam_crop')}")
+
+    print(f"\n[pipeline:config] Visual Style : {style_cfg.get('style_name')} ({style_reason})")
+    print(f"[pipeline:config] Creator Credit: {credit_cfg.get('credit_name')} (Enabled: {credit_cfg.get('enabled') or bool(credit_handle or credit_cta)})")
+    if credit_handle or credit_cta:
+        print(f"[pipeline:config] Inline Credit : handle='{credit_handle}', cta='{credit_cta}'")
+
+    print(f"[pipeline] Processing Clip: {start_sec:.2f}s to {start_sec + clip_duration:.2f}s (Dur: {clip_duration:.2f}s, {source_w}x{source_h} @ {fps:.1f}fps)")
+
     # 3b. Gemini AI Director (Captions, Narrator Tags, Screams & Metadata)
     ai_director_result = direct_short_ai(
         words_data=words_data,
@@ -917,9 +927,12 @@ def render_viral_short(
         campaign=effective_campaign
     )
 
-    # Smart Climax Freeze trimming: if AI returned a valid payoff timestamp, trim clip cleanly 1.2s after the freeze
-    # Add +0.25s buffer so the final punchline word never cuts mid-syllable
+    # Smart Climax Freeze trimming: only if explicitly enabled in active preset (disabled in reach_zero_logo / lacy)
     climax_freeze_cfg = ai_director_result.get("climaxFreeze", {})
+    preset_freeze_cfg = style_cfg_merged.get("pacing", {}).get("climaxFreeze", {})
+    if is_lacy or preset_freeze_cfg.get("enabled") is False:
+        climax_freeze_cfg["enabled"] = False
+
     if climax_freeze_cfg.get("enabled"):
         freeze_start_time = float(climax_freeze_cfg.get("startTime", 0.0)) + 0.25
         climax_freeze_cfg["startTime"] = round(freeze_start_time, 2)
@@ -928,6 +941,15 @@ def render_viral_short(
             print(f"[pipeline:smart_freeze] Trimming clip duration to {new_dur:.2f}s (1.2s after payoff freeze at {freeze_start_time:.2f}s)...")
             clip_duration = new_dur
             words_data = [w for w in words_data if float(w.get("start", 0.0)) <= clip_duration]
+
+    # Never trim or cut mid-word at the end of a Short:
+    # Always pad the clip end at least +0.85s AFTER the final word's end timestamp
+    if words_data and len(words_data) > 0:
+        last_word_end = max(float(w.get("end", 0.0)) for w in words_data)
+        min_pad_dur = round(last_word_end + 0.85, 2)
+        if min_pad_dur > clip_duration:
+            clip_duration = min(min_pad_dur, total_media_dur - start_sec)
+            print(f"[pipeline:word_pad] Padded clip duration to {clip_duration:.2f}s (+0.85s after final word ending at {last_word_end:.2f}s)")
 
     # Apply safe 1-to-1 caption fixes and scream styles to words_data
     words_data = apply_ai_director_to_words(
@@ -998,7 +1020,7 @@ def render_viral_short(
                 "-ss", f"{start_sec:.3f}",
                 "-t", f"{clip_duration:.3f}",
                 "-i", input_media,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
                 "-c:a", "aac", "-b:a", "192k",
                 source_slice_path
             ]

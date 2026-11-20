@@ -506,13 +506,14 @@ def direct_short_ai(
         "You are an After Effects & Remotion master director creating ultra-viral 9:16 gaming Shorts. "
         "Your task is to analyze the audio track and indexed transcript of a short video and return a single, structured JSON payload. "
         "\nCRITICAL RULES:\n"
-        "1. AUDIO-DRIVEN SFX CUES (LISTEN CAREFULLY):\n"
-        "   - Listen to the streamer's actual vocal inflection, screams, sudden gasps, laughter, jumpscares, and comedic timing.\n"
-        "   - Select 3 to 5 SFX cues from the provided SFX CATALOG to accent real high-energy moments or punchlines.\n"
-        "   - Return under 'sfxCues': [ { 'approxTime': <seconds>, 'sfxFile': '<exact filename from catalog>', 'role': 'impact|riser|whoosh|comedy', 'volume': 0.85, 'reason': '<brief note>' } ].\n"
-        "   - ENFORCE RESTRAINT: Max 3-5 SFX cues total per short. Minimum 4.5s spacing between major impacts. NEVER place on Frame 0 (approxTime must be >= 1.0s).\n"
+        "1. AUDIO-DRIVEN SFX CUES (LISTEN CAREFULLY & ENFORCE EXTREME RESTRAINT):\n"
+        "   - Listen to the streamer's actual vocal inflection, screams, sudden gasps, and comedic timing.\n"
+        "   - Select AT MOST 1 to 2 SFX cues from the provided SFX CATALOG strictly on the true peak jump-scare or scream reaction moment (e.g. when the tiger jumps out).\n"
+        "   - Return under 'sfxCues': [ { 'approxTime': <seconds>, 'sfxFile': '<exact filename from catalog>', 'role': 'impact|comedy', 'volume': 0.85, 'reason': '<brief note>' } ].\n"
+        "   - ENFORCE RESTRAINT: Max 1-2 SFX cues total per short. NEVER place on normal dialogue, calm moments, or Frame 0.\n"
         "2. CAPTION POLISH (STRICT 1-TO-1):\n"
-        "   - Fix obvious Whisper ASR errors (e.g. 'core' -> 'CAR', 'six' -> '6', phonetic transcription glitches).\n"
+        "   - Fix obvious Whisper ASR errors and phonetic mishearings from background noise or accents "
+        "     (e.g., 'AND AM I TRIPPING HER' -> 'AM I TRIPPING OR', 'WITH SOMETHING' -> 'WAS SOMETHING', 'NOW!' -> 'NO!', 'NOW' -> 'NO!', 'y 'all' / ''all' -> 'Y'ALL', 'six' -> '6', 'core' -> 'CAR').\n"
         "   - If Hindi/Indian streamer, convert any Devanagari or awkward transliteration into clean, readable Romanized Hinglish.\n"
         "   - Return replacements ONLY in 'caption_fixes' keyed strictly by stringified integer index: { \"<idx>\": \"<CORRECTED_WORD>\" }.\n"
         "   - NEVER merge, split, delete, or shift word indices or timestamps.\n"
@@ -766,6 +767,17 @@ def _heuristic_director_result(
             cleaned_text = devanagari_to_hinglish(cleaned_text)
         cleaned_text = mask_profanity(cleaned_text)
 
+        # Contextual phonetic mishearing fixes
+        u = cleaned_text.upper().strip(".,!?")
+        if u == "HER" and i > 0 and "TRIP" in (words_data[i-1].get("word") or "").upper():
+            cleaned_text = "OR"
+        elif u == "WITH" and i < len(words_data) - 1 and "SOMETHING" in (words_data[i+1].get("word") or "").upper():
+            cleaned_text = "WAS"
+        elif u in ("'ALL", "ALL") and i > 0 and (words_data[i-1].get("word") or "").upper().strip(".,!?") in ("Y", "Y'"):
+            cleaned_text = "Y'ALL"
+        elif u in ("NOW", "NOW!", "NOW.") and any((words_data[j].get("word") or "").upper().strip(".,!?") in ("WHOA", "NO", "WHY", "TIGER") for j in range(max(0, i-3), min(len(words_data), i+3))):
+            cleaned_text = "NO!"
+
         if cleaned_text != raw_text:
             caption_fixes[str(i)] = cleaned_text
 
@@ -877,6 +889,20 @@ def apply_ai_director_to_words(
         u = target_text.upper().strip(".,!?")
         if "TRIPPETER" in u or "TRIPPIN" in u:
             target_text = "TRIPPING"
+        elif u == "HER" and i > 0 and "TRIP" in (words_data[i-1].get("word") or "").upper():
+            target_text = "OR"
+        elif u == "AND" and i < len(words_data) - 2 and "TRIPP" in (words_data[i+2].get("word") or "").upper():
+            target_text = "AM"
+        elif u == "I" and i < len(words_data) - 1 and "TRIPP" in (words_data[i+1].get("word") or "").upper():
+            prev_u = (words_data[i-1].get("word") or "").upper().strip(".,!?") if i > 0 else ""
+            if prev_u in ("AM", "AND"):
+                target_text = "I"
+            else:
+                target_text = "AM I"
+        elif u == "WITH" and i < len(words_data) - 1 and "SOMETHING" in (words_data[i+1].get("word") or "").upper():
+            target_text = "WAS"
+        elif u in ("'ALL", "ALL") and i > 0 and (words_data[i-1].get("word") or "").upper().strip(".,!?") in ("Y", "Y'"):
+            target_text = "Y'ALL"
         elif u == "PLAY" and i > 0 and (words_data[i-1].get("word") or "").upper().strip(".,!?") in ("TO", "A"):
             target_text = "FIGHT"
         elif u == "GOING" and i < len(words_data) - 1 and (words_data[i+1].get("word") or "").upper().strip(".,!?") == "TO":
@@ -887,8 +913,8 @@ def apply_ai_director_to_words(
             target_text = "IT'S"
         elif u == "TO" and i > 0 and (words_data[i-1].get("word") or "").upper().strip(".,!?") == "WAY":
             target_text = "THE"
-        elif u == "I" and i < len(words_data) - 1 and "TRIPP" in (words_data[i+1].get("word") or "").upper():
-            target_text = "AM I"
+        elif u in ("NOW", "NOW!", "NOW.") and any((words_data[j].get("word") or "").upper().strip(".,!?") in ("WHOA", "NO", "WHY", "TIGER") for j in range(max(0, i-3), min(len(words_data), i+3))):
+            target_text = "NO!"
 
         safe_text = mask_profanity(target_text)
 

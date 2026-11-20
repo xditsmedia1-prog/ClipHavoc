@@ -1,10 +1,11 @@
 """
 workflow/dead_air_cutter.py
 
-Surgical Dead-Air Jump Cutter:
-Scans for stretches > 1.5s of zero spoken words and flat RMS audio energy,
-then jump-cuts them with FFmpeg (preserving 0.25s breath buffer on each side)
-BEFORE final Whisper/Gemini timing runs so A/V sync stays 0.0ms.
+Speech-Gap & Visual-Motion Aware Dead-Air Jump Cutter:
+Detects stretches > 2.2s with zero Whisper-transcribed speech (keeping a 0.3s breath buffer)
+AND checks OpenCV visual motion so active visual setups (e.g. opening van doors, character reactions)
+are NEVER deleted, while monotonous static driving/standing lulls are cleanly excised.
+Surgically jump-cuts valid lulls at CRF 14 and shifts Whisper word timestamps so A/V sync stays 0.0ms.
 """
 
 import os
@@ -21,13 +22,126 @@ if _REPO_ROOT not in sys.path:
 from workflow.media_utils import FFMPEG_BIN, probe_media
 
 
+def compute_interval_visual_motion(
+    video_path: str,
+    start_s: float,
+    end_s: float,
+    sample_fps: float = 4.0
+) -> float:
+    """
+    Computes mean inter-frame pixel difference across the interval.
+    Used to distinguish static lulls (driving straight/standing still) from
+    active visual gameplay setups (opening doors, running, combat).
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return 0.0
+        try:
+            step = 1.0 / sample_fps
+            curr_t = start_s
+            cap.set(cv2.CAP_PROP_POS_MSEC, curr_t * 1000)
+            ret, prev_frame = cap.read()
+            if not ret or prev_frame is None:
+                return 0.0
+            prev_gray = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
+            diffs = []
+            while curr_t < end_s:
+                curr_t += step
+                cap.set(cv2.CAP_PROP_POS_MSEC, curr_t * 1000)
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    break
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                # Downsample 4x for fast calculation
+                diff = np.mean(np.abs(gray[::4, ::4].astype(float) - prev_gray[::4, ::4].astype(float)))
+                diffs.append(diff)
+                prev_gray = gray
+            return float(np.mean(diffs)) if diffs else 0.0
+        finally:
+            cap.release()
+    except Exception as e:
+        print(f"[dead_air_cutter:visual-motion:warning] Motion check fallback: {e}")
+        return 0.0
+
+
+def detect_speech_gaps(
+    words_data: List[Dict[str, Any]],
+    total_duration: float,
+    min_gap_sec: float = 2.2,
+    breath_buffer: float = 0.3
+) -> List[Tuple[float, float]]:
+    """
+    Finds intervals where NO speech occurs for >= min_gap_sec.
+    Preserves breath_buffer seconds on each side of spoken words.
+    Returns list of (cut_start, cut_end) timestamps to remove.
+    """
+    if not words_data:
+        return []
+
+    valid_words = [
+        w for w in words_data
+        if (w.get("word") or w.get("text") or "").strip() and float(w.get("end", 0.0)) > float(w.get("start", 0.0))
+    ]
+    valid_words.sort(key=lambda x: float(x.get("start", 0.0)))
+
+    if not valid_words:
+        return []
+
+    cuts: List[Tuple[float, float]] = []
+
+    # 1. Opening gap before first spoken word
+    first_start = float(valid_words[0].get("start", 0.0))
+    if first_start >= (min_gap_sec + breath_buffer):
+        cut_s = 0.0
+        cut_e = round(first_start - breath_buffer, 3)
+        if (cut_e - cut_s) >= 0.8:
+            cuts.append((cut_s, cut_e))
+
+    # 2. Gaps between consecutive spoken words
+    for i in range(len(valid_words) - 1):
+        prev_end = float(valid_words[i].get("end", 0.0))
+        next_start = float(valid_words[i + 1].get("start", 0.0))
+        gap = next_start - prev_end
+        if gap >= min_gap_sec:
+            cut_s = round(prev_end + breath_buffer, 3)
+            cut_e = round(next_start - breath_buffer, 3)
+            if (cut_e - cut_s) >= 0.8:
+                cuts.append((cut_s, cut_e))
+
+    # 3. Trailing gap after last spoken word
+    last_end = float(valid_words[-1].get("end", 0.0))
+    if (total_duration - last_end) >= (min_gap_sec + breath_buffer):
+        cut_s = round(last_end + breath_buffer, 3)
+        cut_e = round(total_duration - 0.2, 3)
+        if (cut_e - cut_s) >= 0.8:
+            cuts.append((cut_s, cut_e))
+
+    # Merge overlapping or contiguous cuts
+    merged_cuts: List[Tuple[float, float]] = []
+    for cs, ce in cuts:
+        if not merged_cuts:
+            merged_cuts.append((cs, ce))
+        else:
+            last_cs, last_ce = merged_cuts[-1]
+            if cs <= last_ce + 0.2:
+                merged_cuts[-1] = (last_cs, max(last_ce, ce))
+            else:
+                merged_cuts.append((cs, ce))
+
+    return merged_cuts
+
+
 def detect_silence_stretches(
     video_path: str,
     noise_db: str = "-32dB",
-    min_duration: float = 1.5
+    min_duration: float = 2.2
 ) -> List[Tuple[float, float]]:
     """
-    Runs FFmpeg silencedetect to find all silence stretches >= min_duration.
+    Acoustic fallback: runs FFmpeg silencedetect when words_data is unavailable.
     Returns list of (start_sec, end_sec).
     """
     cmd = [
@@ -62,69 +176,119 @@ def detect_silence_stretches(
     return silences
 
 
+def adjust_words_for_cuts(
+    words_data: List[Dict[str, Any]],
+    valid_cuts: List[Tuple[float, float]]
+) -> List[Dict[str, Any]]:
+    """
+    Adjusts word start and end timestamps so they stay 100% in sync with
+    the newly concatenated video where dead-air segments were excised.
+    """
+    if not valid_cuts or not words_data:
+        return words_data
+
+    def shift_timestamp(t: float) -> float:
+        offset = 0.0
+        for c_start, c_end in valid_cuts:
+            if t >= c_end:
+                offset += (c_end - c_start)
+            elif t > c_start:
+                return round(c_start - offset, 3)
+        return round(t - offset, 3)
+
+    adjusted = []
+    for w in words_data:
+        w_copy = dict(w)
+        orig_s = float(w.get("start", 0.0))
+        orig_e = float(w.get("end", orig_s + 0.3))
+        new_s = shift_timestamp(orig_s)
+        new_e = shift_timestamp(orig_e)
+        if new_e <= new_s:
+            new_e = round(new_s + max(0.2, orig_e - orig_s), 3)
+        w_copy["start"] = new_s
+        w_copy["end"] = new_e
+        adjusted.append(w_copy)
+
+    return adjusted
+
+
 def trim_dead_air(
     input_video: str,
     output_video: str,
     words_data: Optional[List[Dict[str, Any]]] = None,
-    min_silence_sec: float = 1.5,
-    breath_buffer: float = 0.25,
-    noise_db: str = "-32dB"
-) -> Tuple[str, int]:
+    min_gap_sec: float = 2.2,
+    breath_buffer: float = 0.3,
+    noise_db: str = "-32dB",
+    motion_threshold: float = 15.5
+) -> Tuple[str, List[Dict[str, Any]], int]:
     """
-    Surgically remove dead air stretches > min_silence_sec.
-    Preserves breath_buffer seconds on each side of the speech boundary.
-    Returns (result_video_path, num_cuts_made).
+    Surgically remove dead-air stretches > min_gap_sec using Whisper speech gaps.
+    Cross-checks OpenCV visual motion: if visual motion >= motion_threshold (15.5),
+    the interval contains critical visual gameplay action (e.g. opening doors, combat)
+    and is strictly PRESERVED. Only static driving/standing lulls are excised.
     """
     probe = probe_media(input_video)
     total_dur = probe.get("duration", 0.0) or 0.0
-    if total_dur < (min_silence_sec * 2):
-        return input_video, 0
+    if total_dur < (min_gap_sec * 2):
+        return input_video, words_data or [], 0
 
-    raw_silences = detect_silence_stretches(input_video, noise_db=noise_db, min_duration=min_silence_sec)
-    if not raw_silences:
-        print(f"[dead_air_cutter] No dead-air stretches > {min_silence_sec:.1f}s found in {os.path.basename(input_video)}.")
-        return input_video, 0
+    candidate_cuts: List[Tuple[float, float]] = []
 
-    valid_cuts: List[Tuple[float, float]] = []
-    for s_start, s_end in raw_silences:
-        dur = s_end - s_start
-        if dur < min_silence_sec:
-            continue
-
-        # If words_data is available, check whether any word is spoken during this interval
-        if words_data:
-            has_word = any(
-                float(w.get("start", 0.0)) < s_end and float(w.get("end", 0.0)) > s_start
-                for w in words_data
-            )
-            if has_word:
+    if words_data and len(words_data) > 0:
+        candidate_cuts = detect_speech_gaps(
+            words_data=words_data,
+            total_duration=total_dur,
+            min_gap_sec=min_gap_sec,
+            breath_buffer=breath_buffer
+        )
+    else:
+        raw_silences = detect_silence_stretches(input_video, noise_db=noise_db, min_duration=min_gap_sec)
+        for s_start, s_end in raw_silences:
+            dur = s_end - s_start
+            if dur < min_gap_sec:
                 continue
+            cut_start = s_start + breath_buffer
+            cut_end = s_end - breath_buffer
+            if cut_end - cut_start >= 0.8:
+                candidate_cuts.append((round(cut_start, 3), round(cut_end, 3)))
 
-        cut_start = s_start + breath_buffer
-        cut_end = s_end - breath_buffer
-        if cut_end - cut_start >= 0.8:
-            valid_cuts.append((round(cut_start, 3), round(cut_end, 3)))
+    if not candidate_cuts:
+        print(f"[dead_air_cutter] All pauses are within natural breath margins (> {min_gap_sec:.1f}s). 0 cuts made.")
+        return input_video, words_data or [], 0
+
+    # Cross-check visual motion: never delete active gameplay setups (opening doors, combat, character reactions)
+    valid_cuts: List[Tuple[float, float]] = []
+    for cs, ce in candidate_cuts:
+        dur = ce - cs
+        if dur < 1.0:
+            continue
+        motion = compute_interval_visual_motion(input_video, cs, ce)
+        if motion >= motion_threshold:
+            print(f"[dead_air_cutter:visual-motion] Preserving visual setup: {cs:.2f}s -> {ce:.2f}s (dur: {dur:.2f}s, active motion: {motion:.2f} >= {motion_threshold:.1f})")
+        else:
+            print(f"[dead_air_cutter:visual-motion] Excising static dead-air lull: {cs:.2f}s -> {ce:.2f}s (dur: {dur:.2f}s, low motion: {motion:.2f} < {motion_threshold:.1f})")
+            valid_cuts.append((cs, ce))
 
     if not valid_cuts:
-        print(f"[dead_air_cutter] All pauses are within natural breath margins. 0 cuts made.")
-        return input_video, 0
+        print(f"[dead_air_cutter] All detected gaps contain active visual gameplay action. 0 cuts made.")
+        return input_video, words_data or [], 0
 
-    # Build active speech segments to keep
+    # Build active segments to keep
     active_segments: List[Tuple[float, float]] = []
     curr_pos = 0.0
 
     for c_start, c_end in valid_cuts:
-        if c_start - curr_pos >= 0.4:
+        if c_start - curr_pos >= 0.3:
             active_segments.append((curr_pos, c_start))
         curr_pos = max(curr_pos, c_end)
 
-    if total_dur - curr_pos >= 0.4:
+    if total_dur - curr_pos >= 0.3:
         active_segments.append((curr_pos, total_dur))
 
     if len(active_segments) <= 1:
-        return input_video, 0
+        return input_video, words_data or [], 0
 
-    # Extract segments and concatenate
+    # Extract segments and concatenate cleanly at CRF 14
     os.makedirs(os.path.dirname(os.path.abspath(output_video)), exist_ok=True)
     temp_dir = os.path.join(os.path.dirname(os.path.abspath(output_video)), "_temp_dead_air")
     os.makedirs(temp_dir, exist_ok=True)
@@ -163,9 +327,12 @@ def trim_dead_air(
         subprocess.run(cmd_concat, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         new_probe = probe_media(output_video)
-        saved_sec = total_dur - new_probe.get("duration", total_dur)
-        print(f"[dead_air_cutter] Surgically jump-cut {len(valid_cuts)} dead-air stretches ({saved_sec:.2f}s removed). New duration: {new_probe.get('duration'):.2f}s -> {output_video}")
-        return output_video, len(valid_cuts)
+        new_dur = new_probe.get("duration", total_dur)
+        saved_sec = total_dur - new_dur
+        print(f"[dead_air_cutter] Surgically jump-cut {len(valid_cuts)} static dead-air stretches ({saved_sec:.2f}s removed). New duration: {new_dur:.2f}s -> {output_video}")
+
+        adjusted_words = adjust_words_for_cuts(words_data or [], valid_cuts)
+        return output_video, adjusted_words, len(valid_cuts)
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

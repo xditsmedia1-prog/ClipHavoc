@@ -47,23 +47,23 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
   const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
   const baseFontSize = styleConfig?.typography?.baseFontSize || 82;
   const screamFontSize = styleConfig?.typography?.screamFontSize || 90;
-  const activeWordColor = styleConfig?.typography?.activeWordColor || '#FFFFFF';
+  const activeWordColor = styleConfig?.typography?.activeWordColor || '#FFE600';
   const inactiveWordColor = styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
-  const screamColor = styleConfig?.typography?.screamColor || '#39FF14';
+  const screamColor = styleConfig?.typography?.screamColor || '#FFE600';
   const screamFontItalic = styleConfig?.typography?.screamFontItalic ?? true;
-  const profanityColor = styleConfig?.typography?.profanityColor || '#FF3333';
+  const profanityColor = styleConfig?.typography?.profanityColor || '#FF2A2A';
   const bounceOnActive = styleConfig?.typography?.bounceOnActive ?? true;
   const strokeWidth = styleConfig?.typography?.strokeWidth ?? 3;
 
   const activeWordGlow =
     styleConfig?.typography?.activeWordGlow ||
-    '0 0 20px rgba(255, 235, 59, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
+    '0 0 20px rgba(255, 230, 0, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
   const screamGlow =
     styleConfig?.typography?.screamGlow ||
-    '0 0 28px #39FF14, 0 0 45px #FFE600, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
+    '0 0 24px rgba(255, 230, 0, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
   const profanityGlow =
     styleConfig?.typography?.profanityGlow ||
-    '0 0 24px #FF0000, 0 0 44px rgba(255, 0, 0, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
+    '0 0 24px #FF2A2A, 0 0 44px rgba(255, 42, 42, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
   const normalGlow =
     styleConfig?.typography?.normalGlow ||
     '0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
@@ -75,15 +75,13 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
     '0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)';
   const seamThickness = styleConfig?.layout?.seamThickness ?? 4;
   const captionY = styleConfig?.layout?.captionY ?? 960;
-  const narratorTagY = styleConfig?.layout?.narratorTagY ?? 850;
+  const narratorTagY = styleConfig?.layout?.narratorTagY ?? 780;
   const narratorTagColor = styleConfig?.layout?.narratorTagColor || '#00F0FF';
 
-  // Climax freeze detection
-  const isFrozen = climaxFreeze?.enabled && currentTime >= climaxFreeze.startTime;
-  const freezeEmoji = climaxFreeze?.emoji || styleConfig?.pacing?.climaxFreezeEmoji || '💀';
+  // Climax freeze detection (only when enabled with valid startTime)
+  const isFrozen = Boolean(climaxFreeze?.enabled && climaxFreeze.startTime > 0 && currentTime >= climaxFreeze.startTime);
 
   // 2. Sidechain Audio Ducking & Volume Calculation
-  // Whenever an impact/comedy SFX cue hits, duck BGM down to ~25% and subtly dip gameplay audio (~82%) across an 18-frame window
   let minBgmDuck = 1.0;
   let minGameplayDuck = 1.0;
 
@@ -91,13 +89,6 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
   for (const cue of sfxCues) {
     if (cue.time >= 0.5 && (cue.role === 'impact' || cue.role === 'comedy')) {
       hitTimes.push(cue.time);
-    }
-  }
-  for (const imp of impacts) {
-    if (imp.time >= 1.0 && (imp.type === 'scream_zoom' || imp.type === 'micro_shake')) {
-      if (!hitTimes.some((t) => Math.abs(t - imp.time) < 0.2)) {
-        hitTimes.push(imp.time);
-      }
     }
   }
 
@@ -122,61 +113,9 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
   const currentBgmVolume = isFrozen ? 0 : bgmVolume * minBgmDuck;
   const currentGameplayVolume = minGameplayDuck;
 
-  // 3. Micro-shakes, zooms, and flashes from active impacts (GUARD: Never fire before t = 1.0s)
-  let shakeX = 0;
-  let shakeY = 0;
-  let shakeRot = 0;
-  let zoomScale = 1.0;
-  let flashOpacity = 0.0;
-  let facecamZoom = 1.0;
-
-  if (currentTime >= 1.0) {
-    // Process legacy impacts
-    for (const impact of impacts) {
-      if (impact.time < 1.0) continue;
-      const impactFrame = Math.round(impact.time * fps);
-      const diff = frame - impactFrame;
-
-      if (diff >= 0 && diff < 30) {
-        if (impact.type === 'micro_shake' && diff < 24) {
-          const decay = Math.max(0, 1 - diff / 18);
-          shakeX += Math.sin(diff * 3.4) * 16 * decay;
-          shakeY += Math.cos(diff * 4.2) * 14 * decay;
-          shakeRot += Math.sin(diff * 2.6) * 1.8 * decay;
-        } else if (impact.type === 'scream_zoom') {
-          if (diff < 22) {
-            const decay = Math.max(0, 1 - diff / 22);
-            zoomScale = Math.max(zoomScale, 1.0 + 0.12 * decay);
-            shakeX += Math.sin(diff * 5.0) * 8 * decay;
-            shakeY += Math.cos(diff * 4.0) * 8 * decay;
-          }
-          const progress = diff / 30;
-          const bounce = Math.sin((1 - progress) * (Math.PI / 2));
-          facecamZoom = Math.max(facecamZoom, 1.0 + 0.07 * bounce);
-        } else if (impact.type === 'flash_cut' && !effectiveHideLogos && diff < 24) {
-          const decay = Math.max(0, 1 - diff / 12);
-          flashOpacity = Math.max(flashOpacity, 0.9 * decay);
-          zoomScale = Math.max(zoomScale, 1.0 + 0.06 * decay);
-        }
-      }
-    }
-
-    // Also trigger micro-shakes/scream zooms from sfxCues with role == 'impact'
-    for (const cue of sfxCues) {
-      if (cue.time < 1.0 || cue.role !== 'impact') continue;
-      const cueFrame = Math.round(cue.time * fps);
-      const diff = frame - cueFrame;
-      if (diff >= 0 && diff < 24) {
-        const decay = Math.max(0, 1 - diff / 22);
-        zoomScale = Math.max(zoomScale, 1.0 + 0.10 * decay);
-        shakeX += Math.sin(diff * 4.5) * 7 * decay;
-        shakeY += Math.cos(diff * 3.8) * 7 * decay;
-        const progress = diff / 26;
-        const bounce = Math.sin((1 - progress) * (Math.PI / 2));
-        facecamZoom = Math.max(facecamZoom, 1.0 + 0.06 * bounce);
-      }
-    }
-  }
+  // 3. Steady Camera: Screen shake, reaction zoom snaps completely deleted
+  const facecamZoom = 1.0;
+  const flashOpacity = 0.0;
 
   // 4. Compute Cropping Geometry for 50/50 Split (1080x960 each pane)
   const paneW = 1080;
@@ -233,14 +172,15 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
   }, [words]);
 
   // Find active chunk strictly within [chunk.start, chunk.end + 0.15s]
-  const activeChunk = React.useMemo(() => {
-    return chunks.find((c) => {
+  const activeChunkIndex = React.useMemo(() => {
+    return chunks.findIndex((c) => {
       const chunkStart = c[0].start;
       const chunkEnd = c[c.length - 1].end;
       return currentTime >= chunkStart && currentTime <= chunkEnd + 0.15;
     });
   }, [chunks, currentTime]);
 
+  const activeChunk = activeChunkIndex >= 0 ? chunks[activeChunkIndex] : null;
   const activeWordsToDisplay = activeChunk || [];
 
   // Narrator Tags
@@ -252,10 +192,7 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
     <AbsoluteFill
       style={{
         backgroundColor: '#000000',
-        transform:
-          currentTime >= 1.0
-            ? `translate(${shakeX}px, ${shakeY}px) rotate(${shakeRot}deg) scale(${zoomScale})`
-            : 'none',
+        transform: 'none',
         transformOrigin: 'center center',
         overflow: 'hidden',
         fontFamily,
@@ -325,6 +262,7 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
             {topVideoSrc && topVideoSrc.trim() ? (
               <Video
                 src={staticFile(topVideoSrc)}
+                volume={0}
                 style={{
                   width: paneW,
                   height: paneH,
@@ -334,6 +272,7 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
             ) : (
               <Video
                 src={staticFile(videoSrc)}
+                volume={0}
                 style={{
                   position: 'absolute',
                   left: `${fcLeft}px`,
@@ -471,22 +410,34 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
       {/* ---------------- 5. CENTER-SEAM CAPTIONS ---------------- */}
       {!isFrozen && activeWordsToDisplay.length > 0 ? (
         <div
+          key={`chunk-${activeChunkIndex}`}
           style={{
             position: 'absolute',
             top: captionY,
-            left: (paneW - 940) / 2,
-            width: 940,
-            maxWidth: 940,
+            left: 0,
+            width: '100%',
             transform: 'translateY(-50%)',
             display: 'flex',
-            flexWrap: 'wrap',
             justifyContent: 'center',
             alignItems: 'center',
-            gap: 16,
+            padding: '28px 40px',
+            overflow: 'visible',
             zIndex: 25,
             pointerEvents: 'none',
           }}
         >
+          <div
+            style={{
+              maxWidth: 880,
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'center',
+              alignItems: 'center',
+              gap: 16,
+              lineHeight: 1.15,
+              overflow: 'visible',
+            }}
+          >
           {(() => {
             const totalChars = activeWordsToDisplay.reduce((acc, w) => acc + w.text.length, 0);
             const fontScale = totalChars > 22 ? 0.72 : totalChars > 16 ? 0.85 : 1.0;
@@ -499,22 +450,15 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
               const wordElapsed = Math.max(0, (currentTime - w.start) * fps);
               const popScale =
                 isCurrent && bounceOnActive
-                  ? 1.0 + Math.max(0, 0.16 * Math.exp(-wordElapsed * 0.15))
+                  ? 1.0 + Math.max(0, 0.05 * Math.exp(-wordElapsed * 0.15))
                   : 1.0;
 
               let color = inactiveWordColor;
               let glow = normalGlow;
-              let fontStyle: 'normal' | 'italic' = 'normal';
-              let transformSkew = 'none';
               const baseSize = isScream ? screamFontSize : baseFontSize;
               const fontSize = Math.round(baseSize * fontScale);
 
-              if (isScream) {
-                color = isCurrent ? screamColor : '#FFE600';
-                fontStyle = screamFontItalic ? 'italic' : 'normal';
-                transformSkew = screamFontItalic ? 'skewX(-10deg)' : 'none';
-                glow = screamGlow;
-              } else if (isProfanity) {
+              if (isProfanity) {
                 color = profanityColor;
                 glow = profanityGlow;
               } else if (isCurrent) {
@@ -527,19 +471,22 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
 
               return (
                 <span
-                  key={`word-${i}-${w.start}`}
+                  key={`word-${activeChunkIndex}-${i}-${w.text}`}
                   style={{
                     fontFamily,
                     fontWeight: 900,
-                    fontStyle,
+                    fontStyle: 'normal',
                     fontSize,
                     color,
                     textShadow: glow,
-                    transform: `${transformSkew} scale(${popScale})`,
-                    transition: 'transform 0.05s ease-out',
+                    WebkitTextStroke: `${strokeWidth}px #000000`,
+                    paintOrder: 'stroke fill',
+                    transform: `scale(${popScale})`,
+                    transformOrigin: 'center center',
                     letterSpacing: '-0.02em',
                     textTransform: 'uppercase',
                     display: 'inline-block',
+                    lineHeight: 1.15,
                   }}
                 >
                   {w.text}
@@ -547,39 +494,11 @@ export const ClipHavocShort: React.FC<ClipManifest> = ({
               );
             });
           })()}
-        </div>
-      ) : null}
-
-      {/* ---------------- 6. CLIMAX FREEZE EMOJI POP ---------------- */}
-      {isFrozen ? (
-        <div
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            width: width,
-            height: height,
-            backgroundColor: 'rgba(0, 0, 0, 0.35)',
-            display: 'flex',
-            justifyContent: 'center',
-            alignItems: 'flex-start',
-            zIndex: 40,
-            pointerEvents: 'none',
-          }}
-        >
-          <div
-            style={{
-              position: 'absolute',
-              top: 785,
-              fontSize: 130,
-              transform: `scale(${1.0 + Math.sin((currentTime - climaxFreeze.startTime) * 8) * 0.1})`,
-              filter: 'drop-shadow(0 16px 32px rgba(0,0,0,0.9))',
-            }}
-          >
-            {freezeEmoji}
           </div>
         </div>
       ) : null}
+
+      {/* ---------------- 6. CLIMAX FREEZE EMOJI POP (REMOVED) ---------------- */}
 
       {/* ---------------- 7. LIGHT-LEAK / FLASH OVERLAY (GUARD: Never on Frame 0) ---------------- */}
       {flashOpacity > 0 && currentTime >= 1.0 ? (

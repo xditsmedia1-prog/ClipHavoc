@@ -1,0 +1,66 @@
+{
+  "style_name": "viral_split_topcam",
+  "description": "Reference 40/60 vertical layout: Top facecam (1080x768) + Bottom gameplay (1080x1152) with 3s white rounded hook card (y=805) and seam-safe subtitles (y=675)",
+  "layout_mode": "split_topcam",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "background_color": "#000000"
+  },
+  "facecam_panel": {
+    "position": "top",
+    "x": 0,
+    "y": 0,
+    "width": 1080,
+    "height": 768,
+    "crop_aspect_ratio": 1.406
+  },
+  "gameplay_panel": {
+    "position": "bottom",
+    "x": 0,
+    "y": 768,
+    "width": 1080,
+    "height": 1152,
+    "crop_aspect_ratio": 0.9375
+  },
+  "facecam_crop": [435, 615, 34, 288],
+  "gameplay_crop": [0, 1080, 454, 1466],
+  "divider": {
+    "enabled": false,
+    "color": "#000000",
+    "thickness": 0,
+    "y_position": 768
+  },
+  "hook_card": {
+    "enabled": true,
+    "start_time": 0.0,
+    "end_time": 3.0,
+    "width": 920,
+    "y_position": 805,
+    "border_radius": 28,
+    "background_color": "#FFFFFF",
+    "text_color": "#000000",
+    "font_family": "Arial Bold",
+    "font_size": 48
+  },
+  "typography": {
+    "font_family": "Impact",
+    "font_size_subtitles": 54,
+    "active_word_color": "#FFE600",
+    "inactive_word_color": "#FFFFFF",
+    "outline_color": "#000000",
+    "outline_width": 5,
+    "safe_zone_y": 675,
+    "profanity_masking": true
+  },
+  "zoom": {
+    "enabled": false,
+    "scale": 1.15
+  },
+  "audio": {
+    "enable_bgm": false,
+    "sfx_enabled": false,
+    "target_lufs": -14.0,
+    "true_peak_dbtp": -1.0
+  }
+}

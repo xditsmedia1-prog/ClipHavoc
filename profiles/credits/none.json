@@ -1,0 +1,24 @@
+{
+  "credit_name": "none",
+  "description": "Default clean export: zero headers, zero ending CTAs, zero watermarks",
+  "enabled": false,
+  "header": {
+    "enabled": false
+  },
+  "cta": {
+    "enabled": false
+  },
+  "watermark": {
+    "enabled": false
+  },
+  "social_metadata": {
+    "creator_tag": "#Gaming",
+    "campaign_tags": [
+      "#Gaming",
+      "#GTA6",
+      "#GamingClips",
+      "#Shorts"
+    ],
+    "default_description_cta": "Subscribe for daily high-energy clips!"
+  }
+}

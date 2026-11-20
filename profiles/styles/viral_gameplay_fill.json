@@ -1,0 +1,45 @@
+{
+  "style_name": "viral_gameplay_fill",
+  "description": "Full-screen 1080x1920 vertical center gameplay crop with zero facecam blur and safe-zone ASS captions",
+  "layout_mode": "gameplay_fill",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "background_color": "#000000"
+  },
+  "gameplay_fill": {
+    "width": 1080,
+    "height": 1920,
+    "crop_aspect_ratio": 0.5625
+  },
+  "divider": {
+    "enabled": false
+  },
+  "hook_pill": {
+    "enabled": false
+  },
+  "top_headline": {
+    "enabled": false
+  },
+  "typography": {
+    "font_family": "Impact",
+    "font_size_subtitles": 54,
+    "active_word_color": "#FFE600",
+    "inactive_word_color": "#FFFFFF",
+    "outline_color": "#000000",
+    "outline_width": 5,
+    "safe_zone_y": 1420,
+    "profanity_masking": true,
+    "hide_during_silence": true
+  },
+  "zoom": {
+    "enabled": false,
+    "scale": 1.15
+  },
+  "audio": {
+    "enable_bgm": false,
+    "sfx_enabled": false,
+    "target_lufs": -14.0,
+    "true_peak_dbtp": -1.0
+  }
+}

@@ -1,0 +1,65 @@
+# Environment variables & secrets
+.env
+*.env
+cookies.txt
+*.pem
+*.key
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv/
+venv/
+env/
+ENV/
+
+# Node & Remotion build artifacts
+node_modules/
+remotion/node_modules/
+remotion/dist/
+remotion/.cache/
+remotion/public/job/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Media and Output directories (Video files are large & binary)
+output/
+_archive/
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.ts
+*.m3u8
+
+# Keep essential starter sound assets in assets/
+!assets/sfx/*.wav
+!assets/bgm/*.wav
+
+# IDE & OS junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

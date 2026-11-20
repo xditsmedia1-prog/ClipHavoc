@@ -1,0 +1,25 @@
+{
+  "name": "cliphavoc-remotion-renderer",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "High-retention isolated Remotion Shorts rendering engine",
+  "scripts": {
+    "build": "remotion render ClipHavocShort",
+    "preview": "remotion preview"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.0",
+    "@remotion/google-fonts": "^4.0.0",
+    "@remotion/media": "^4.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "typescript": "^5.6.3"
+  }
+}

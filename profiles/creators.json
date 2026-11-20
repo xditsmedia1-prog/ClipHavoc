@@ -1,0 +1,103 @@
+{
+  "creators": {
+    "CarryisLive": {
+      "name": "CarryisLive",
+      "handle": "@CarryisLive",
+      "channel_url": "https://www.youtube.com/@CarryisLive",
+      "region": "in",
+      "spoken_language": "hi",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "off",
+      "facecam_crop": { "xPct": 0.74, "yPct": 0.02, "wPct": 0.25, "hPct": 0.32 },
+      "tags": ["#CarryisLive", "#CarryMinati", "#GTA", "#Gaming", "#Shorts", "#Viral"]
+    },
+    "Shreeman Legend Live": {
+      "name": "Shreeman Legend Live",
+      "handle": "@ShreemanLegendLive",
+      "channel_url": "https://www.youtube.com/@ShreemanLegendLive",
+      "region": "in",
+      "spoken_language": "hi",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "off",
+      "facecam_crop": { "xPct": 0.01, "yPct": 0.02, "wPct": 0.25, "hPct": 0.32 },
+      "tags": ["#ShreemanLegend", "#ShreemanLegendLive", "#GTA", "#Gaming", "#Shorts", "#Viral"]
+    },
+    "Live Insaan": {
+      "name": "Live Insaan",
+      "handle": "@LiveInsaan",
+      "channel_url": "https://www.youtube.com/@LiveInsaan",
+      "region": "in",
+      "spoken_language": "hi",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "off",
+      "facecam_crop": { "xPct": 0.74, "yPct": 0.62, "wPct": 0.25, "hPct": 0.32 },
+      "tags": ["#LiveInsaan", "#TriggeredInsaan", "#GTA", "#Gaming", "#Shorts", "#Viral"]
+    },
+    "MortaL": {
+      "name": "MortaL",
+      "handle": "@MortaLyt",
+      "channel_url": "https://www.youtube.com/@MortaLyt",
+      "region": "in",
+      "spoken_language": "hi",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "off",
+      "facecam_crop": { "xPct": 0.74, "yPct": 0.02, "wPct": 0.25, "hPct": 0.32 },
+      "tags": ["#MortaL", "#MortaLyt", "#SoulMortal", "#GTA", "#Gaming", "#Shorts", "#Viral"]
+    },
+    "Jynxzi": {
+      "name": "Jynxzi",
+      "handle": "@jynxzi",
+      "channel_url": "https://www.youtube.com/@jynxzi",
+      "region": "intl",
+      "spoken_language": "en",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "auto",
+      "facecam_crop": { "xPct": 0.698, "yPct": 0.537, "wPct": 0.302, "hPct": 0.463 },
+      "facecam_topleft": { "xPct": 0.0, "yPct": 0.0, "wPct": 0.25, "hPct": 0.35 },
+      "tags": ["#Jynxzi", "#GTA6", "#Gaming", "#Shorts", "#Viral", "#GamingClips"]
+    },
+    "Kai Cenat Live": {
+      "name": "Kai Cenat Live",
+      "handle": "@KaiCenatLive",
+      "channel_url": "https://www.youtube.com/@KaiCenatLive",
+      "region": "intl",
+      "spoken_language": "en",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "auto",
+      "facecam_crop": { "xPct": 0.018, "yPct": 0.395, "wPct": 0.165, "hPct": 0.210 },
+      "tags": ["#KaiCenat", "#GTA6", "#Gaming", "#Shorts", "#Viral", "#GamingClips"]
+    },
+    "IShowSpeed": {
+      "name": "IShowSpeed",
+      "handle": "@IShowSpeed",
+      "channel_url": "https://www.youtube.com/@IShowSpeed",
+      "region": "intl",
+      "spoken_language": "en",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "auto",
+      "facecam_crop": { "xPct": 0.0, "yPct": 0.428, "wPct": 0.202, "hPct": 0.174 },
+      "facecam_topleft": { "xPct": 0.0, "yPct": 0.0, "wPct": 0.25, "hPct": 0.28 },
+      "tags": ["#IShowSpeed", "#Speed", "#GTA6", "#Gaming", "#Shorts", "#Viral"]
+    },
+    "Lacy": {
+      "name": "Lacy",
+      "handle": "@Lacy",
+      "channel_url": "https://www.youtube.com/@Lacy",
+      "region": "intl",
+      "spoken_language": "en",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "auto",
+      "facecam_crop": { "xPct": 0.0, "yPct": 0.0, "wPct": 0.258, "hPct": 0.257 },
+      "facecam_topleft": { "xPct": 0.0, "yPct": 0.0, "wPct": 0.258, "hPct": 0.257 },
+      "tags": ["#Lacy", "#GTA6", "#Gaming", "#Shorts", "#Viral"]
+    }
+  }
+}

@@ -1,115 +1,151 @@
-# GTA Clip Studio — Autonomous Stream Clipping & Viral Short Workflow
+# Viral Shorts Engine — Autonomous Broadcast Clipping & 9:16 Remotion Pipeline
 
-This repository contains the complete standalone Python engine developed in `c:\gta clip` for autonomously discovering high-energy moments from gaming livestreams and producing broadcast-grade 9:16 vertical shorts (YouTube Shorts, TikTok, Instagram Reels) with 50/50 streamer split framing, dynamic reaction zoom, kinetic subtitles, and royalty-free audio mastering.
+An autonomous end-to-end Python + Remotion engine for discovering viral moments from gaming livestreams and broadcasts, transforming them into broadcast-grade 9:16 vertical shorts (`1080×1920 @ 60fps`) with AI director selection, speech-gap dead-air cutting, peak-synced audio mastering, modular kinetic subtitle presets, and platform safe-zone compliance.
 
 ---
 
-## File Catalog & Architecture
+## Architecture & Directory Overview
 
 ```
 c:\gta clip\
+├── presets/                              # Reusable style & brand kit presets
+│   ├── reach_zero_logo.json              # 50/50 split, edge-to-edge facecam, #FFE600 active pop (baseline)
+│   ├── viral_pop.json                    # 1–2 word punch burst with spring scale dynamics
+│   ├── glow_pill.json                    # Glassmorphic rounded pill with ±1 context word dimming
+│   ├── minimal_bar.json                  # Clean dark pill bar with colored left accent border
+│   └── clean_authority.json              # Agency-style lower-chest subtitle bar
 │
-├── 1. STREAM INGESTION & CAPTURE
-│   ├── download_tomo_5clips.py        # Authenticated yt-dlp downloader for stream segments
-│   ├── check_live_hls.py              # Live stream HLS manifest probe & parser
-│   ├── inspect_stream.py              # FFprobe stream metadata & codec inspector
-│   ├── inspect_stream4.py             # Stream format, resolution & audio track analyzer
-│   ├── parse_m3u8.py                  # Live chunk playlist parser
-│   ├── probe_timestamps.py            # Stream segment timestamp validator
-│   └── probe_tomo_stream.py           # Multi-hour VOD timestamp seeker
+├── workflow/                             # Pipeline orchestration engine
+│   ├── viral_short_pipeline.py           # Master CLI orchestrator (--input, --restyle, --stills, --preset)
+│   ├── remotion_bridge.py                # Manifest builder, FFmpeg pre-filtering, and Remotion CLI bridge
+│   ├── style_registry.py                 # Preset loading, override validation, and AI prompt restyling
+│   ├── layout_ranges.py                  # Dynamic layout ranges sidecar & aspect-ratio fit guards
+│   ├── dead_air_cutter.py                # Speech-gap dead-air cutter with 4ms micro-fades & loud-pause protection
+│   ├── sfx_scanner.py                    # SHA-256 cached SFX acoustic catalog & transient snap detection
+│   └── gemini_director.py                # Gemini AI director for transcript scoring & cold-open hook selection
 │
-├── 2. SIGNAL ANALYSIS & AI TRANSCRIPTION
-│   ├── scan_stream_energy.py          # Audio RMS energy & loudness spike detector
-│   ├── scan_candidates.py             # Heuristic viral candidate interval finder
-│   ├── batch_transcribe_tomo.py       # OpenAI Whisper word-level timestamp synchronizer
-│   ├── batch_transcribe_5clips.py     # Multi-clip batch transcription pipeline
-│   ├── check_cand_transcripts.py      # Transcript candidate inspector
-│   └── words_output_utf8.txt          # Exported word timing verification data
+├── remotion/                             # Remotion 4.0 React rendering composition
+│   ├── src/
+│   │   ├── Root.tsx                      # Composition registry (ClipHavocShort & ReviewSheet)
+│   │   ├── ClipHavocShort.tsx            # Main 9:16 vertical composition with dual-pane layout & ducting
+│   │   ├── ReviewSheet.tsx               # 5-panel contact sheet composition with dashed safe-zone overlays
+│   │   ├── theme.ts                      # Universal SAFE margins (288px top, 672px bottom, 192px right rail)
+│   │   ├── fonts.ts                      # Singleton font loader with delayRender/continueRender safety
+│   │   ├── types.ts                      # Zod manifest schemas (Word, LayoutRange, StyleConfig, etc.)
+│   │   └── styles/captions/              # Modular caption plugins (zero CSS @keyframes / transitions)
+│   │       ├── ReachDefault.tsx          # Exact baseline yellow-pop kinetic captions
+│   │       ├── ViralPop.tsx              # Single/dual-word punch burst
+│   │       ├── GlowPill.tsx              # Modern HUD glassmorphic pill
+│   │       ├── MinimalBar.tsx            # Understated corporate pill
+│   │       └── CleanAuthority.tsx        # Lower-third agency layout
+│   └── public/
+│       ├── fonts/                        # Bundled Montserrat weights for offline Chromium rendering
+│       └── sfx/                          # Transient-scanned royalty-free audio cues
 │
-├── 3. 50/50 SPLIT VIDEO RENDERING
-│   ├── render_tomo_split_50_50.py     # Production 50/50 compositor (bottom-right webcam)
-│   ├── render_all_5_shorts.py         # Production 50/50 compositor (bottom-left webcam)
-│   ├── render_tomo_campaign_shorts.py # Single-pane full vertical compositor
-│   ├── generate_audio_assets.py       # Algorithmic SFX & BGM wave synthesizer
-│   ├── test_tomo_split_layout.py      # Layout inspection test script
-│   └── test_tomo_cta_frame.py         # Campaign CTA overlay visual test script
+├── profiles/
+│   └── creators.json                     # Roster of creator webcam/gameplay coordinates & safe-zone offsets
 │
-├── 4. VERIFICATION & QUALITY ASSURANCE
-│   ├── verify_all_tomo.py             # EBU R128 (-14 LUFS) & 1080x1920 @ 60fps QA tester
-│   ├── verify_all_shorts.py           # Batch shorts technical spec verifier
-│   └── cleanup_old_materials.py       # Safe disk cleanup script
-│
-├── 5. SPECIFICATIONS & ASSETS
-│   ├── ORIGINAL_CREATOR_PROMPTS_AND_SPECS.md # Complete prompt history and campaign briefs
-│   ├── .agents/skills/viral-short-creation/SKILL.md # Standardized Agent Skill specification
-│   ├── requirements.txt               # Python package dependencies
-│   └── assets/                        # Royalty-free audio assets
-│       ├── sfx/                       # whoosh.wav, bell_ding.wav, impact_boom.wav, pop.wav, riser.wav
-│       └── bgm/                       # trending_groove.wav
+└── assets/
+    ├── sfx/                              # Acoustic SFX library (whoosh, impacts, risers, comedy)
+    └── bgm/                              # Royalty-free background grooves (trending_groove.wav)
 ```
 
 ---
 
-## The 5-Step Pipeline Walkthrough
+## Core Engine Capabilities
 
-### Step 1: Detect Live Streams & Inspect Broadcasts
-- **Files**: `check_live_hls.py`, `inspect_yt_page.py`, `inspect_stream.py`
-- Uses `yt-dlp` and `ffmpeg` to probe live stream URLs, read HLS `.m3u8` manifests, and inspect stream parameters (resolution, fps, audio channels, live latency).
+### 1. Audio Mastering & Loud-Pause Protection
+- **4ms Micro-Fades:** Jump-cuts inside `dead_air_cutter.py` apply symmetrical 4ms cosine fades (`afade`) to eliminate audio pops and clicks.
+- **Loud-Pause Protection:** Speech gaps $>2.2\text{s}$ are checked in $0.1\text{s}$ RMS windows against the clip's median speech RMS. Loud reactions, laughter, screams, and explosions ($\ge 0.75$ of speech level) are protected from cutting alongside OpenCV visual motion checks ($\ge 15.5$).
+- **Acoustic SFX Catalog & Peak-Snapping:** `sfx_scanner.py` caches transient peaks and dynamic ranges across `assets/sfx/`. SFX triggers are snapped to exact audio peaks or cold-open cuts ($2.1\text{s}$).
+- **ITU-R BS.1770 Loudness Compliance:** Every render is mastered to $-14.0 \pm 0.5\text{ LUFS}$ integrated loudness, true peak $\le -2.0\text{ dBTP}$, and dynamic range $LRA \ge 7.0\text{ LU}$.
 
-### Step 2: Capture Stream Segments
-- **File**: `download_tomo_5clips.py`
-- Downloads high-energy segments directly from live or archived YouTube streams using yt-dlp's `--download-sections` and `--js-runtimes node`:
-  ```bash
-  python -m yt_dlp --cookies cookies.txt --download-sections "*00:20:00-00:20:35" -f "bestvideo[height<=720]+bestaudio/best" -o "segment.mp4" {STREAM_URL}
-  ```
+### 2. Remotion Video Engine with ANGLE Swangle Compositing
+- Rendered via Chromium headless using `--gl=swangle` and `--concurrency=4` on Windows to eliminate GPU dirty-rectangle artifacts, stroke ghosting, and ANGLE tile caching bugs.
+- **Pre-Upscale & CAS Sharpening:** FFmpeg pre-crops and sharpens the top facecam (`scale=1080:960:flags=lanczos, cas=0.65, unsharp`) and gameplay (`cas=0.45, eq=contrast=1.10`) at `-crf 14` before handing frames to Remotion for artifact-free scaling.
+- **Pure Frame-Driven Math:** Zero CSS `transition` or `@keyframes`—all scale bounces, opacities, and offsets are computed using Remotion's `interpolate()`, `spring()`, and `useCurrentFrame()`.
 
-### Step 3: Discover Moments & Transcribe Word Timestamps
-- **Files**: `scan_stream_energy.py`, `batch_transcribe_tomo.py`
-- Converts audio to mono 16kHz for lightweight processing.
-- Measures audio loudness and energy variance spikes to isolate excitement and laughter peaks.
-- Runs OpenAI Whisper (`base` or `small` model) with word timestamps enabled (`word_timestamps=True`).
-- Output saved as structured JSON (`tomo_clip1_words.json`), where every word has `start`, `end`, and `word` text.
+### 3. Modular Style & Layout Registry
+- **5 Built-in Presets:**
+  - `reach_zero_logo`: Baseline esports look with 50/50 edge-to-edge facecam, neon white seam, `#FFE600` active word pop, and heavy stroke.
+  - `viral_pop`: High-retention 1–2 word punch bursts with spring physics.
+  - `glow_pill`: Sleek glassmorphic rounded pill behind the active word with context word dimming and ambient glow.
+  - `minimal_bar`: Subtle dark backdrop bar with colored vertical accent bar.
+  - `clean_authority`: Lower-chest agency subtitles with letter tracking.
+- **Parameter Validation & Whitelisting:** `validate_overrides()` clamps font sizes ($48 \le \text{size} \le 130$), validates hex color codes, and safely drops unrecognized parameters without failing.
 
-### Step 4: 50/50 Split Framing, Subtitles, Dynamic Zoom & Overlays
-- **Files**: `render_tomo_split_50_50.py`, `render_all_5_shorts.py`
-- **Canvas Resolution**: `1080 × 1920` (9:16 vertical) @ 60.0 fps.
-- **Top Panel (`0:960`)**: Center gameplay cropped to `9:8` ratio (`1.125`). Removes chat and UI clutter.
-- **Bottom Panel (`960:1920`)**: Streamer facecam cropped to `9:8` ratio (`1.125`).
-  - *Bottom-Right Facecam (Tomo)*: Crop `[405:715, 924:1272]`.
-  - *Bottom-Left Facecam (Speed)*: Crop `[300:455, 15:190]`.
-- **Divider**: Electric cyan neon glowing line at `y = 960`.
-- **Dynamic Zoom**: Eased sine bell curve (`1.12× – 1.18×`) applied to the facecam during emotional peaks.
-- **Subtitles (`y = 890`)**: Word-by-word synced animated subtitles with active word highlighted in `#FFE600`.
-- **Overlays**:
-  - Top persistent watermark: `CREATOR | @Handle` (`y = 65`).
-  - Top hook badge: In first 3s with cyan border and yellow text (`y = 155`) paired with `whoosh.wav`.
-  - Ending CTA card: In final 3.5s with red YouTube play button, *"SUBSCRIBE TO [NAME] ON YOUTUBE"*, and `bell_ding.wav` chime.
+### 4. Fast Restyle Mode (`--restyle`)
+- Every pipeline execution emits a persistent `<output_stem>.manifest.json` containing the transcription, cuts, SFX timings, and layout ranges.
+- Running `--restyle <manifest.json> --preset <preset>` skips the entire YouTube download, Whisper transcription, and dead-air cutting stages, re-rendering with new fonts, colors, and layouts in seconds.
 
-### Step 5: Audio Mastering & Deliverable Output
-- **Files**: `verify_all_tomo.py`, `output/`
-- Streams dialogue, discrete SFX, and ducked background groove (`vol = 0.05`).
-- Normalizes final audio through FFmpeg `loudnorm=I=-14:LRA=7:tp=-1` (EBU R128 compliance).
-- Outputs production MP4s directly into `output/` directory.
+### 5. Safe-Zone Contact Review Sheets (`--stills`)
+- Passing `--stills` renders a 5-panel contact sheet (`<output_stem>_sheet.jpg`) showing key moments (`HOOK`, `EARLY SETUP`, `MID-CLIP CONFLICT`, `CLIMAX REACTION`, `OUTRO / LATE`).
+- Overlays universal platform UI exclusion zones:
+  - **Cyan Box ($792 \times 960$):** Primary safe content zone.
+  - **Red Top Zone ($288\text{px}$):** Header search and platform icons.
+  - **Red Bottom Zone ($672\text{px}$):** Captions, username, description, sound titles.
+  - **Yellow Right Rail ($192\text{px}$):** Like, comment, share, bookmark, and sound-disc buttons.
 
 ---
 
-## Instructions for Another AI / Developer
+## Quickstart & CLI Usage
 
-To execute this workflow on any computer or cloud server:
+### Prerequisites
+- Python 3.10+
+- Node.js 18+ and npm
+- FFmpeg installed and available in system `PATH`
+- NVIDIA GPU with NVENC (recommended; CPU x264 fallback included)
 
 ```bash
-# 1. Install dependencies
+# 1. Install Python dependencies
 pip install -r requirements.txt
 
-# 2. Synthesize royalty-free sound effects & BGM
-python generate_audio_assets.py
-
-# 3. Transcribe speech with word-level timestamps
-python batch_transcribe_tomo.py
-
-# 4. Render 50/50 split vertical shorts
-python render_tomo_split_50_50.py
-
-# 5. Verify compliance (1080x1920, 60fps, -14 LUFS loudness)
-python verify_all_tomo.py
+# 2. Install Remotion dependencies
+cd remotion
+npm install
+cd ..
 ```
+
+---
+
+### Running the Master Pipeline
+
+#### 1. Generate a Viral Short from a Stream or Video
+```bash
+python workflow/viral_short_pipeline.py -i "https://youtu.be/..." --campaign lacy --preset reach_zero_logo -o output/shorts/lacy_short.mp4
+```
+
+#### 2. Generate Safe-Zone Review Sheet Preview Only (<10s)
+```bash
+python workflow/viral_short_pipeline.py -i "input_video.mp4" --preset glow_pill --stills -o output/shorts/preview.mp4
+```
+
+#### 3. Restyle an Existing Short in Seconds (No Whisper Re-run)
+```bash
+python workflow/viral_short_pipeline.py --restyle "output/shorts/lacy_short.manifest.json" --preset viral_pop -o output/shorts/lacy_viral_pop.mp4
+```
+
+#### 4. Restyle with Safe-Zone Contact Sheet
+```bash
+python workflow/viral_short_pipeline.py --restyle "output/shorts/lacy_short.manifest.json" --preset minimal_bar --stills -o output/shorts/lacy_minimal.mp4
+```
+
+#### 5. Change Layout (50/50 Split, 42/58 Split, Fullscreen, Blurred Pillarbox)
+```bash
+python workflow/viral_short_pipeline.py --restyle "output/shorts/lacy_short.manifest.json" --layout split_42_58 --preset clean_authority -o output/shorts/lacy_42_58.mp4
+```
+
+---
+
+## Technical Specifications
+
+| Parameter | Specification | Notes |
+| :--- | :--- | :--- |
+| **Resolution** | `1080 × 1920` (9:16 vertical) | Fixed coordinate space |
+| **Framerate** | `60.0 fps` | Smooth subtitle springs and motion |
+| **Compositing** | Remotion 4.0 (`--gl=swangle`) | Software ANGLE compositing; zero dirty-rect bugs |
+| **Audio Loudness** | `-14.0 LUFS` ($\pm 0.5\text{ LUFS}$) | ITU-R BS.1770-4 / EBU R128 compliance |
+| **Audio True Peak** | $\le -2.0\text{ dBTP}$ | Headroom against platform AAC transcode distortion |
+| **Jump-Cut Fades**| `4ms` cosine micro-fades | Completely pop- and click-free audio splices |
+| **Safe Width** | `CENTER_W = 696px` | Symmetrically avoids the 192px right action rail |
+| **Video Pre-filter**| Lanczos + CAS Sharpening (`crf 14`) | FFmpeg edge pre-processing before Remotion |

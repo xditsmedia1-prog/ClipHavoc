@@ -280,9 +280,9 @@ def preprocess_intermediate_panes(
             "eq=contrast=1.10:saturation=1.18"
         )
     elif facecam_crop.get("xPct", 0.0) >= 0.5:
-        # Streamer webcam is on the right side (e.g. Krysttl) - crop center-left to eliminate webcam bleed
+        # Streamer webcam is on the right side (e.g. Krysttl, Jynxzi) - crop center-left to eliminate webcam bleed
         gp_filter = (
-            "crop=1000:900:300:60,"
+            "crop=in_w*0.52:in_h*0.83:in_w*0.15:in_h*0.05,"
             "scale=1080:960:flags=lanczos,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
@@ -406,17 +406,23 @@ def build_clip_manifest(
         try:
             with open(creators_json_path, "r", encoding="utf-8") as f:
                 c_data = json.load(f).get("creators", {})
+            # Check exact match first
             for c_key, c_val in c_data.items():
-                if c_key.lower() in streamer_name.lower() or streamer_name.lower() in c_key.lower():
-                    # For IShowSpeed, determine whether mid-left (y >= 350) or top-left
-                    if "speed" in c_key.lower():
-                        if facecam_box and facecam_box[0] >= 350:
-                            creator_facecam_crop = c_val.get("facecam_crop", {"xPct": 0.0, "yPct": 0.428, "wPct": 0.202, "hPct": 0.174})
-                        else:
-                            creator_facecam_crop = c_val.get("facecam_topleft", {"xPct": 0.0, "yPct": 0.0, "wPct": 0.25, "hPct": 0.28})
-                    else:
-                        creator_facecam_crop = c_val.get("facecam_crop")
+                if c_key.lower() == streamer_name.lower():
+                    creator_facecam_crop = c_val.get("facecam_crop")
                     break
+            # Fallback to substring
+            if not creator_facecam_crop:
+                for c_key, c_val in c_data.items():
+                    if c_key.lower() in streamer_name.lower() or streamer_name.lower() in c_key.lower():
+                        if "speed" in c_key.lower():
+                            if facecam_box and facecam_box[0] >= 350:
+                                creator_facecam_crop = c_val.get("facecam_crop", {"xPct": 0.0, "yPct": 0.428, "wPct": 0.202, "hPct": 0.174})
+                            else:
+                                creator_facecam_crop = c_val.get("facecam_topleft", {"xPct": 0.0, "yPct": 0.0, "wPct": 0.25, "hPct": 0.28})
+                        else:
+                            creator_facecam_crop = c_val.get("facecam_crop")
+                        break
         except Exception:
             pass
 

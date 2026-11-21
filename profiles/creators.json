@@ -57,8 +57,20 @@
       "default_style": "viral_split_topcam",
       "default_credit": "none",
       "hook_mode": "auto",
-      "facecam_crop": { "xPct": 0.698, "yPct": 0.537, "wPct": 0.302, "hPct": 0.463 },
+      "facecam_crop": { "xPct": 0.72, "yPct": 0.58, "wPct": 0.28, "hPct": 0.42 },
       "facecam_topleft": { "xPct": 0.0, "yPct": 0.0, "wPct": 0.25, "hPct": 0.35 },
+      "tags": ["#Jynxzi", "#GTA6", "#Gaming", "#Shorts", "#Viral", "#GamingClips"]
+    },
+    "Jynxzi_bottomleft": {
+      "name": "Jynxzi",
+      "handle": "@jynxzi",
+      "channel_url": "https://www.youtube.com/@jynxzi",
+      "region": "intl",
+      "spoken_language": "en",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "auto",
+      "facecam_crop": { "xPct": 0.0, "yPct": 0.50, "wPct": 0.32, "hPct": 0.50 },
       "tags": ["#Jynxzi", "#GTA6", "#Gaming", "#Shorts", "#Viral", "#GamingClips"]
     },
     "Kai Cenat Live": {

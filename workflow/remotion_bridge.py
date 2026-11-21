@@ -236,7 +236,8 @@ def preprocess_intermediate_panes(
     source_clip_path: str,
     facecam_crop: Dict[str, float],
     dest_dir: str,
-    is_lacy: bool = False
+    is_lacy: bool = False,
+    job_stem: str = "default"
 ) -> tuple[str, str]:
     """
     Pre-processes cropped top facecam and bottom gameplay panes via FFmpeg into clean
@@ -245,8 +246,11 @@ def preprocess_intermediate_panes(
     - Gameplay: Crop inward away from top edges (removing webcam and chat overlays) -> Lanczos -> CAS 0.45 -> Vibrant grade.
     """
     os.makedirs(dest_dir, exist_ok=True)
-    top_video_dest = os.path.join(dest_dir, "facecam_pane.mp4")
-    bottom_video_dest = os.path.join(dest_dir, "gameplay_pane.mp4")
+    clean_stem = re.sub(r'[^a-zA-Z0-9_\-]', '_', job_stem)
+    top_filename = f"{clean_stem}_facecam_pane.mp4"
+    bottom_filename = f"{clean_stem}_gameplay_pane.mp4"
+    top_video_dest = os.path.join(dest_dir, top_filename)
+    bottom_video_dest = os.path.join(dest_dir, bottom_filename)
 
     probe = probe_media(source_clip_path)
     w_src = float(probe.get("width", 1920) or 1920)
@@ -313,7 +317,7 @@ def preprocess_intermediate_panes(
     ]
     subprocess.run(cmd_gp, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    return "job/facecam_pane.mp4", "job/gameplay_pane.mp4"
+    return f"job/{top_filename}", f"job/{bottom_filename}"
 
 
 def build_clip_manifest(
@@ -351,14 +355,24 @@ def build_clip_manifest(
     else:
         hide_logos = False
 
+    # Determine unique job stem so multi-clip / batch renders never collide or overwrite
+    if output_manifest_path:
+        base_manifest = os.path.basename(output_manifest_path)
+        job_stem = os.path.splitext(base_manifest)[0]
+        if job_stem.endswith(".manifest"):
+            job_stem = job_stem[:-9]
+    else:
+        job_stem = os.path.splitext(os.path.basename(source_clip_path))[0]
+    clean_stem = re.sub(r'[^a-zA-Z0-9_\-]', '_', job_stem)
+
     # Probe clip details
     probe = probe_media(source_clip_path)
     dur = float(probe.get("duration", 30.0) or 30.0)
     w_src = float(probe.get("width", 1920) or 1920)
     h_src = float(probe.get("height", 1080) or 1080)
 
-    # 1. Copy source video into remotion/public/job/source_clip.mp4
-    target_video_name = "source_clip.mp4"
+    # 1. Copy source video into remotion/public/job/{clean_stem}_source.mp4
+    target_video_name = f"{clean_stem}_source.mp4"
     dest_video_path = os.path.join(REMOTION_JOB_DIR, target_video_name)
     shutil.copy2(source_clip_path, dest_video_path)
 
@@ -368,17 +382,19 @@ def build_clip_manifest(
     if bgm_path and str(bgm_path).lower() != "none" and bgm_volume > 0:
         if os.path.isfile(bgm_path):
             bgm_ext = os.path.splitext(bgm_path)[1].lower() or ".mp3"
-            dest_bgm = os.path.join(REMOTION_JOB_DIR, f"bgm{bgm_ext}")
+            dest_bgm = os.path.join(REMOTION_JOB_DIR, f"{clean_stem}_bgm{bgm_ext}")
             shutil.copy2(bgm_path, dest_bgm)
-            rel_bgm_src = f"job/bgm{bgm_ext}"
+            rel_bgm_src = f"job/{clean_stem}_bgm{bgm_ext}"
         else:
             default_bgm = os.path.join(_REPO_ROOT, "assets", "bgm", "trending_groove.wav")
             if os.path.isfile(default_bgm):
-                dest_bgm = os.path.join(REMOTION_JOB_DIR, "bgm.wav")
+                dest_bgm = os.path.join(REMOTION_JOB_DIR, f"{clean_stem}_bgm.wav")
                 shutil.copy2(default_bgm, dest_bgm)
-                rel_bgm_src = "job/bgm.wav"
+                rel_bgm_src = f"job/{clean_stem}_bgm.wav"
     else:
         # BGM completely disabled (--bgm none)
+        rel_bgm_src = ""
+        bgm_volume = 0.0
         rel_bgm_src = ""
         bgm_volume = 0.0
 
@@ -426,7 +442,8 @@ def build_clip_manifest(
         source_clip_path=source_clip_path,
         facecam_crop=facecam_crop,
         dest_dir=REMOTION_JOB_DIR,
-        is_lacy=is_lacy
+        is_lacy=is_lacy,
+        job_stem=clean_stem
     )
 
     # 4. Compute gameplayCrop percentages (center crop of 16:9 frame for 1:1 gameplay pane)
@@ -700,36 +717,47 @@ def render_with_remotion(
     abs_manifest_path = os.path.abspath(manifest_path)
     os.makedirs(os.path.dirname(abs_output_mp4), exist_ok=True)
 
-    remotion_cli = "npx.cmd"
-    concurrency = min(4, os.cpu_count() or 4)
+    concurrency = min(2, os.cpu_count() or 2)
+    ps_command = (
+        f"npx.cmd remotion render {composition_id} '{abs_output_mp4}' "
+        f"--props='{abs_manifest_path}' --gl=swangle --disable-shared-memory-capture "
+        f"--concurrency={concurrency} --crf=15 --pixel-format=yuv420p --x264-preset=fast --jpeg-quality=95"
+    )
     cmd = [
-        remotion_cli,
-        "remotion", "render",
-        composition_id,
-        abs_output_mp4,
-        f"--props={abs_manifest_path}",
-        "--gl=swangle",
-        f"--concurrency={concurrency}",
-        "--crf=15",
-        "--pixel-format=yuv420p",
-        "--x264-preset=fast",
-        "--jpeg-quality=95"
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-Command",
+        ps_command
     ]
 
-    print(f"\n[remotion:render] Executing Remotion render command:\n{' '.join(cmd)}")
-    result = subprocess.run(
+    print(f"\n[remotion:render] Executing Remotion render command:\n{ps_command}")
+    proc = subprocess.Popen(
         cmd,
         cwd=REMOTION_DIR,
-        shell=True,
+        shell=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        timeout=timeout_sec
+        encoding="utf-8",
+        errors="replace"
     )
+    collected_output = []
+    try:
+        for line in proc.stdout:
+            collected_output.append(line)
+            clean_l = line.strip()
+            if "Rendered " in clean_l and ("0/" in clean_l or "500/" in clean_l or "1000/" in clean_l or "1500/" in clean_l or "2000/" in clean_l or clean_l.endswith("Rendered 1/")):
+                print(f"[remotion:progress] {clean_l}")
+        proc.wait(timeout=timeout_sec)
+    except Exception as e:
+        proc.kill()
+        raise e
 
-    if result.returncode != 0:
-        print(f"[remotion:render] Error during Remotion render:\n{result.stdout[-1000:]}")
-        raise RuntimeError(f"Remotion render failed with exit code {result.returncode}")
+    if proc.returncode != 0:
+        tail = "".join(collected_output[-25:])
+        print(f"[remotion:render] Error during Remotion render:\n{tail}")
+        raise RuntimeError(f"Remotion render failed with exit code {proc.returncode}")
 
     print(f"[remotion:render] Render complete -> {output_mp4}")
     return output_mp4

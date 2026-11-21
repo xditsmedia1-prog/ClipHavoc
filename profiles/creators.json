@@ -111,6 +111,19 @@
       "facecam_crop": { "xPct": 0.72, "yPct": 0.48, "wPct": 0.28, "hPct": 0.52 },
       "facecam_topleft": { "xPct": 0.72, "yPct": 0.48, "wPct": 0.28, "hPct": 0.52 },
       "tags": ["#Krysttl", "#GTA6", "#Gaming", "#Shorts", "#Viral", "#FunnyMoments"]
+    },
+    "Jiya": {
+      "name": "Jiya",
+      "handle": "@Jiya",
+      "channel_url": "https://www.youtube.com/live/AF8_MMxa8BA",
+      "region": "intl",
+      "spoken_language": "en",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "auto",
+      "facecam_crop": { "xPct": 0.722, "yPct": 0.117, "wPct": 0.278, "hPct": 0.352 },
+      "facecam_topleft": { "xPct": 0.722, "yPct": 0.117, "wPct": 0.278, "hPct": 0.352 },
+      "tags": ["#Jiya", "#GTA6", "#Gaming", "#Shorts", "#Viral", "#FunnyMoments"]
     }
   }
 }

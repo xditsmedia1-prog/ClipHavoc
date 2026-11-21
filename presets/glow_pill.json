@@ -1,0 +1,49 @@
+{
+  "name": "glow_pill",
+  "caption_style": "glow_pill",
+  "description": "Modern glassmorphic rounded pill surrounding the active word with ±1 word context, smooth opacity transitions, and subtle accent glow.",
+  "typography": {
+    "fontFamily": "Montserrat, sans-serif",
+    "baseFontSize": 76,
+    "screamFontSize": 84,
+    "activeWordColor": "#FFFFFF",
+    "inactiveWordColor": "rgba(255, 255, 255, 0.65)",
+    "accentColor": "#FFE600",
+    "screamColor": "#FF3366",
+    "screamFontItalic": false,
+    "profanityColor": "#FF2A2A",
+    "strokeWidth": 0,
+    "bounceOnActive": false,
+    "alphaSlotReveal": true,
+    "activeWordGlow": "0 2px 10px rgba(0,0,0,0.85)",
+    "screamGlow": "0 0 16px rgba(255, 51, 102, 0.6), 0 2px 10px rgba(0,0,0,0.85)",
+    "profanityGlow": "0 0 16px rgba(255, 42, 42, 0.6), 0 2px 10px rgba(0,0,0,0.85)",
+    "normalGlow": "0 2px 8px rgba(0,0,0,0.8)"
+  },
+  "layout": {
+    "name": "split_50_50",
+    "splitRatio": "50/50",
+    "seamColor": "#FFFFFF",
+    "seamGlow": "0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)",
+    "seamThickness": 4,
+    "captionY": 960,
+    "narratorTagY": 780,
+    "narratorTagColor": "#00F0FF"
+  },
+  "branding": {
+    "gameBadge": "",
+    "gameBadgeColor": "",
+    "watermark": "",
+    "hideLogos": true
+  },
+  "pacing": {
+    "trimDeadAir": true,
+    "sfxIntensity": "medium",
+    "maxSfxCues": 3,
+    "climaxFreeze": {
+      "enabled": false,
+      "startTime": 0,
+      "emoji": ""
+    }
+  }
+}

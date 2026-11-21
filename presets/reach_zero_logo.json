@@ -1,5 +1,6 @@
 {
   "name": "reach_zero_logo",
+  "caption_style": "reach_default",
   "description": "Reach campaign compliance preset with zero watermarks or badges, clean Frame 0, solid yellow captions, zero green flashes, and cyan creator hook tag.",
   "typography": {
     "fontFamily": "Montserrat, sans-serif",
@@ -12,12 +13,14 @@
     "profanityColor": "#FF2A2A",
     "strokeWidth": 3,
     "bounceOnActive": true,
+    "alphaSlotReveal": false,
     "activeWordGlow": "0 0 20px rgba(255, 230, 0, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
     "screamGlow": "0 0 24px rgba(255, 230, 0, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
     "profanityGlow": "0 0 24px #FF2A2A, 0 0 44px rgba(255, 42, 42, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
     "normalGlow": "0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000"
   },
   "layout": {
+    "name": "split_50_50",
     "splitRatio": "50/50",
     "seamColor": "#FFFFFF",
     "seamGlow": "0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)",

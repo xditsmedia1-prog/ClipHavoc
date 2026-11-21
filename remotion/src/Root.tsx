@@ -1,12 +1,8 @@
 import React from 'react';
-import { Composition } from 'remotion';
-import { loadFont } from '@remotion/google-fonts/Montserrat';
+import { Composition, Still } from 'remotion';
 import { ClipHavocShort } from './ClipHavocShort';
+import { ReviewSheet, ReviewSheetPropsSchema, ReviewSheetProps } from './ReviewSheet';
 import { ClipManifestSchema, ClipManifest } from './types';
-
-// Load Montserrat 900 Normal + Italic fonts
-loadFont('normal', { weights: ['900'] });
-loadFont('italic', { weights: ['900'] });
 
 const defaultManifest: ClipManifest = {
   videoSrc: 'job/source_clip.mp4',
@@ -20,44 +16,59 @@ const defaultManifest: ClipManifest = {
   gameplayCrop: { xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 },
   words: [
     { text: 'BRO', start: 0.15, end: 0.45, style: 'normal' },
-    { text: 'CAR!!!', start: 1.15, end: 1.6, style: 'scream' },
-    { text: 'SH*T', start: 2.1, end: 2.5, style: 'profanity' },
+    { text: 'LOOK', start: 0.5, end: 0.9, style: 'normal' },
+    { text: 'AT', start: 0.95, end: 1.1, style: 'normal' },
+    { text: 'THAT', start: 1.15, end: 1.5, style: 'scream' },
   ],
   narratorTags: [],
-  impacts: [
-    { time: 1.15, type: 'scream_zoom' },
-    { time: 2.1, type: 'micro_shake' },
-  ],
+  impacts: [],
   sfxCues: [],
-  climaxFreeze: { enabled: true, startTime: 28.5, emoji: '😂' },
-  bgmSrc: 'job/bgm.wav',
-  bgmVolume: 0.09,
+  layoutRanges: [
+    { start: 0.0, end: 30.0, layout: 'split_50_50', content: [0.0, 1.0] }
+  ],
+  climaxFreeze: { enabled: false, startTime: 0, emoji: '😂' },
+  bgmSrc: '',
+  bgmVolume: 0.055,
   campaign: '',
   hideLogos: false,
+  showSafeZones: false,
 };
 
 export const Root: React.FC = () => {
   return (
-    <Composition
-      id="ClipHavocShort"
-      component={ClipHavocShort}
-      width={1080}
-      height={1920}
-      fps={60}
-      durationInFrames={1800}
-      schema={ClipManifestSchema}
-      defaultProps={defaultManifest}
-      calculateMetadata={async ({ props }) => {
-        const durSec = props?.durationSec ?? 30;
-        const fpsVal = props?.fps ?? 60;
-        const totalFrames = Math.max(60, Math.round(durSec * fpsVal));
-        return {
-          durationInFrames: totalFrames,
-          fps: fpsVal,
-          width: 1080,
-          height: 1920,
-        };
-      }}
-    />
+    <>
+      <Composition<any, any>
+        id="ClipHavocShort"
+        component={ClipHavocShort}
+        width={1080}
+        height={1920}
+        fps={60}
+        durationInFrames={1800}
+        schema={ClipManifestSchema}
+        defaultProps={defaultManifest}
+        calculateMetadata={async ({ props }) => {
+          const m = props as Partial<ClipManifest>;
+          const durSec = m?.durationSec ?? 30;
+          const fpsVal = m?.fps ?? 60;
+          const totalFrames = Math.max(60, Math.round(durSec * fpsVal));
+          return {
+            durationInFrames: totalFrames,
+            fps: fpsVal,
+            width: 1080,
+            height: 1920,
+          };
+        }}
+      />
+      <Composition<any, any>
+        id="ReviewSheet"
+        component={ReviewSheet}
+        width={1920}
+        height={1080}
+        fps={60}
+        durationInFrames={1}
+        schema={ReviewSheetPropsSchema}
+        defaultProps={defaultManifest}
+      />
+    </>
   );
 };

@@ -13,7 +13,7 @@ import re
 import sys
 import shutil
 import subprocess
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Union
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
@@ -289,8 +289,9 @@ def trim_dead_air(
     min_gap_sec: float = 2.2,
     breath_buffer: float = 0.3,
     noise_db: str = "-32dB",
-    motion_threshold: float = 15.5
-) -> Tuple[str, List[Dict[str, Any]], int]:
+    motion_threshold: float = 15.5,
+    return_segments: bool = False
+) -> Union[Tuple[str, List[Dict[str, Any]], int], Tuple[str, List[Dict[str, Any]], int, List[Tuple[float, float]]]]:
     """
     Surgically remove dead-air stretches > min_gap_sec using Whisper speech gaps.
     Cross-checks OpenCV visual motion AND 0.1s audio RMS:
@@ -302,6 +303,8 @@ def trim_dead_air(
     probe = probe_media(input_video)
     total_dur = probe.get("duration", 0.0) or 0.0
     if total_dur < (min_gap_sec * 2):
+        if return_segments:
+            return input_video, words_data or [], 0, [(0.0, total_dur)]
         return input_video, words_data or [], 0
 
     candidate_cuts: List[Tuple[float, float]] = []
@@ -382,6 +385,8 @@ def trim_dead_air(
 
     if not valid_cuts:
         print(f"[dead_air_cutter] All detected gaps contain active visual gameplay action or loud reactions. 0 cuts made.")
+        if return_segments:
+            return input_video, words_data or [], 0, [(0.0, total_dur)]
         return input_video, words_data or [], 0
 
     # Build active segments to keep
@@ -397,6 +402,8 @@ def trim_dead_air(
         active_segments.append((curr_pos, total_dur))
 
     if len(active_segments) <= 1:
+        if return_segments:
+            return input_video, words_data or [], 0, [(0.0, total_dur)]
         return input_video, words_data or [], 0
 
     # Extract segments and concatenate cleanly at CRF 14 with 4ms micro-fades
@@ -445,6 +452,8 @@ def trim_dead_air(
         print(f"[dead_air_cutter] Surgically jump-cut {len(valid_cuts)} static dead-air stretches ({saved_sec:.2f}s removed). New duration: {new_dur:.2f}s -> {output_video}")
 
         adjusted_words = adjust_words_for_cuts(words_data or [], valid_cuts)
+        if return_segments:
+            return output_video, adjusted_words, len(valid_cuts), active_segments
         return output_video, adjusted_words, len(valid_cuts)
 
     finally:

@@ -1,0 +1,49 @@
+{
+  "name": "minimal_bar",
+  "caption_style": "minimal_bar",
+  "description": "Clean dark floating pill container with a colored left accent indicator bar, high-contrast readable typography, and clean horizontal line build.",
+  "typography": {
+    "fontFamily": "Inter, sans-serif",
+    "baseFontSize": 72,
+    "screamFontSize": 80,
+    "activeWordColor": "#FFE600",
+    "inactiveWordColor": "#FFFFFF",
+    "accentColor": "#FFE600",
+    "screamColor": "#FF3366",
+    "screamFontItalic": false,
+    "profanityColor": "#FF2A2A",
+    "strokeWidth": 0,
+    "bounceOnActive": false,
+    "alphaSlotReveal": true,
+    "activeWordGlow": "none",
+    "screamGlow": "none",
+    "profanityGlow": "none",
+    "normalGlow": "none"
+  },
+  "layout": {
+    "name": "split_50_50",
+    "splitRatio": "50/50",
+    "seamColor": "#FFFFFF",
+    "seamGlow": "0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)",
+    "seamThickness": 4,
+    "captionY": 960,
+    "narratorTagY": 780,
+    "narratorTagColor": "#00F0FF"
+  },
+  "branding": {
+    "gameBadge": "",
+    "gameBadgeColor": "",
+    "watermark": "",
+    "hideLogos": true
+  },
+  "pacing": {
+    "trimDeadAir": true,
+    "sfxIntensity": "medium",
+    "maxSfxCues": 3,
+    "climaxFreeze": {
+      "enabled": false,
+      "startTime": 0,
+      "emoji": ""
+    }
+  }
+}

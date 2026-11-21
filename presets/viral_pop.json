@@ -1,0 +1,48 @@
+{
+  "name": "viral_pop",
+  "caption_style": "viral_pop",
+  "description": "High-energy single/2-word uppercase punch-word pop with spring bounce and vibrant active color highlight.",
+  "typography": {
+    "fontFamily": "Montserrat, sans-serif",
+    "baseFontSize": 96,
+    "screamFontSize": 108,
+    "activeWordColor": "#FFE600",
+    "inactiveWordColor": "#FFFFFF",
+    "screamColor": "#FF2A2A",
+    "screamFontItalic": true,
+    "profanityColor": "#FF2A2A",
+    "strokeWidth": 4,
+    "bounceOnActive": true,
+    "alphaSlotReveal": false,
+    "activeWordGlow": "0 0 24px rgba(255, 230, 0, 0.9), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
+    "screamGlow": "0 0 28px #FF2A2A, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
+    "profanityGlow": "0 0 24px #FF2A2A, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000",
+    "normalGlow": "0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000"
+  },
+  "layout": {
+    "name": "split_50_50",
+    "splitRatio": "50/50",
+    "seamColor": "#FFFFFF",
+    "seamGlow": "0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)",
+    "seamThickness": 4,
+    "captionY": 960,
+    "narratorTagY": 780,
+    "narratorTagColor": "#00F0FF"
+  },
+  "branding": {
+    "gameBadge": "",
+    "gameBadgeColor": "",
+    "watermark": "",
+    "hideLogos": true
+  },
+  "pacing": {
+    "trimDeadAir": true,
+    "sfxIntensity": "high",
+    "maxSfxCues": 4,
+    "climaxFreeze": {
+      "enabled": false,
+      "startTime": 0,
+      "emoji": ""
+    }
+  }
+}

@@ -39,17 +39,26 @@ export const CropSchema = z.object({
   hPct: z.number(),
 });
 
+export const LayoutRangeSchema = z.object({
+  start: z.number(),
+  end: z.number(),
+  layout: z.string().default('split_50_50'),
+  content: z.array(z.number()).optional().default([0.0, 1.0]),
+});
+
 export const TypographyConfigSchema = z.object({
   fontFamily: z.string().default("'Montserrat', sans-serif"),
   baseFontSize: z.number().default(82),
   screamFontSize: z.number().default(90),
   activeWordColor: z.string().default('#FFFFFF'),
   inactiveWordColor: z.string().default('#FFFFFF'),
+  accentColor: z.string().optional().default('#FFE600'),
   screamColor: z.string().default('#39FF14'),
   screamFontItalic: z.boolean().default(true),
-  profanityColor: z.string().default('#FF3333'),
+  profanityColor: z.string().default('#FF2A2A'),
   strokeWidth: z.number().default(3),
   bounceOnActive: z.boolean().default(true),
+  alphaSlotReveal: z.boolean().default(false),
   activeWordGlow: z.string().default('0 0 20px rgba(255, 235, 59, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000'),
   screamGlow: z.string().default('0 0 28px #39FF14, 0 0 45px #FFE600, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000'),
   profanityGlow: z.string().default('0 0 24px #FF0000, 0 0 44px rgba(255, 0, 0, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000'),
@@ -57,6 +66,7 @@ export const TypographyConfigSchema = z.object({
 });
 
 export const LayoutConfigSchema = z.object({
+  name: z.string().default('split_50_50'),
   splitRatio: z.string().default('50/50'),
   seamColor: z.string().default('#FFFFFF'),
   seamGlow: z.string().default('0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)'),
@@ -81,7 +91,8 @@ export const PacingConfigSchema = z.object({
 });
 
 export const StyleConfigSchema = z.object({
-  name: z.string().default('gaming_hype'),
+  name: z.string().default('reach_zero_logo'),
+  caption_style: z.string().optional().default('reach_default'),
   description: z.string().optional().default(''),
   typography: TypographyConfigSchema.optional(),
   layout: LayoutConfigSchema.optional(),
@@ -103,12 +114,14 @@ export const ClipManifestSchema = z.object({
   narratorTags: z.array(NarratorTagSchema).default([]),
   impacts: z.array(ImpactSchema).default([]),
   sfxCues: z.array(SfxCueSchema).default([]),
+  layoutRanges: z.array(LayoutRangeSchema).default([]),
   styleConfig: StyleConfigSchema.optional(),
   climaxFreeze: ClimaxFreezeSchema.default({ enabled: false, startTime: 0, emoji: '😂' }),
   bgmSrc: z.string().optional().default(''),
   bgmVolume: z.number().default(0.055),
   campaign: z.string().default(''),
   hideLogos: z.boolean().default(false),
+  showSafeZones: z.boolean().optional().default(false),
 });
 
 export type ClipManifest = z.infer<typeof ClipManifestSchema>;
@@ -116,3 +129,4 @@ export type Word = z.infer<typeof WordSchema>;
 export type Impact = z.infer<typeof ImpactSchema>;
 export type SfxCue = z.infer<typeof SfxCueSchema>;
 export type StyleConfig = z.infer<typeof StyleConfigSchema>;
+export type LayoutRange = z.infer<typeof LayoutRangeSchema>;

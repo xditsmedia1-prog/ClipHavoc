@@ -57,40 +57,26 @@ from workflow.media_utils import (
 from workflow.gemini_director import (
     direct_short_ai,
     apply_ai_director_to_words,
-    apply_style_prompt_override,
     is_ai_enabled
+)
+from workflow.style_registry import (
+    load_preset,
+    validate_overrides,
+    apply_overrides_to_preset,
+    apply_style_prompt_ai
+)
+from workflow.layout_ranges import (
+    build_default_layout_ranges,
+    remap,
+    source_already_fits
 )
 from workflow.sfx_scanner import scan_sfx_catalog, sync_sfx_to_remotion
 from workflow.dead_air_cutter import trim_dead_air
-
-
-def load_json_preset(preset_name: str) -> Dict[str, Any]:
-    """Load styling preset from presets/<preset_name>.json or file path."""
-    if not preset_name:
-        preset_name = "gaming_hype"
-
-    if os.path.isfile(preset_name):
-        try:
-            with open(preset_name, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-
-    presets_dir = os.path.join(_REPO_ROOT, "presets")
-    clean = os.path.splitext(os.path.basename(preset_name))[0].lower()
-    target = os.path.join(presets_dir, f"{clean}.json")
-    if os.path.isfile(target):
-        try:
-            with open(target, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-
-    fallback = os.path.join(presets_dir, "gaming_hype.json")
-    if os.path.isfile(fallback):
-        with open(fallback, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+from workflow.remotion_bridge import (
+    build_clip_manifest,
+    render_with_remotion,
+    render_still_review_sheet
+)
 
 # ---------------------------------------------------------------------------
 # Dynamic Streamer Facecam Detector (Cross-Streamer Auto Crop)
@@ -730,7 +716,11 @@ def render_viral_short(
     preset: Optional[str] = None,
     style_prompt: Optional[str] = None,
     trim_dead_air_flag: Optional[bool] = None,
-    skip_master: bool = False
+    skip_master: bool = False,
+    layout: Optional[str] = None,
+    stills: bool = False,
+    brand_kit: Optional[str] = None,
+    restyle_manifest_path: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     End-to-end decoupled rendering pipeline:
@@ -741,6 +731,94 @@ def render_viral_short(
     5. Pure FFmpeg hardware-accelerated render (NVENC with libx264 fallback).
     6. Verifies A/V sync and outputs companion metadata.
     """
+    # 0. Fast Restyle Mode (skips download, Whisper, AI director, and dead-air cutting)
+    if restyle_manifest_path and os.path.isfile(restyle_manifest_path):
+        print(f"\n[pipeline:restyle] Fast Restyle Mode activated from: {restyle_manifest_path}")
+        with open(restyle_manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+
+        chosen_preset_name = preset or manifest.get("styleConfig", {}).get("name") or "reach_zero_logo"
+        base_preset = load_preset(chosen_preset_name, brand_kit_path=brand_kit)
+
+        style_diff = {}
+        if style_prompt and style_prompt.strip():
+            base_preset, style_diff = apply_style_prompt_ai(base_preset, style_prompt, no_ai=no_ai)
+
+        if layout:
+            clean_lay = layout.strip().lower().replace("-", "_")
+            if not isinstance(base_preset.get("layout"), dict):
+                base_preset["layout"] = {}
+            base_preset["layout"]["name"] = clean_lay
+            if clean_lay == "split_42_58":
+                base_preset["layout"]["splitRatio"] = "42/58"
+            elif clean_lay == "split_50_50":
+                base_preset["layout"]["splitRatio"] = "50/50"
+
+            dur = manifest.get("durationSec", 30.0)
+            manifest["layoutRanges"] = build_default_layout_ranges(dur, default_layout=clean_lay)
+
+        manifest["styleConfig"] = base_preset
+
+        if bgm and str(bgm).lower() == "none":
+            manifest["bgmSrc"] = ""
+            manifest["bgmVolume"] = 0.0
+
+        output_stem = os.path.splitext(output_path)[0]
+        restyled_manifest_path = f"{output_stem}.manifest.json"
+        os.makedirs(os.path.dirname(os.path.abspath(restyled_manifest_path)), exist_ok=True)
+        with open(restyled_manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+
+        if stills:
+            sheet_path = f"{output_stem}_sheet.jpg"
+            print(f"[pipeline:stills] Rendering safe-zone review sheet: {sheet_path}")
+            render_still_review_sheet(restyled_manifest_path, sheet_path)
+            return {
+                "status": "stills_rendered",
+                "sheet_path": sheet_path,
+                "manifest_path": restyled_manifest_path
+            }
+
+        # Render full MP4 via Remotion CLI
+        print(f"[pipeline:restyle] Rendering restyled short via Remotion...")
+        render_with_remotion(
+            manifest_path=restyled_manifest_path,
+            output_mp4=output_path,
+            composition_id="ClipHavocShort"
+        )
+
+        qa_res = None
+        if not dry_run and os.path.isfile(output_path):
+            if not skip_master:
+                from workflow.audio_master import master_and_remux
+                try:
+                    master_and_remux(output_path, output_path, target_lufs=-14.0)
+                except Exception as e:
+                    print(f"[pipeline:master:warning] Broadcast mastering error: {e}")
+
+            from workflow.audio_qa import measure_audio_qa
+            try:
+                qa_res = measure_audio_qa(output_path, is_master=not skip_master)
+                print(f"\n{qa_res['qa_line']}")
+            except Exception as e:
+                qa_res = None
+                print(f"[pipeline:audio_qa:warning] Audio QA measurement error: {e}")
+
+        meta_path = f"{output_stem}_metadata.json"
+        meta_payload = {
+            "output_video": output_path,
+            "manifest_used": restyled_manifest_path,
+            "preset_used": chosen_preset_name,
+            "style_prompt": style_prompt,
+            "style_diff": style_diff,
+            "audio_qa": qa_res,
+            "approved": False
+        }
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta_payload, f, indent=2)
+        print(f"[pipeline:restyle] Restyle complete -> {output_path}")
+        return meta_payload
+
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     temp_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), "_temp")
     os.makedirs(temp_dir, exist_ok=True)
@@ -813,14 +891,27 @@ def render_viral_short(
     else:
         chosen_preset_name = "gaming_hype"
 
-    base_preset = load_json_preset(chosen_preset_name)
+    base_preset = load_preset(chosen_preset_name, brand_kit_path=brand_kit)
     style_diff = {}
     if style_prompt and style_prompt.strip():
-        style_cfg_merged, style_diff = apply_style_prompt_override(base_preset, style_prompt, no_ai=no_ai)
+        style_cfg_merged, style_diff = apply_style_prompt_ai(base_preset, style_prompt, no_ai=no_ai)
     else:
         style_cfg_merged = base_preset
 
-    print(f"\n[pipeline:preset] Active Preset: '{chosen_preset_name}' (Style Prompt: '{style_prompt or 'none'}')")
+    if layout:
+        clean_lay = layout.strip().lower().replace("-", "_")
+        if not isinstance(style_cfg_merged.get("layout"), dict):
+            style_cfg_merged["layout"] = {}
+        style_cfg_merged["layout"]["name"] = clean_lay
+        if clean_lay == "split_42_58":
+            style_cfg_merged["layout"]["splitRatio"] = "42/58"
+        elif clean_lay == "split_50_50":
+            style_cfg_merged["layout"]["splitRatio"] = "50/50"
+
+    chosen_layout = style_cfg_merged.get("layout", {}).get("name", "split_50_50") if isinstance(style_cfg_merged.get("layout"), dict) else "split_50_50"
+    layout_ranges = build_default_layout_ranges(clip_duration, default_layout=chosen_layout)
+
+    print(f"\n[pipeline:preset] Active Preset: '{chosen_preset_name}' (Style Prompt: '{style_prompt or 'none'}', Layout: '{chosen_layout}')")
     if style_diff:
         print(f"[pipeline:preset] Overrides Applied: {json.dumps(style_diff, indent=2)}")
 
@@ -881,12 +972,13 @@ def render_viral_short(
     if should_trim_dead_air:
         base_name_tmp = os.path.splitext(os.path.basename(output_path))[0]
         dead_air_out = os.path.join(temp_dir, f"{base_name_tmp}_dead_air_trimmed.mp4")
-        trimmed_path, adjusted_words, num_dead_air_cuts = trim_dead_air(
+        trimmed_path, adjusted_words, num_dead_air_cuts, kept_segs = trim_dead_air(
             input_video=input_media,
             output_video=dead_air_out,
             words_data=words_data,
             min_gap_sec=2.2,
-            breath_buffer=0.3
+            breath_buffer=0.3,
+            return_segments=True
         )
         if num_dead_air_cuts > 0:
             input_media = trimmed_path
@@ -896,6 +988,7 @@ def render_viral_short(
             start_sec = 0.0
             clip_duration = min(clip_duration, total_media_dur)
             words_data = [w for w in words_data if float(w.get("start", 0.0)) <= clip_duration]
+            layout_ranges = remap(layout_ranges, kept_segs)
 
     # 5. Resolve Visual Style & Credit
     chosen_style_key, style_reason = resolve_auto_style(input_media, style_name, facecam_crop=facecam_crop)
@@ -1021,7 +1114,6 @@ def render_viral_short(
 
     # 5. Rendering Engine Execution (Remotion or FFmpeg)
     if engine == "remotion":
-        from workflow.remotion_bridge import build_clip_manifest, render_with_remotion
         print(f"\n[pipeline:engine] Using Remotion Shorts rendering engine (isolated React After Effects style)...")
 
         # Slice source clip if start_sec > 0 or clip_duration < total_media_dur
@@ -1045,11 +1137,13 @@ def render_viral_short(
         final_bgm_track = None if (bgm and bgm.lower() == "none") else style_cfg.get("bgm_track")
         final_bgm_vol = 0.0 if (bgm and bgm.lower() == "none") else 0.055
 
-        manifest_path = os.path.join(temp_dir, f"{base_name}_manifest.json")
+        output_stem = os.path.splitext(output_path)[0]
+        persistent_manifest_path = f"{output_stem}.manifest.json"
+
         manifest = build_clip_manifest(
             source_clip_path=remotion_input,
             raw_words=words_data,
-            output_manifest_path=manifest_path,
+            output_manifest_path=persistent_manifest_path,
             facecam_box=style_cfg.get("facecam_crop"),
             hook_text=hook_title if (hook_title and hook_title.strip()) else None,
             peak_sec=peak_rel_sec,
@@ -1062,13 +1156,24 @@ def render_viral_short(
             ai_director_data=ai_director_result,
             campaign=effective_campaign,
             sfx_cues=ai_director_result.get("sfxCues", []),
-            style_config=style_cfg_merged
+            style_config=style_cfg_merged,
+            layout_ranges=layout_ranges
         )
+
+        if stills:
+            sheet_path = f"{output_stem}_sheet.jpg"
+            print(f"\n[pipeline:stills] Rendering safe-zone review sheet -> {sheet_path}")
+            render_still_review_sheet(persistent_manifest_path, sheet_path)
+            return {
+                "status": "stills_rendered",
+                "sheet_path": sheet_path,
+                "manifest_path": persistent_manifest_path
+            }
 
         if dry_run:
             print("\n[pipeline:dry-run] Remotion Validation Succeeded!")
             print(f"[pipeline:dry-run] Engine: remotion")
-            print(f"[pipeline:dry-run] Manifest: {manifest_path}")
+            print(f"[pipeline:dry-run] Manifest: {persistent_manifest_path}")
             return {
                 "status": "dry_run_success",
                 "engine": "remotion",
@@ -1078,7 +1183,7 @@ def render_viral_short(
 
         # Render via Remotion CLI
         render_with_remotion(
-            manifest_path=manifest_path,
+            manifest_path=persistent_manifest_path,
             output_mp4=output_path,
             composition_id="ClipHavocShort"
         )
@@ -1268,7 +1373,11 @@ def render_viral_short(
 
 def main():
     parser = argparse.ArgumentParser(description="Production 1080x1920 Viral Short Creation Pipeline (Decoupled)")
-    parser.add_argument("--input", "-i", required=True, help="Path to input video file or stream URL")
+    parser.add_argument("--input", "-i", default=None, help="Path to input video file or stream URL")
+    parser.add_argument("--restyle", default=None, help="Path to existing manifest.json to restyle without re-transcribing")
+    parser.add_argument("--stills", action="store_true", default=False, help="Render fast JPEG contact sheet with safe zones and exit")
+    parser.add_argument("--layout", default=None, choices=["split_50_50", "split_42_58", "fullscreen", "blurred_pillarbox"], help="Layout override")
+    parser.add_argument("--brand-kit", default=None, help="Path to optional client brand kit JSON")
     parser.add_argument("--output", "-o", default=r"c:\gta clip\output\viral_short.mp4", help="Path to output vertical short MP4")
     parser.add_argument(
         "--style", "-st",
@@ -1324,6 +1433,9 @@ def main():
 
     args = parser.parse_args()
 
+    if not args.input and not args.restyle:
+        parser.error("Either --input / -i or --restyle must be provided.")
+
     style_choice = args.style
     credit_choice = args.credit
     if args.profile:
@@ -1344,7 +1456,7 @@ def main():
             pass
 
     render_viral_short(
-        input_media=args.input,
+        input_media=args.input or "",
         output_path=args.output,
         style_name=style_choice,
         credit_name=credit_choice,
@@ -1370,7 +1482,11 @@ def main():
         preset=args.preset,
         style_prompt=args.style_prompt,
         trim_dead_air_flag=False if args.no_trim_dead_air else (True if args.trim_dead_air else None),
-        skip_master=args.skip_master
+        skip_master=args.skip_master,
+        layout=args.layout,
+        stills=args.stills,
+        brand_kit=args.brand_kit,
+        restyle_manifest_path=args.restyle
     )
 
 if __name__ == "__main__":

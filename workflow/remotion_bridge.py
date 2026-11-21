@@ -332,7 +332,8 @@ def build_clip_manifest(
     ai_director_data: Optional[Dict[str, Any]] = None,
     campaign: str = "",
     sfx_cues: Optional[List[Dict[str, Any]]] = None,
-    style_config: Optional[Dict[str, Any]] = None
+    style_config: Optional[Dict[str, Any]] = None,
+    layout_ranges: Optional[List[Dict[str, Any]]] = None
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -639,6 +640,18 @@ def build_clip_manifest(
     # Impacts strictly empty - zero screen shake or zoom punches
     impacts = []
 
+    # Layout ranges fallback
+    if not layout_ranges:
+        def_layout = (style_config or {}).get("layout", {}).get("name", "split_50_50") if isinstance((style_config or {}).get("layout"), dict) else "split_50_50"
+        layout_ranges = [
+            {
+                "start": 0.0,
+                "end": round(dur, 2),
+                "layout": def_layout,
+                "content": [0.0, 1.0]
+            }
+        ]
+
     manifest = {
         "videoSrc": f"job/{target_video_name}",
         "topVideoSrc": top_video_src,
@@ -653,6 +666,7 @@ def build_clip_manifest(
         "narratorTags": narrator_tags,
         "impacts": impacts,
         "sfxCues": snapped_cues,
+        "layoutRanges": layout_ranges,
         "styleConfig": style_config or {},
         "climaxFreeze": climax_freeze,
         "bgmSrc": rel_bgm_src,
@@ -719,3 +733,47 @@ def render_with_remotion(
 
     print(f"[remotion:render] Render complete -> {output_mp4}")
     return output_mp4
+
+
+def render_still_review_sheet(
+    manifest_path: str,
+    output_sheet_jpg: str,
+    timeout_sec: int = 180
+) -> str:
+    """
+    Renders the ReviewSheet still composition via Remotion CLI:
+    npx.cmd remotion still ReviewSheet <output_sheet_jpg> --props=<manifest_path> --gl=swangle
+    Renders a fast 5-frame contact sheet with thin dashed SAFE zone guide lines.
+    """
+    abs_output_jpg = os.path.abspath(output_sheet_jpg)
+    abs_manifest_path = os.path.abspath(manifest_path)
+    os.makedirs(os.path.dirname(abs_output_jpg), exist_ok=True)
+
+    remotion_cli = "npx.cmd"
+    cmd = [
+        remotion_cli,
+        "remotion", "still",
+        "ReviewSheet",
+        abs_output_jpg,
+        f"--props={abs_manifest_path}",
+        "--gl=swangle",
+        "--jpeg-quality=95"
+    ]
+
+    print(f"\n[remotion:still] Executing ReviewSheet render command:\n{' '.join(cmd)}")
+    result = subprocess.run(
+        cmd,
+        cwd=REMOTION_DIR,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout_sec
+    )
+
+    if result.returncode != 0:
+        print(f"[remotion:still] Error during ReviewSheet render:\n{result.stdout[-1000:]}")
+        raise RuntimeError(f"ReviewSheet render failed with exit code {result.returncode}")
+
+    print(f"[remotion:still] Review Sheet rendered successfully -> {output_sheet_jpg}")
+    return output_sheet_jpg

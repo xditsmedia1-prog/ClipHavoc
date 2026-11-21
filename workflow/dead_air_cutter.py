@@ -19,7 +19,8 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from workflow.media_utils import FFMPEG_BIN, probe_media
+from workflow.media_utils import FFMPEG_BIN, probe_media, load_audio_pcm
+import numpy as np
 
 
 def compute_interval_visual_motion(
@@ -212,6 +213,75 @@ def adjust_words_for_cuts(
     return adjusted
 
 
+def filter_loud_pauses_in_gap(
+    cs: float,
+    ce: float,
+    audio_pcm: Optional[np.ndarray],
+    sr: int,
+    median_speech_rms: float
+) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+    """
+    Inspects gap [cs, ce] in 0.1s RMS windows against 0.75 * median_speech_rms.
+    Any stretch (>= 0.3s) whose RMS is >= 0.75 of speech level (screams, laughter, explosions)
+    is strictly PRESERVED. Only the quiet dead air around it is returned as candidate cuts.
+    Returns (quiet_subgaps_to_consider_cutting, loud_stretches_to_preserve).
+    """
+    if audio_pcm is None or len(audio_pcm) == 0:
+        return [(cs, ce)], []
+
+    loud_thresh = 0.75 * median_speech_rms
+    window_dur = 0.1
+    t_steps = np.arange(cs, ce, window_dur)
+    if len(t_steps) == 0:
+        return [(cs, ce)], []
+
+    is_loud_list = []
+    for t in t_steps:
+        s1 = int(round(t * sr))
+        s2 = int(round(min(ce, t + window_dur) * sr))
+        if s2 > s1 and s1 < len(audio_pcm):
+            chunk = audio_pcm[s1:min(len(audio_pcm), s2)]
+            rms = float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) > 0 else 0.0
+        else:
+            rms = 0.0
+        is_loud_list.append(rms >= loud_thresh)
+
+    # Group contiguous loud windows
+    loud_stretches: List[Tuple[float, float]] = []
+    cur_loud_start = None
+    for idx, is_l in enumerate(is_loud_list):
+        t_w = t_steps[idx]
+        if is_l:
+            if cur_loud_start is None:
+                cur_loud_start = t_w
+        else:
+            if cur_loud_start is not None:
+                loud_end = round(float(t_w), 3)
+                if (loud_end - cur_loud_start) >= 0.29:  # >= 0.3s (3 windows)
+                    loud_stretches.append((round(float(cur_loud_start), 3), loud_end))
+                cur_loud_start = None
+
+    if cur_loud_start is not None:
+        loud_end = round(float(ce), 3)
+        if (loud_end - cur_loud_start) >= 0.29:
+            loud_stretches.append((round(float(cur_loud_start), 3), loud_end))
+
+    if not loud_stretches:
+        return [(float(cs), float(ce))], []
+
+    # Carve out the quiet sub-gaps around the loud stretches
+    quiet_subgaps: List[Tuple[float, float]] = []
+    pos = float(cs)
+    for ls, le in loud_stretches:
+        if (ls - pos) >= 0.8:
+            quiet_subgaps.append((round(float(pos), 3), round(float(ls), 3)))
+        pos = max(pos, float(le))
+    if (float(ce) - pos) >= 0.8:
+        quiet_subgaps.append((round(float(pos), 3), round(float(ce), 3)))
+
+    return quiet_subgaps, loud_stretches
+
+
 def trim_dead_air(
     input_video: str,
     output_video: str,
@@ -223,9 +293,11 @@ def trim_dead_air(
 ) -> Tuple[str, List[Dict[str, Any]], int]:
     """
     Surgically remove dead-air stretches > min_gap_sec using Whisper speech gaps.
-    Cross-checks OpenCV visual motion: if visual motion >= motion_threshold (15.5),
-    the interval contains critical visual gameplay action (e.g. opening doors, combat)
-    and is strictly PRESERVED. Only static driving/standing lulls are excised.
+    Cross-checks OpenCV visual motion AND 0.1s audio RMS:
+    1. Loud-Pause Protection: Any stretch (>= 0.3s) whose RMS >= 0.75 of speech level
+       (screams, laughter, explosions) MUST be kept. Only quiet dead air around it is cut.
+    2. Visual-Motion Check: If visual motion >= motion_threshold (15.5), preserved.
+    3. 4ms Micro-Fades: Applied to every kept segment to guarantee click-free concatenation.
     """
     probe = probe_media(input_video)
     total_dur = probe.get("duration", 0.0) or 0.0
@@ -256,21 +328,60 @@ def trim_dead_air(
         print(f"[dead_air_cutter] All pauses are within natural breath margins (> {min_gap_sec:.1f}s). 0 cuts made.")
         return input_video, words_data or [], 0
 
-    # Cross-check visual motion: never delete active gameplay setups (opening doors, combat, character reactions)
+    # Load audio to compute median speech RMS for loud-pause protection
+    audio_pcm = None
+    median_speech_rms = 0.05
+    try:
+        audio_pcm = load_audio_pcm(input_video, sample_rate=16000)
+        if len(audio_pcm) > 0 and words_data:
+            speech_rms_list = []
+            for w in words_data:
+                ws = max(0.0, float(w.get("start", 0.0)))
+                we = min(total_dur, float(w.get("end", ws + 0.3)))
+                if we > ws:
+                    t_cur = ws
+                    while t_cur < we:
+                        t_next = min(we, t_cur + 0.1)
+                        s1 = int(round(t_cur * 16000))
+                        s2 = int(round(t_next * 16000))
+                        if s2 > s1 and s1 < len(audio_pcm):
+                            chunk = audio_pcm[s1:min(len(audio_pcm), s2)]
+                            rms_val = float(np.sqrt(np.mean(chunk ** 2)))
+                            if rms_val > 0.001:
+                                speech_rms_list.append(rms_val)
+                        t_cur += 0.1
+            if speech_rms_list:
+                median_speech_rms = float(np.median(speech_rms_list))
+    except Exception as e:
+        print(f"[dead_air_cutter:audio-rms:warning] Speech RMS calculation fallback: {e}")
+
+    # Inspect each candidate cut with Loud-Pause Protection and OpenCV visual motion
     valid_cuts: List[Tuple[float, float]] = []
     for cs, ce in candidate_cuts:
-        dur = ce - cs
-        if dur < 1.0:
-            continue
-        motion = compute_interval_visual_motion(input_video, cs, ce)
-        if motion >= motion_threshold:
-            print(f"[dead_air_cutter:visual-motion] Preserving visual setup: {cs:.2f}s -> {ce:.2f}s (dur: {dur:.2f}s, active motion: {motion:.2f} >= {motion_threshold:.1f})")
-        else:
-            print(f"[dead_air_cutter:visual-motion] Excising static dead-air lull: {cs:.2f}s -> {ce:.2f}s (dur: {dur:.2f}s, low motion: {motion:.2f} < {motion_threshold:.1f})")
-            valid_cuts.append((cs, ce))
+        quiet_subgaps, loud_stretches = filter_loud_pauses_in_gap(
+            cs=cs,
+            ce=ce,
+            audio_pcm=audio_pcm,
+            sr=16000,
+            median_speech_rms=median_speech_rms
+        )
+
+        for ls, le in loud_stretches:
+            print(f"[dead_air_cutter:loud-pause] Preserving loud reaction pause: {ls:.2f}s -> {le:.2f}s (dur: {le - ls:.2f}s, RMS >= 0.75 of speech)")
+
+        for sub_cs, sub_ce in quiet_subgaps:
+            dur = sub_ce - sub_cs
+            if dur < 0.8:
+                continue
+            motion = compute_interval_visual_motion(input_video, sub_cs, sub_ce)
+            if motion >= motion_threshold:
+                print(f"[dead_air_cutter:visual-motion] Preserving visual setup: {sub_cs:.2f}s -> {sub_ce:.2f}s (dur: {dur:.2f}s, active motion: {motion:.2f} >= {motion_threshold:.1f})")
+            else:
+                print(f"[dead_air_cutter:visual-motion] Excising static dead-air lull: {sub_cs:.2f}s -> {sub_ce:.2f}s (dur: {dur:.2f}s, low motion: {motion:.2f} < {motion_threshold:.1f})")
+                valid_cuts.append((sub_cs, sub_ce))
 
     if not valid_cuts:
-        print(f"[dead_air_cutter] All detected gaps contain active visual gameplay action. 0 cuts made.")
+        print(f"[dead_air_cutter] All detected gaps contain active visual gameplay action or loud reactions. 0 cuts made.")
         return input_video, words_data or [], 0
 
     # Build active segments to keep
@@ -288,7 +399,7 @@ def trim_dead_air(
     if len(active_segments) <= 1:
         return input_video, words_data or [], 0
 
-    # Extract segments and concatenate cleanly at CRF 14
+    # Extract segments and concatenate cleanly at CRF 14 with 4ms micro-fades
     os.makedirs(os.path.dirname(os.path.abspath(output_video)), exist_ok=True)
     temp_dir = os.path.join(os.path.dirname(os.path.abspath(output_video)), "_temp_dead_air")
     os.makedirs(temp_dir, exist_ok=True)
@@ -298,12 +409,14 @@ def trim_dead_air(
         for idx, (seg_s, seg_e) in enumerate(active_segments):
             seg_dur = seg_e - seg_s
             seg_path = os.path.join(temp_dir, f"seg_{idx:03d}.mp4")
+            fade_filter = f"afade=t=in:d=0.004,afade=t=out:st={max(0.0, seg_dur - 0.004):.4f}:d=0.004"
             cmd_slice = [
                 FFMPEG_BIN, "-y",
                 "-ss", f"{seg_s:.3f}",
                 "-t", f"{seg_dur:.3f}",
                 "-i", input_video,
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
+                "-af", fade_filter,
                 "-c:a", "aac", "-b:a", "192k",
                 seg_path
             ]

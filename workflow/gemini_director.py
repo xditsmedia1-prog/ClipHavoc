@@ -43,9 +43,8 @@ except ImportError:
 
 # Strict model priority chain: active free-tier Flash models
 MODEL_PRIORITY_CHAIN = [
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
     "gemini-flash-latest"
 ]
 
@@ -508,8 +507,8 @@ def direct_short_ai(
         "\nCRITICAL RULES:\n"
         "1. AUDIO-DRIVEN SFX CUES (LISTEN CAREFULLY & ENFORCE EXTREME RESTRAINT):\n"
         "   - Listen to the streamer's actual vocal inflection, screams, sudden gasps, and comedic timing.\n"
-        "   - Select AT MOST 1 to 2 SFX cues from the provided SFX CATALOG strictly on the true peak jump-scare or scream reaction moment (e.g. when the tiger jumps out).\n"
-        "   - Return under 'sfxCues': [ { 'approxTime': <seconds>, 'sfxFile': '<exact filename from catalog>', 'role': 'impact|comedy', 'volume': 0.85, 'reason': '<brief note>' } ].\n"
+        "   - Select AT MOST 1 to 2 SFX cues from the provided SFX CATALOG strictly on the true peak jump-scare or scream reaction moment (e.g. sub_boom/impact on scream) or cold-open teaser cut seam (e.g. whoosh).\n"
+        "   - Return under 'sfxCues': [ { 'approxTime': <seconds>, 'sfxFile': '<exact filename from catalog>', 'role': 'impact|comedy|whoosh|transition', 'volume': 0.85, 'reason': '<brief note>' } ].\n"
         "   - ENFORCE RESTRAINT: Max 1-2 SFX cues total per short. NEVER place on normal dialogue, calm moments, or Frame 0.\n"
         "2. CAPTION POLISH (STRICT 1-TO-1):\n"
         "   - Fix obvious Whisper ASR errors and phonetic mishearings from background noise or accents "

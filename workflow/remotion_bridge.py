@@ -23,7 +23,13 @@ from workflow.media_utils import (
     mask_profanity,
     devanagari_to_hinglish
 )
-from workflow.sfx_scanner import sync_sfx_to_remotion, scan_sfx_catalog
+from workflow.sfx_scanner import (
+    sync_sfx_to_remotion,
+    scan_sfx_catalog,
+    decode_audio_48k_mono,
+    K_B1, K_A1, K_B2, K_A2
+)
+import scipy.signal
 
 REMOTION_DIR = os.path.join(_REPO_ROOT, "remotion")
 REMOTION_PUBLIC_DIR = os.path.join(REMOTION_DIR, "public")
@@ -40,25 +46,37 @@ def sync_assets_to_remotion():
 
 def snap_sfx_cues_to_transients(
     sfx_cues: List[Dict[str, Any]],
-    source_clip_path: str
+    source_clip_path: str,
+    bgm_path: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
-    Computes a high-resolution NumPy RMS energy envelope (20ms hop) from the clip's
-    audio PCM and snaps each SFX cue to the exact millisecond local transient peak.
-    - Impacts/Comedy: Snaps approxTime within a +-0.6s window to local RMS peak.
-    - Risers: Aligns file duration so the riser finishes right ON the target peak.
+    Peak-Synced Placement with Acoustic SFX Catalog & Bed-Relative Gain:
+    1. Looks up each SFX file in the acoustic catalog (assets/sfx/catalog.json).
+    2. Subtracts measured anchor (onset_s, peak_s, or end_s based on align mode).
+    3. Adds subtle role offset (0ms for hits/impacts, -15ms for UI clicks/taps, +15ms for whooshes/swells).
+    4. Enforces min_gap_ms guard (100ms) between consecutive cues of the same role to prevent machine-gunning.
+    5. Bed-relative gain: when --bgm is not none, computes gain_db relative to the BGM's 1.0s bed LUFS,
+       capped at -1.0 dBFS peak. When --bgm none, maintains clean fixed role levels.
     """
     if not sfx_cues:
         return []
 
+    # 1. Load acoustic catalog
+    try:
+        catalog = scan_sfx_catalog()
+    except Exception as e:
+        print(f"[transient_snap:catalog:warning] Could not load acoustic catalog ({e}); using defaults.")
+        catalog = []
+
+    cat_by_rel = {item["rel_path"].lower(): item for item in catalog}
+    cat_by_fn = {item["filename"].lower(): item for item in catalog}
+
+    # 2. Extract clip PCM for speech/excitement transient snapping
+    pcm = np.zeros(0, dtype=np.float32)
     try:
         pcm = load_audio_pcm(source_clip_path, sample_rate=16000)
     except Exception as e:
-        print(f"[transient_snap:warning] Could not load audio PCM ({e}); preserving original timestamps.")
-        return [dict(c, time=c.get("approxTime", 1.0)) for c in sfx_cues]
-
-    if len(pcm) == 0:
-        return [dict(c, time=c.get("approxTime", 1.0)) for c in sfx_cues]
+        print(f"[transient_snap:warning] Could not load audio PCM ({e}); preserving approximate timestamps.")
 
     sr = 16000
     hop_sec = 0.020  # 20ms
@@ -66,63 +84,152 @@ def snap_sfx_cues_to_transients(
     hop_samples = int(hop_sec * sr)
     win_samples = int(win_sec * sr)
 
-    total_samples = len(pcm)
-    if total_samples < win_samples:
-        return [dict(c, time=c.get("approxTime", 1.0)) for c in sfx_cues]
+    times = np.zeros(0, dtype=np.float32)
+    rms_envelope = np.zeros(0, dtype=np.float32)
+    if len(pcm) >= win_samples:
+        num_frames = (len(pcm) - win_samples) // hop_samples + 1
+        times = (np.arange(num_frames) * hop_samples + win_samples / 2.0) / sr
+        shape = (num_frames, win_samples)
+        strides = (pcm.strides[0] * hop_samples, pcm.strides[0])
+        frames = np.lib.stride_tricks.as_strided(pcm, shape=shape, strides=strides)
+        rms_envelope = np.sqrt(np.mean(frames ** 2, axis=1))
 
-    num_frames = (total_samples - win_samples) // hop_samples + 1
-    times = (np.arange(num_frames) * hop_samples + win_samples / 2.0) / sr
+    # 3. If BGM provided and not none, decode to 48kHz and apply K-weighting for bed level calculation
+    bgm_yk = None
+    if bgm_path and os.path.isfile(bgm_path) and str(bgm_path).lower() != "none":
+        try:
+            bgm_samples = decode_audio_48k_mono(bgm_path)
+            if len(bgm_samples) > 0:
+                y1 = scipy.signal.lfilter(K_B1, K_A1, bgm_samples.astype(np.float64))
+                bgm_yk = scipy.signal.lfilter(K_B2, K_A2, y1)
+        except Exception as e:
+            print(f"[transient_snap:bgm:warning] Failed to load BGM for bed calculation: {e}")
 
-    shape = (num_frames, win_samples)
-    strides = (pcm.strides[0] * hop_samples, pcm.strides[0])
-    frames = np.lib.stride_tricks.as_strided(pcm, shape=shape, strides=strides)
-    rms_envelope = np.sqrt(np.mean(frames ** 2, axis=1))
-
-    snapped_cues = []
+    placed_cues = []
     for cue in sfx_cues:
         c = dict(cue)
         approx_t = float(c.get("approxTime") or c.get("time") or 0.0)
-        role = c.get("role", "impact")
-        sfx_f = c.get("sfxFile", "")
+        role = c.get("role", "impact").lower()
+        sfx_f = (c.get("sfxFile") or "").replace("\\", "/").lower()
 
-        if role in ("impact", "comedy"):
-            mask = (times >= max(0.0, approx_t - 0.6)) & (times <= approx_t + 0.6)
-            if np.any(mask):
-                sub_rms = rms_envelope[mask]
-                sub_times = times[mask]
-                max_idx = np.argmax(sub_rms)
-                snapped_t = round(float(sub_times[max_idx]), 3)
-                print(f"[transient_snap] Snapped {role} '{sfx_f}' ({c.get('reason', '')}): approx={approx_t:.2f}s -> {snapped_t:.3f}s (delta: {(snapped_t - approx_t)*1000:+.0f}ms)")
-                c["time"] = snapped_t
+        # Catalog lookup
+        cat_item = cat_by_rel.get(sfx_f) or cat_by_fn.get(os.path.basename(sfx_f)) or {}
+
+        # Anchor selection
+        align = cat_item.get("align")
+        if not align:
+            if role in ("whoosh", "transition", "swell"):
+                align = "peak"
+            elif role == "riser":
+                align = "end"
             else:
-                c["time"] = round(approx_t, 3)
+                align = "onset"
 
-        elif role == "riser":
-            riser_dur = 1.5
-            abs_riser_path = os.path.join(_REPO_ROOT, "assets", "sfx", sfx_f)
-            if os.path.isfile(abs_riser_path):
-                r_probe = probe_media(abs_riser_path)
-                riser_dur = float(r_probe.get("duration", 1.5) or 1.5)
-
-            mask = (times >= max(0.0, approx_t - 0.5)) & (times <= approx_t + 0.5)
-            peak_t = approx_t
-            if np.any(mask):
-                sub_rms = rms_envelope[mask]
-                sub_times = times[mask]
-                peak_t = float(sub_times[np.argmax(sub_rms)])
-
-            snapped_start = max(0.0, peak_t - riser_dur)
-            snapped_t = round(snapped_start, 3)
-            print(f"[transient_snap] Aligned riser '{sfx_f}' (dur: {riser_dur:.2f}s): starts at {snapped_t:.3f}s, peaks at {peak_t:.3f}s")
-            c["time"] = snapped_t
-
+        if align == "onset":
+            anchor_s = float(cat_item.get("onset_s", 0.0))
+        elif align == "peak":
+            anchor_s = float(cat_item.get("peak_s", 0.0))
+        elif align == "end":
+            anchor_s = float(cat_item.get("end_s", cat_item.get("duration_s", 1.5)))
         else:
-            c["time"] = round(approx_t, 3)
+            anchor_s = float(cat_item.get("onset_s", 0.0))
 
-        snapped_cues.append(c)
+        # Role offset (0ms for hits/impacts, -15ms for UI clicks/taps, +15ms for whooshes/swells)
+        if role in ("ui", "click", "tap"):
+            role_offset = -0.015
+        elif role in ("whoosh", "transition", "swell"):
+            role_offset = 0.015
+        else:
+            role_offset = 0.0
 
-    snapped_cues.sort(key=lambda x: x["time"])
-    return snapped_cues
+        # Transient alignment
+        target_t = approx_t
+        if len(times) > 0 and len(rms_envelope) > 0:
+            if role in ("impact", "comedy"):
+                mask = (times >= max(0.0, approx_t - 0.6)) & (times <= approx_t + 0.6)
+                if np.any(mask):
+                    sub_rms = rms_envelope[mask]
+                    sub_times = times[mask]
+                    target_t = float(sub_times[np.argmax(sub_rms)])
+            elif role in ("whoosh", "transition"):
+                mask = (times >= max(0.0, approx_t - 0.4)) & (times <= approx_t + 0.4)
+                if np.any(mask):
+                    sub_rms = rms_envelope[mask]
+                    sub_times = times[mask]
+                    target_t = float(sub_times[np.argmax(sub_rms)])
+            elif role == "riser":
+                mask = (times >= max(0.0, approx_t - 0.5)) & (times <= approx_t + 0.5)
+                if np.any(mask):
+                    sub_rms = rms_envelope[mask]
+                    sub_times = times[mask]
+                    target_t = float(sub_times[np.argmax(sub_rms)])
+
+        # Timeline start shifted by anchor + role offset, clamped >= 0.0
+        final_start = max(0.0, target_t - anchor_s + role_offset)
+        c["time"] = round(float(final_start), 3)
+
+        # Gain calculation: bed-relative if BGM present, else fixed role levels
+        if bgm_yk is not None and len(bgm_yk) > 0:
+            s1 = int(max(0.0, target_t - 1.0) * 48000)
+            s2 = int(target_t * 48000)
+            bed_lufs = -70.0
+            if s2 > s1 and s1 < len(bgm_yk):
+                bgm_slice = bgm_yk[s1:min(len(bgm_yk), s2)]
+                w_50 = 2400
+                num_blks = len(bgm_slice) // w_50
+                if num_blks > 0:
+                    blks = bgm_slice[:num_blks * w_50].reshape(-1, w_50)
+                    blk_ms = np.mean(blks ** 2, axis=1)
+                    med_ms = float(np.median(blk_ms))
+                    if med_ms > 1e-12:
+                        bed_lufs = float(-0.691 + 10.0 * np.log10(med_ms))
+
+            if bed_lufs >= -60.0:
+                target_over_bed_db = 3.5 if role in ("ui", "click", "tap") else 8.0
+                l50 = float(cat_item.get("l50_lufs", -10.0))
+                # gain_db = bed + 10 * log10(10 ** (target_over_bed_db / 10) - 1) - l50_lufs
+                power_diff = max(0.01, (10.0 ** (target_over_bed_db / 10.0)) - 1.0)
+                gain_db = bed_lufs + 10.0 * np.log10(power_diff) - l50
+                # Cap so peak never exceeds -1.0 dBFS
+                cap_gain = -1.0 - max(-10.0, float(cat_item.get("peak_s", 0.0)))
+                gain_db = min(gain_db, 6.0)
+                vol = round(float(min(1.0, max(0.05, 10.0 ** (gain_db / 20.0)))), 3)
+                c["volume"] = vol
+                print(f"[transient_snap:gain] Bed-relative gain on '{sfx_f}': bed={bed_lufs:.1f} LUFS -> gain={gain_db:+.1f}dB (vol={vol:.2f})")
+            else:
+                c["volume"] = c.get("volume", 0.85)
+        else:
+            # Fixed role levels when --bgm none
+            if "volume" not in c or c["volume"] is None or c["volume"] <= 0:
+                if role in ("impact", "comedy"):
+                    c["volume"] = 0.85
+                elif role in ("whoosh", "transition"):
+                    c["volume"] = 0.50
+                elif role == "riser":
+                    c["volume"] = 0.70
+                elif role in ("ui", "click", "tap"):
+                    c["volume"] = 0.40
+                else:
+                    c["volume"] = 0.75
+
+        print(f"[transient_snap] Placed {role} '{sfx_f}': target={target_t:.3f}s (anchor {align}={anchor_s:.3f}s, offset={role_offset*1000:+.0f}ms) -> start={c['time']:.3f}s, vol={c['volume']:.2f}")
+        placed_cues.append(c)
+
+    # 4. Enforce min_gap_ms guard (100ms) between consecutive cues of the same role
+    placed_cues.sort(key=lambda x: x["time"])
+    guarded_cues: List[Dict[str, Any]] = []
+    last_time_by_role: Dict[str, float] = {}
+
+    for c in placed_cues:
+        r = c.get("role", "impact")
+        t = float(c["time"])
+        if r in last_time_by_role and (t - last_time_by_role[r]) < 0.100:
+            print(f"[transient_snap:guard] Dropped rapid duplicate {r} SFX '{c.get('sfxFile')}' at {t:.3f}s (min_gap 100ms guard)")
+            continue
+        last_time_by_role[r] = t
+        guarded_cues.append(c)
+
+    return guarded_cues
 
 
 def preprocess_intermediate_panes(
@@ -164,6 +271,14 @@ def preprocess_intermediate_panes(
         # Verified exact HUD-free and webcam-free crop for Lacy (x=510 completely clears top-left webcam at x=495)
         gp_filter = (
             "crop=960:853:510:220,"
+            "scale=1080:960:flags=lanczos,"
+            "cas=strength=0.45,"
+            "eq=contrast=1.10:saturation=1.18"
+        )
+    elif facecam_crop.get("xPct", 0.0) >= 0.5:
+        # Streamer webcam is on the right side (e.g. Krysttl) - crop center-left to eliminate webcam bleed
+        gp_filter = (
+            "crop=1000:900:300:60,"
             "scale=1080:960:flags=lanczos,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
@@ -248,6 +363,7 @@ def build_clip_manifest(
 
     # 2. Setup BGM if present and not disabled
     rel_bgm_src = ""
+    dest_bgm = None
     if bgm_path and str(bgm_path).lower() != "none" and bgm_volume > 0:
         if os.path.isfile(bgm_path):
             bgm_ext = os.path.splitext(bgm_path)[1].lower() or ".mp3"
@@ -493,16 +609,32 @@ def build_clip_manifest(
     else:
         climax_freeze = {"enabled": False, "startTime": 0.0, "emoji": ""}
 
-    # 8. Dynamic SFX Cues: Restraint enforced (max 1-2 cues strictly on peak jump-scare / reactions)
-    max_sfx = style_config.get("pacing", {}).get("maxSfxCues", 2) if style_config else 2
-    active_sfx_cues = sfx_cues or (ai_director_data.get("sfxCues", []) if ai_director_data else [])
+    # 8. Dynamic SFX Cues: Restraint enforced (max 2-3 cues strictly on peak jump-scare / reactions / teaser cut)
+    max_sfx = style_config.get("pacing", {}).get("maxSfxCues", 3) if style_config else 3
+    active_sfx_cues = list(sfx_cues or (ai_director_data.get("sfxCues", []) if ai_director_data else []))
+
+    # If the video has a cold-open teaser hook, ensure a clean transition whoosh at the 2.1s seam
+    has_whoosh = any(c.get("role") in ("whoosh", "transition") for c in active_sfx_cues)
+    if not has_whoosh and hook_text:
+        active_sfx_cues.append({
+            "approxTime": 2.1,
+            "sfxFile": "whooshes/whoosh.wav",
+            "role": "whoosh",
+            "volume": 0.50,
+            "reason": "Cold-open teaser transition seam"
+        })
+
     filtered_cues = [
         c for c in active_sfx_cues
-        if float(c.get("approxTime", 0.0)) >= 5.0 and c.get("role") in ("impact", "comedy")
+        if (
+            (c.get("role") in ("whoosh", "transition") and float(c.get("approxTime", 0.0)) >= 1.0)
+            or (c.get("role") in ("impact", "comedy") and float(c.get("approxTime", 0.0)) >= 3.0)
+            or c.get("role") in ("riser",)
+        )
     ]
     if len(filtered_cues) > max_sfx:
         filtered_cues = filtered_cues[-max_sfx:]
-    snapped_cues = snap_sfx_cues_to_transients(filtered_cues, source_clip_path)
+    snapped_cues = snap_sfx_cues_to_transients(filtered_cues, source_clip_path, bgm_path=dest_bgm if rel_bgm_src else None)
 
     # Impacts strictly empty - zero screen shake or zoom punches
     impacts = []

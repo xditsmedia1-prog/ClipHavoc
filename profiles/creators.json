@@ -98,6 +98,19 @@
       "facecam_crop": { "xPct": 0.0, "yPct": 0.0, "wPct": 0.258, "hPct": 0.257 },
       "facecam_topleft": { "xPct": 0.0, "yPct": 0.0, "wPct": 0.258, "hPct": 0.257 },
       "tags": ["#Lacy", "#GTA6", "#Gaming", "#Shorts", "#Viral"]
+    },
+    "Krysttl": {
+      "name": "Krysttl",
+      "handle": "@Krysttl",
+      "channel_url": "https://www.youtube.com/@Krysttl",
+      "region": "intl",
+      "spoken_language": "en",
+      "default_style": "viral_split_topcam",
+      "default_credit": "none",
+      "hook_mode": "auto",
+      "facecam_crop": { "xPct": 0.72, "yPct": 0.48, "wPct": 0.28, "hPct": 0.52 },
+      "facecam_topleft": { "xPct": 0.72, "yPct": 0.48, "wPct": 0.28, "hPct": 0.52 },
+      "tags": ["#Krysttl", "#GTA6", "#Gaming", "#Shorts", "#Viral", "#FunnyMoments"]
     }
   }
 }

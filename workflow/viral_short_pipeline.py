@@ -729,7 +729,8 @@ def render_viral_short(
     bgm: str = "auto",
     preset: Optional[str] = None,
     style_prompt: Optional[str] = None,
-    trim_dead_air_flag: Optional[bool] = None
+    trim_dead_air_flag: Optional[bool] = None,
+    skip_master: bool = False
 ) -> Dict[str, Any]:
     """
     End-to-end decoupled rendering pipeline:
@@ -828,7 +829,18 @@ def render_viral_short(
     if words_json_path and os.path.isfile(words_json_path):
         with open(words_json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-            words_data = data.get("words", data)
+            if isinstance(data, dict) and "segments" in data and "words" not in data:
+                words_data = []
+                for seg in data["segments"]:
+                    for w in seg.get("words", []):
+                        words_data.append({
+                            "word": w.get("word", "").strip(),
+                            "start": round(float(w.get("start", 0.0)), 2),
+                            "end": round(float(w.get("end", 0.0)), 2),
+                            "probability": round(float(w.get("probability", 1.0)), 2)
+                        })
+            else:
+                words_data = data.get("words", data)
     else:
         print("[pipeline] Extracting 16kHz mono audio PCM with speech-band filter for Whisper...")
         transcribe_dur = total_media_dur - start_sec
@@ -1146,6 +1158,27 @@ def render_viral_short(
     av_sync_offset = out_probe["av_sync_offset_ms"]
     print(f"[pipeline] Render Complete! Resolution: {out_probe['width']}x{out_probe['height']}, Dur: {out_probe['duration']}s, A/V offset: {av_sync_offset}ms")
 
+    # 7b. Pure-FFmpeg Broadcast Audio Mastering & Audio QA Gate
+    qa_res = None
+    if not dry_run and os.path.isfile(output_path):
+        if not skip_master:
+            from workflow.audio_master import master_and_remux
+            try:
+                master_and_remux(output_path, output_path, target_lufs=-14.0)
+            except Exception as e:
+                print(f"[pipeline:master:warning] Broadcast mastering error: {e}")
+
+        from workflow.audio_qa import measure_audio_qa
+        try:
+            qa_res = measure_audio_qa(output_path, is_master=not skip_master)
+            print(f"\n{qa_res['qa_line']}")
+            if qa_res.get("warnings"):
+                for w in qa_res["warnings"]:
+                    print(f"  [WARN] {w}")
+        except Exception as e:
+            qa_res = None
+            print(f"[pipeline:audio_qa:warning] Audio QA measurement error: {e}")
+
     # 8. Deliver Companion Metadata with Approval Gate
     meta = credit_cfg.get("social_metadata", {})
     tags_list = meta.get("campaign_tags", ["#KaiCenat", "#Gaming", "#GTA6", "#GamingClips", "#Shorts"])
@@ -1210,6 +1243,13 @@ def render_viral_short(
         "dead_air_cuts": num_dead_air_cuts,
         "sfx_cues": ai_director_result.get("sfxCues", []),
         "ai_model_used": ai_director_result.get("model_used") or ai_director_result.get("_model_used", "heuristic"),
+        "audio_qa": {
+            "integrated_lufs": qa_res["integrated_lufs"],
+            "true_peak_dbtp": qa_res["true_peak_dbtp"],
+            "lra_lu": qa_res["lra_lu"],
+            "status": qa_res["status"],
+            "warnings": qa_res["warnings"]
+        } if qa_res else None,
         "approved": False  # Approval gate required before Zernio scheduling
     }
 
@@ -1278,6 +1318,7 @@ def main():
     parser.add_argument("--style-prompt", default=None, help="Natural language style adjustment prompt (e.g. 'bigger yellow active highlight')")
     parser.add_argument("--trim-dead-air", dest="trim_dead_air", action="store_true", default=None, help="Force surgical dead-air trimming")
     parser.add_argument("--no-trim-dead-air", dest="no_trim_dead_air", action="store_true", default=False, help="Disable dead-air trimming")
+    parser.add_argument("--skip-master", action="store_true", default=False, help="Skip pure-FFmpeg broadcast mastering")
     parser.add_argument("--no-ai", action="store_true", help="Disable Gemini AI director and force heuristic fallback mode")
     parser.add_argument("--dry-run", action="store_true", help="Validate configs and build filtergraphs without rendering")
 
@@ -1328,7 +1369,8 @@ def main():
         bgm=args.bgm,
         preset=args.preset,
         style_prompt=args.style_prompt,
-        trim_dead_air_flag=False if args.no_trim_dead_air else (True if args.trim_dead_air else None)
+        trim_dead_air_flag=False if args.no_trim_dead_air else (True if args.trim_dead_air else None),
+        skip_master=args.skip_master
     )
 
 if __name__ == "__main__":

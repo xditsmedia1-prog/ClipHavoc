@@ -337,7 +337,9 @@ def build_clip_manifest(
     campaign: str = "",
     sfx_cues: Optional[List[Dict[str, Any]]] = None,
     style_config: Optional[Dict[str, Any]] = None,
-    layout_ranges: Optional[List[Dict[str, Any]]] = None
+    layout_ranges: Optional[List[Dict[str, Any]]] = None,
+    hook_card: Optional[Dict[str, Any]] = None,
+    backdrop: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -695,7 +697,9 @@ def build_clip_manifest(
         "bgmSrc": rel_bgm_src,
         "bgmVolume": bgm_volume,
         "campaign": campaign,
-        "hideLogos": hide_logos
+        "hideLogos": hide_logos,
+        "hookCard": hook_card,
+        "backdrop": backdrop
     }
 
     if output_manifest_path is None:

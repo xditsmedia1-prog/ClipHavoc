@@ -416,33 +416,178 @@ class StylePromptPayload(BaseModel):
     preset: Optional[str] = None
     prompt: str
     no_ai: bool = False
+    transcript: Optional[str] = None
+    manifest: Optional[Dict[str, Any]] = None
 
 
 @app.post("/api/style-prompt")
 def handle_style_prompt(payload: StylePromptPayload):
-    # Determine base preset
-    base_cfg = None
-    if payload.project_id:
+    pid = clean_project_id(payload.project_id) if payload.project_id else None
+    cur_manifest: Optional[Dict[str, Any]] = None
+
+    if pid:
         try:
-            m = load_project_manifest(payload.project_id)
-            base_cfg = m.get("styleConfig")
+            cur_manifest = load_project_manifest(pid)
         except Exception:
             pass
 
+    if payload.manifest and not cur_manifest:
+        cur_manifest = payload.manifest
+
+    # Determine base preset
+    base_cfg = cur_manifest.get("styleConfig") if cur_manifest else None
     if not base_cfg and payload.preset:
         try:
             base_cfg = load_preset(payload.preset)
         except Exception:
             pass
-
     if not base_cfg:
         base_cfg = load_preset("reach_zero_logo")
 
-    merged, diff = apply_style_prompt_ai(base_cfg, payload.prompt, no_ai=payload.no_ai)
+    # Transcript extraction
+    transcript = payload.transcript or ""
+    if not transcript and cur_manifest and cur_manifest.get("words"):
+        transcript = " ".join(w.get("text", "") for w in cur_manifest["words"])
+
+    cur_layout = (cur_manifest or {}).get("styleConfig", {}).get("layout", {}).get("name", "split_50_50") if cur_manifest else "split_50_50"
+    cur_hook = (cur_manifest or {}).get("hookCard")
+    cur_backdrop = (cur_manifest or {}).get("backdrop")
+
+    merged_preset, validated_diff, summary, actions = apply_style_prompt_ai(
+        base_preset=base_cfg,
+        style_prompt=payload.prompt,
+        no_ai=payload.no_ai,
+        transcript=transcript,
+        current_layout=cur_layout,
+        current_hook_card=cur_hook,
+        current_backdrop=cur_backdrop,
+    )
+
+    updated_manifest = cur_manifest
+    if cur_manifest and pid:
+        # Push undo stack
+        if pid not in _project_undo_stacks:
+            _project_undo_stacks[pid] = []
+        _project_undo_stacks[pid].append(json.loads(json.dumps(cur_manifest)))
+        if len(_project_undo_stacks[pid]) > _MAX_HISTORY:
+            _project_undo_stacks[pid].pop(0)
+        _project_redo_stacks[pid] = []
+
+        cur_manifest["styleConfig"] = merged_preset
+        if actions.get("hookCard"):
+            cur_manifest["hookCard"] = actions["hookCard"]
+        if actions.get("backdrop"):
+            cur_manifest["backdrop"] = actions["backdrop"]
+        if actions.get("layoutMode"):
+            if not isinstance(cur_manifest.get("styleConfig"), dict):
+                cur_manifest["styleConfig"] = {}
+            if not isinstance(cur_manifest["styleConfig"].get("layout"), dict):
+                cur_manifest["styleConfig"]["layout"] = {}
+            cur_manifest["styleConfig"]["layout"]["name"] = actions["layoutMode"]
+            dur = float(cur_manifest.get("durationSec", 30.0))
+            cur_manifest["layoutRanges"] = [
+                {
+                    "start": 0.0,
+                    "end": round(dur, 2),
+                    "layout": actions["layoutMode"],
+                    "content": [0.0, 1.0]
+                }
+            ]
+
+        save_project_manifest(pid, cur_manifest)
+        updated_manifest = cur_manifest
+
     return {
         "status": "ok",
-        "diff": diff,
-        "applied_preset": merged
+        "summary": summary,
+        "actions": actions,
+        "diff": validated_diff,
+        "applied_preset": merged_preset,
+        "applied_manifest": updated_manifest,
+        "can_undo": bool(_project_undo_stacks.get(pid, [])) if pid else False,
+        "can_redo": False
+    }
+
+
+@app.post("/api/projects/{project_id}/auto-switch")
+def auto_switch_project(project_id: str):
+    pid = clean_project_id(project_id)
+    cur_manifest = load_project_manifest(pid)
+    dur = float(cur_manifest.get("durationSec", 30.0))
+    words = cur_manifest.get("words", [])
+    impacts = cur_manifest.get("impacts", [])
+
+    # Push undo stack
+    if pid not in _project_undo_stacks:
+        _project_undo_stacks[pid] = []
+    _project_undo_stacks[pid].append(json.loads(json.dumps(cur_manifest)))
+    if len(_project_undo_stacks[pid]) > _MAX_HISTORY:
+        _project_undo_stacks[pid].pop(0)
+    _project_redo_stacks[pid] = []
+
+    # Find reaction windows (streamer scream or hook)
+    reaction_intervals = []
+    reaction_intervals.append((0.0, min(2.5, dur)))
+
+    for w in words:
+        if w.get("style") == "scream":
+            s = max(0.0, float(w.get("start", 0)) - 0.2)
+            e = min(dur, float(w.get("end", 0)) + 1.2)
+            reaction_intervals.append((s, e))
+
+    for imp in impacts:
+        t = float(imp.get("time", 0))
+        reaction_intervals.append((max(0.0, t - 0.2), min(dur, t + 1.4)))
+
+    reaction_intervals.sort(key=lambda x: x[0])
+    merged_reactions = []
+    for s, e in reaction_intervals:
+        if not merged_reactions:
+            merged_reactions.append([s, e])
+        else:
+            prev = merged_reactions[-1]
+            if s <= prev[1] + 0.3:
+                prev[1] = max(prev[1], e)
+            else:
+                merged_reactions.append([s, e])
+
+    # Enforce minimum shot duration of 1.4s
+    ranges = []
+    cur_t = 0.0
+    for s, e in merged_reactions:
+        s = round(s, 2)
+        e = round(e, 2)
+        if s > cur_t:
+            gap = round(s - cur_t, 2)
+            if gap >= 1.4:
+                ranges.append({"start": cur_t, "end": s, "layout": "fullscreen_gameplay", "content": [0, 1]})
+                cur_t = s
+            else:
+                s = cur_t
+        shot_dur = round(e - s, 2)
+        if shot_dur < 1.4:
+            e = min(dur, round(s + 1.4, 2))
+        ranges.append({"start": s, "end": e, "layout": "fullscreen_cam", "content": [0, 1]})
+        cur_t = e
+
+    if cur_t < dur:
+        ranges.append({"start": round(cur_t, 2), "end": round(dur, 2), "layout": "fullscreen_gameplay", "content": [0, 1]})
+
+    cur_manifest["layoutRanges"] = ranges
+    if not isinstance(cur_manifest.get("styleConfig"), dict):
+        cur_manifest["styleConfig"] = {}
+    if not isinstance(cur_manifest["styleConfig"].get("layout"), dict):
+        cur_manifest["styleConfig"]["layout"] = {}
+    cur_manifest["styleConfig"]["layout"]["name"] = "smart_switch"
+
+    save_project_manifest(pid, cur_manifest)
+    return {
+        "status": "ok",
+        "project_id": pid,
+        "layoutRanges": ranges,
+        "manifest": cur_manifest,
+        "can_undo": True,
+        "can_redo": False
     }
 
 # ---------------------------------------------------------------------------

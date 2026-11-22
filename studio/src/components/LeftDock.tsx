@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { PresetItem, StyleConfig, Word } from '../types';
+import { PresetItem, StyleConfig, Word, HookCard } from '../types';
 import { getCaptionComponent } from '@remotion-src/styles/captions';
-import { Sliders, Type, LayoutGrid, Check, Sparkles } from 'lucide-react';
+import { Sliders, Type, LayoutGrid, Check, Sparkles, Box } from 'lucide-react';
 
 interface LeftDockProps {
   presets: PresetItem[];
@@ -13,6 +13,8 @@ interface LeftDockProps {
   hookBannerText: string;
   onChangeHookBanner: (text: string) => void;
   onUpdateStyleOverride: (key: string, value: any) => void;
+  hookCard?: HookCard;
+  onUpdateHookCard?: (hookCard: HookCard) => void;
 }
 
 const SAMPLE_WORDS: Word[] = [
@@ -30,7 +32,7 @@ const ACCENT_COLORS = [
   { name: 'Pure White', hex: '#FFFFFF' },
 ];
 
-export const LeftDock: React.FC<LeftDockProps> = ({
+export const LeftDock: React.FC<LeftDockProps> = React.memo(({
   presets,
   activePresetId,
   onSelectPreset,
@@ -40,26 +42,34 @@ export const LeftDock: React.FC<LeftDockProps> = ({
   hookBannerText,
   onChangeHookBanner,
   onUpdateStyleOverride,
+  hookCard,
+  onUpdateHookCard,
 }) => {
   const [activeTab, setActiveTab] = useState<'captions' | 'framing' | 'tune'>('captions');
 
-  // Animation clock for miniature live caption previews (cycles 0.0s -> 2.4s)
-  const [sampleClock, setSampleClock] = useState<number>(0.2);
+  // Performance: Only animate the hovered preset card. Idle cards rest statically at peak pop (1.5s).
+  const [hoveredPresetId, setHoveredPresetId] = useState<string | null>(null);
+  const [hoverClock, setHoverClock] = useState<number>(1.5);
 
   useEffect(() => {
+    if (!hoveredPresetId) {
+      setHoverClock(1.5);
+      return;
+    }
+
     let animId: number;
     let startT: number | null = null;
 
     const loop = (timestamp: number) => {
       if (!startT) startT = timestamp;
       const elapsed = (timestamp - startT) / 1000;
-      setSampleClock(elapsed % 2.5);
+      setHoverClock(elapsed % 2.5);
       animId = requestAnimationFrame(loop);
     };
 
     animId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(animId);
-  }, []);
+  }, [hoveredPresetId]);
 
   const typo = currentStyleConfig?.typography;
   const currentFontSize = typo?.baseFontSize ?? 82;
@@ -124,6 +134,8 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                 <div
                   key={preset.id}
                   onClick={() => onSelectPreset(preset.id)}
+                  onMouseEnter={() => setHoveredPresetId(preset.id)}
+                  onMouseLeave={() => setHoveredPresetId(null)}
                   className={`group relative rounded-lg border transition-all cursor-pointer overflow-hidden flex flex-col bg-[#18181B] ${
                     isActive
                       ? 'border-[#F59E0B] ring-1 ring-[#F59E0B] shadow-[0_0_12px_rgba(245,158,11,0.25)]'
@@ -145,7 +157,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                     >
                       <CaptionComp
                         words={SAMPLE_WORDS}
-                        currentTime={sampleClock}
+                        currentTime={hoveredPresetId === preset.id ? hoverClock : 1.5}
                         fps={60}
                         captionY={480}
                         styleConfig={preset.config}
@@ -220,13 +232,43 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                 ),
               },
               {
-                id: 'fullscreen',
-                name: 'Full Gameplay',
-                desc: '100% Vertical Fill with Bottom Safe Captions',
+                id: 'smart_switch',
+                name: 'Smart Switch',
+                desc: 'Auto-cuts to Facecam on screams, Gameplay on action',
                 renderPane: () => (
-                  <div className="w-full h-full bg-[#0F172A] flex flex-col justify-between p-2">
-                    <div className="text-[9px] font-mono text-[#64748B] text-center">
-                      FULL GAMEPLAY 100%
+                  <div className="w-full h-full bg-[#18181B] relative flex flex-col justify-center items-center p-1.5 overflow-hidden">
+                    <div className="w-full flex items-center justify-between text-[8px] font-mono mb-1">
+                      <span className="text-[#F59E0B] font-bold">CAM</span>
+                      <span className="text-[#38BDF8] font-bold">GAME</span>
+                    </div>
+                    <div className="w-full h-6 rounded bg-[#27272A] flex overflow-hidden border border-[rgba(255,255,255,0.1)]">
+                      <div className="w-1/3 bg-[#F59E0B]/40 flex items-center justify-center text-[7px] font-mono text-[#F59E0B] font-bold">SCREAM</div>
+                      <div className="w-2/3 bg-[#0284C7]/40 flex items-center justify-center text-[7px] font-mono text-[#38BDF8] font-bold">ACTION</div>
+                    </div>
+                  </div>
+                ),
+              },
+              {
+                id: 'blurred_pillarbox',
+                name: 'Blurred Pillarbox',
+                desc: 'Edge-to-Edge Full-Bleed Blur Backdrop with 16:9 Center',
+                renderPane: () => (
+                  <div className="w-full h-full bg-[#18181B] relative flex items-center justify-center p-2">
+                    <div className="absolute inset-0 bg-[#3F3F46]/40 backdrop-blur-[3px]" />
+                    <div className="relative w-full h-11 bg-[#0F172A] border border-[rgba(255,255,255,0.25)] rounded flex items-center justify-center text-[8px] font-mono text-[#94A3B8] shadow-md">
+                      16:9 VIDEO
+                    </div>
+                  </div>
+                ),
+              },
+              {
+                id: 'fullscreen_cam',
+                name: 'Full Cam',
+                desc: '100% Vertical Streamer Reaction Fill',
+                renderPane: () => (
+                  <div className="w-full h-full bg-[#1E293B] flex flex-col justify-between p-2">
+                    <div className="text-[9px] font-mono text-[#F59E0B] text-center font-bold">
+                      STREAMER 100%
                     </div>
                     <div className="h-2 bg-[#F59E0B]/30 rounded text-[7px] text-center text-[#F59E0B]">
                       CAPTIONS
@@ -235,14 +277,16 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                 ),
               },
               {
-                id: 'blurred_pillarbox',
-                name: 'Blurred Pillarbox',
-                desc: 'Native 16:9 Landscape with Soft Motion Backdrop',
+                id: 'fullscreen_gameplay',
+                name: 'Full Game',
+                desc: '100% Vertical Action Gameplay Fill',
                 renderPane: () => (
-                  <div className="w-full h-full bg-[#18181B] relative flex items-center justify-center p-2">
-                    <div className="absolute inset-0 bg-[#3F3F46]/30 backdrop-blur-[2px]" />
-                    <div className="relative w-full h-12 bg-[#0F172A] border border-[rgba(255,255,255,0.2)] rounded flex items-center justify-center text-[8px] font-mono text-[#94A3B8]">
-                      16:9 BOX
+                  <div className="w-full h-full bg-[#0F172A] flex flex-col justify-between p-2">
+                    <div className="text-[9px] font-mono text-[#38BDF8] text-center font-bold">
+                      GAMEPLAY 100%
+                    </div>
+                    <div className="h-2 bg-[#0284C7]/30 rounded text-[7px] text-center text-[#38BDF8]">
+                      CAPTIONS
                     </div>
                   </div>
                 ),
@@ -280,7 +324,124 @@ export const LeftDock: React.FC<LeftDockProps> = ({
       {/* Tab 3: Style Tune (Sliders, Swatches, Inputs) */}
       {activeTab === 'tune' && (
         <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
-          {/* Hook Banner Input */}
+          {/* Visual Hook Card */}
+          <div className="space-y-2 pb-3 border-b border-[rgba(255,255,255,0.08)]">
+            <div className="flex items-center justify-between">
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-[#F4F4F5] flex items-center gap-1.5">
+                  <Box className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  <span>Visual Hook Card</span>
+                </div>
+                <div className="text-[10px] text-[#8E8E93]">Viral top/overlay punchy box</div>
+              </div>
+              <button
+                onClick={() =>
+                  onUpdateHookCard?.({
+                    enabled: !hookCard?.enabled,
+                    text: hookCard?.text || hookBannerText || 'WAIT FOR IT... 💀',
+                    bgColor: hookCard?.bgColor || '#FFFFFF',
+                    textColor: hookCard?.textColor || '#09090B',
+                    borderRadius: hookCard?.borderRadius ?? 20,
+                    fontSize: hookCard?.fontSize ?? 36,
+                    x: hookCard?.x ?? 540,
+                    y: hookCard?.y ?? 360,
+                    maxWidth: hookCard?.maxWidth ?? 860,
+                    durationSec: hookCard?.durationSec ?? 3.0,
+                  })
+                }
+                className={`w-10 h-5 rounded-full transition-colors relative flex items-center px-0.5 ${
+                  hookCard?.enabled ? 'bg-[#F59E0B]' : 'bg-[#27272A]'
+                }`}
+                title="Toggle Visual Hook Card"
+              >
+                <div
+                  className={`w-4 h-4 rounded-full bg-[#FFFFFF] shadow-sm transition-transform ${
+                    hookCard?.enabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {hookCard?.enabled && (
+              <div className="space-y-2.5 pt-1">
+                {/* Hook Text */}
+                <div className="space-y-1">
+                  <label className="text-[10px] font-mono text-[#8E8E93] uppercase">Card Copy</label>
+                  <input
+                    type="text"
+                    value={hookCard.text}
+                    onChange={(e) =>
+                      onUpdateHookCard?.({
+                        ...hookCard,
+                        text: e.target.value,
+                      })
+                    }
+                    placeholder="Punchy viral hook copy..."
+                    className="w-full bg-[#18181B] text-xs text-[#F4F4F5] px-2.5 py-1.5 rounded border border-[rgba(255,255,255,0.08)] focus:border-[#F59E0B] outline-none"
+                  />
+                </div>
+
+                {/* Background Color Swatches */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8E93]">
+                    <span>Background Color</span>
+                    <span className="text-[#F59E0B]">{hookCard.bgColor || '#FFFFFF'}</span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {[
+                      { name: 'White', bg: '#FFFFFF', text: '#09090B' },
+                      { name: 'Dark', bg: '#09090B', text: '#FFFFFF' },
+                      { name: 'Amber', bg: '#FFE600', text: '#09090B' },
+                      { name: 'Cyan', bg: '#00F0FF', text: '#09090B' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.bg}
+                        onClick={() =>
+                          onUpdateHookCard?.({
+                            ...hookCard,
+                            bgColor: opt.bg,
+                            textColor: opt.text,
+                          })
+                        }
+                        style={{ backgroundColor: opt.bg, color: opt.text }}
+                        className={`h-7 rounded border text-[10px] font-bold flex items-center justify-center transition-all ${
+                          (hookCard.bgColor || '#FFFFFF').toUpperCase() === opt.bg.toUpperCase()
+                            ? 'ring-2 ring-[#F59E0B] scale-105'
+                            : 'border-[rgba(255,255,255,0.15)] opacity-80 hover:opacity-100'
+                        }`}
+                      >
+                        {opt.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Duration Slider */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8E93]">
+                    <span>Duration</span>
+                    <span className="text-[#F4F4F5]">{(hookCard.durationSec ?? 3.0).toFixed(1)}s</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1.0}
+                    max={6.0}
+                    step={0.5}
+                    value={hookCard.durationSec ?? 3.0}
+                    onChange={(e) =>
+                      onUpdateHookCard?.({
+                        ...hookCard,
+                        durationSec: parseFloat(e.target.value),
+                      })
+                    }
+                    className="w-full accent-[#F59E0B] cursor-pointer"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Hook Header Tag Input */}
           <div className="space-y-1.5">
             <label className="text-[11px] font-semibold uppercase tracking-wider text-[#8E8E93]">
               Hook Header Tag
@@ -363,11 +524,11 @@ export const LeftDock: React.FC<LeftDockProps> = ({
             </div>
             <input
               type="range"
-              min={-250}
-              max={250}
+              min={-400}
+              max={400}
               step={5}
               value={currentYOffset}
-              onChange={(e) => onUpdateStyleOverride('y_offset', parseInt(e.target.value))}
+              onChange={(e) => onUpdateStyleOverride('caption_y', 960 + parseInt(e.target.value))}
               className="w-full accent-[#F59E0B] cursor-pointer"
             />
           </div>
@@ -395,4 +556,4 @@ export const LeftDock: React.FC<LeftDockProps> = ({
       )}
     </aside>
   );
-};
+});

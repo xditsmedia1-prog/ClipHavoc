@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { PlayerRef } from '@remotion/player';
 import {
   ProjectSummary,
@@ -7,6 +7,9 @@ import {
   ClipManifest,
   AudioQA,
   Word,
+  Crop,
+  LayoutRange,
+  HookCard,
 } from './types';
 import {
   fetchProjects,
@@ -18,6 +21,7 @@ import {
   sendStylePrompt,
   startJob,
   subscribeJob,
+  autoSwitchProject,
 } from './api';
 import { TopCommandBar } from './components/TopCommandBar';
 import { LeftDock } from './components/LeftDock';
@@ -26,6 +30,80 @@ import { RightDock } from './components/RightDock';
 import { BottomTimeline } from './components/BottomTimeline';
 import { ReviewSheetModal } from './components/ReviewSheetModal';
 import { NewClipModal } from './components/NewClipModal';
+
+// Helper to merge style overrides locally at 0ms so player updates instantaneously
+const mergeOverridesIntoManifest = (base: ClipManifest, overrides?: Record<string, any>): ClipManifest => {
+  if (!overrides) return base;
+  const curStyle = base.styleConfig || { name: 'reach_zero_logo', caption_style: 'reach_default', description: '' };
+  const curTypo = curStyle.typography || {
+    fontFamily: "'Montserrat', sans-serif",
+    baseFontSize: 82,
+    screamFontSize: 90,
+    activeWordColor: '#FFE600',
+    inactiveWordColor: '#FFFFFF',
+    accentColor: '#FFE600',
+    screamColor: '#39FF14',
+    screamFontItalic: true,
+    profanityColor: '#FF2A2A',
+    strokeWidth: 3,
+    bounceOnActive: true,
+    alphaSlotReveal: false,
+    activeWordGlow: '0 0 20px #FFE600',
+    screamGlow: '0 0 28px #39FF14',
+    profanityGlow: '0 0 24px #FF0000',
+    normalGlow: '0 4px 12px rgba(0,0,0,0.95)',
+  };
+  const curLayout = curStyle.layout || {
+    name: 'split_50_50',
+    splitRatio: '50/50',
+    seamColor: '#FFFFFF',
+    seamGlow: '0 0 16px rgba(255, 255, 255, 0.95)',
+    seamThickness: 4,
+    captionX: 540,
+    captionY: 960,
+    narratorTagY: 850,
+    narratorTagColor: '#00F0FF',
+  };
+
+  const nextTypo = { ...curTypo };
+  const nextLayout = { ...curLayout, captionX: curLayout.captionX ?? 540 };
+
+  if (overrides.accent_hex) {
+    nextTypo.activeWordColor = overrides.accent_hex;
+    nextTypo.accentColor = overrides.accent_hex;
+    nextTypo.activeWordGlow = `0 0 20px ${overrides.accent_hex}, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000`;
+  }
+  if (typeof overrides.font_size === 'number') {
+    nextTypo.baseFontSize = overrides.font_size;
+  }
+  if (typeof overrides.alpha_reveal === 'boolean') {
+    nextTypo.alphaSlotReveal = overrides.alpha_reveal;
+  }
+  if (typeof overrides.caption_x === 'number') {
+    nextLayout.captionX = overrides.caption_x;
+  }
+  if (typeof overrides.caption_y === 'number') {
+    nextLayout.captionY = overrides.caption_y;
+  }
+  if (overrides.split_ratio) {
+    nextLayout.splitRatio = overrides.split_ratio;
+  }
+  if (overrides.seam_color) {
+    nextLayout.seamColor = overrides.seam_color;
+  }
+  if (typeof overrides.seam_thickness === 'number') {
+    nextLayout.seamThickness = overrides.seam_thickness;
+  }
+
+  return {
+    ...base,
+    styleConfig: {
+      ...curStyle,
+      typography: nextTypo,
+      layout: nextLayout,
+    },
+  };
+};
 
 export const App: React.FC = () => {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
@@ -41,7 +119,7 @@ export const App: React.FC = () => {
   // Center Player & Timeline sync
   const playerRef = useRef<PlayerRef>(null);
   const [currentFrame, setCurrentFrame] = useState<number>(0);
-  const [showSafeZones, setShowSafeZones] = useState<boolean>(true);
+  const [showSafeZones, setShowSafeZones] = useState<boolean>(false);
 
   // Active Job & Telemetry Logs
   const [activeJob, setActiveJob] = useState<JobEvent | null>(null);
@@ -53,6 +131,9 @@ export const App: React.FC = () => {
   // Modals
   const [isReviewSheetOpen, setIsReviewSheetOpen] = useState<boolean>(false);
   const [isNewClipOpen, setIsNewClipOpen] = useState<boolean>(false);
+
+  // Debounced save timer ref
+  const saveDebounceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   // 1. Initial Load: Projects and Presets
   useEffect(() => {
@@ -66,7 +147,6 @@ export const App: React.FC = () => {
         setPresets(presetList);
 
         if (projList.length > 0) {
-          // Default to jynxzi_reel1_narrator or the first project
           const defaultProj =
             projList.find((p) => p.id === 'jynxzi_reel1_narrator') || projList[0];
           loadProjectData(defaultProj.id);
@@ -76,6 +156,12 @@ export const App: React.FC = () => {
       }
     }
     init();
+
+    return () => {
+      if (saveDebounceTimerRef.current) {
+        clearTimeout(saveDebounceTimerRef.current);
+      }
+    };
   }, []);
 
   // 2. Load Single Project Data
@@ -98,10 +184,71 @@ export const App: React.FC = () => {
     }
   };
 
-  // 3. Keyboard Shortcuts
+  // 3. Update manifest helper (0ms local state update + 350ms debounced backend persistence)
+  const applyManifestUpdate = useCallback((updated: ClipManifest, overrides?: Record<string, any>) => {
+    const merged = mergeOverridesIntoManifest(updated, overrides);
+    setManifest(merged);
+
+    if (!currentProjectId) return;
+
+    if (saveDebounceTimerRef.current) {
+      clearTimeout(saveDebounceTimerRef.current);
+    }
+
+    saveDebounceTimerRef.current = setTimeout(async () => {
+      try {
+        const res = await updateProject(currentProjectId, merged, overrides);
+        setCanUndo(res.can_undo);
+        setCanRedo(res.can_redo);
+      } catch (err) {
+        console.error('Failed to sync manifest update:', err);
+      }
+    }, 350);
+  }, [currentProjectId]);
+
+  // Split Layout at Playhead
+  const handleSplitLayoutAtTime = useCallback((timeSec: number) => {
+    if (!manifest) return;
+    const dur = manifest.durationSec || 30;
+    const splitT = Math.min(dur - 0.2, Math.max(0.2, +timeSec.toFixed(2)));
+
+    const currentRanges =
+      manifest.layoutRanges && manifest.layoutRanges.length > 0
+        ? [...manifest.layoutRanges]
+        : [{ start: 0, end: dur, layout: manifest.styleConfig?.layout?.name || 'split_50_50', content: [0, 1] }];
+
+    const targetIdx = currentRanges.findIndex((r) => r.start <= splitT && splitT <= r.end);
+    if (targetIdx === -1) return;
+
+    const targetRange = currentRanges[targetIdx];
+    if (splitT - targetRange.start < 0.2 || targetRange.end - splitT < 0.2) return;
+
+    const firstHalf = {
+      ...targetRange,
+      end: splitT,
+    };
+    const secondHalf = {
+      ...targetRange,
+      start: splitT,
+    };
+
+    const newRanges = [
+      ...currentRanges.slice(0, targetIdx),
+      firstHalf,
+      secondHalf,
+      ...currentRanges.slice(targetIdx + 1),
+    ];
+
+    const updated: ClipManifest = {
+      ...manifest,
+      layoutRanges: newRanges as any,
+    };
+    applyManifestUpdate(updated);
+  }, [manifest, applyManifestUpdate]);
+
+  // 4. Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Don't intercept when user is typing inside input or textarea
       const target = e.target as HTMLElement;
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') {
         return;
@@ -133,10 +280,14 @@ export const App: React.FC = () => {
           playerRef.current.seekTo(targetF);
           setCurrentFrame(targetF);
         }
+      } else if (e.code === 'KeyS' && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        const currentSec = (playerRef.current?.getCurrentFrame() ?? currentFrame) / (manifest?.fps || 60);
+        handleSplitLayoutAtTime(currentSec);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         handleUndo();
-      } else if ((e.ctrlKey || e.metaKey) && (e.shiftKey && e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')) {
+      } else if ((e.ctrlKey || e.metaKey) && ((e.shiftKey && e.key.toLowerCase() === 'z') || e.key.toLowerCase() === 'y')) {
         e.preventDefault();
         handleRedo();
       }
@@ -144,20 +295,7 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentFrame, manifest]);
-
-  // 4. Update manifest helper (with backend persistence)
-  const applyManifestUpdate = async (updated: ClipManifest, overrides?: Record<string, any>) => {
-    setManifest(updated);
-    if (!currentProjectId) return;
-    try {
-      const res = await updateProject(currentProjectId, updated, overrides);
-      setCanUndo(res.can_undo);
-      setCanRedo(res.can_redo);
-    } catch (err) {
-      console.error('Failed to sync manifest update:', err);
-    }
-  };
+  }, [currentFrame, manifest, handleSplitLayoutAtTime]);
 
   // 5. Preset Selection
   const handleSelectPreset = (presetId: string) => {
@@ -173,8 +311,21 @@ export const App: React.FC = () => {
   };
 
   // 6. Framing Layout Selection
-  const handleSelectLayout = (layoutName: string) => {
+  const handleSelectLayout = async (layoutName: string) => {
     if (!manifest) return;
+    if (layoutName === 'smart_switch') {
+      try {
+        const res = await autoSwitchProject(currentProjectId);
+        if (res.manifest) {
+          setManifest(res.manifest);
+          setCanUndo(res.can_undo);
+          return;
+        }
+      } catch (err) {
+        console.error('Failed to auto-switch:', err);
+      }
+    }
+
     const updated: ClipManifest = {
       ...manifest,
       layoutRanges: [
@@ -194,6 +345,7 @@ export const App: React.FC = () => {
                 seamColor: '#FFFFFF',
                 seamGlow: '0 0 16px rgba(255, 255, 255, 0.95)',
                 seamThickness: 4,
+                captionX: 540,
                 captionY: 960,
                 narratorTagY: 780,
                 narratorTagColor: '#00F0FF',
@@ -212,7 +364,169 @@ export const App: React.FC = () => {
     applyManifestUpdate(manifest, { [key]: value });
   };
 
-  // 8. Hook Banner Text Change
+  // 8. Canvas Framing Manipulation Handlers
+  const handleUpdateSplitRatio = (ratio: string) => {
+    if (!manifest) return;
+    const curLayout = manifest.styleConfig?.layout || {
+      name: 'split_50_50',
+      splitRatio: '50/50',
+      seamColor: '#FFFFFF',
+      seamGlow: '0 0 16px rgba(255, 255, 255, 0.95)',
+      seamThickness: 4,
+      captionX: 540,
+      captionY: 960,
+      narratorTagY: 850,
+      narratorTagColor: '#00F0FF',
+    };
+    const updated: ClipManifest = {
+      ...manifest,
+      styleConfig: {
+        ...(manifest.styleConfig || { name: 'reach_zero_logo', caption_style: 'reach_default', description: '' }),
+        layout: {
+          ...curLayout,
+          splitRatio: ratio,
+        },
+      },
+    };
+    applyManifestUpdate(updated, { split_ratio: ratio });
+  };
+
+  const handleUpdateCrop = (pane: 'facecam' | 'gameplay', crop: Crop) => {
+    if (!manifest) return;
+    const updated: ClipManifest = {
+      ...manifest,
+      [pane === 'facecam' ? 'facecamCrop' : 'gameplayCrop']: crop,
+    };
+    applyManifestUpdate(updated);
+  };
+
+  const handleUpdateCaptionY = (y: number) => {
+    if (!manifest) return;
+    const curLayout = manifest.styleConfig?.layout || {
+      name: 'split_50_50',
+      splitRatio: '50/50',
+      seamColor: '#FFFFFF',
+      seamGlow: '0 0 16px rgba(255, 255, 255, 0.95)',
+      seamThickness: 4,
+      captionX: 540,
+      captionY: 960,
+      narratorTagY: 850,
+      narratorTagColor: '#00F0FF',
+    };
+    const updated: ClipManifest = {
+      ...manifest,
+      styleConfig: {
+        ...(manifest.styleConfig || { name: 'reach_zero_logo', caption_style: 'reach_default', description: '' }),
+        layout: {
+          ...curLayout,
+          captionY: y,
+        },
+      },
+    };
+    applyManifestUpdate(updated, { caption_y: y });
+  };
+
+  const handleUpdateCaptionPos = (x: number, y: number) => {
+    if (!manifest) return;
+    const curLayout = manifest.styleConfig?.layout || {
+      name: 'split_50_50',
+      splitRatio: '50/50',
+      seamColor: '#FFFFFF',
+      seamGlow: '0 0 16px rgba(255, 255, 255, 0.95)',
+      seamThickness: 4,
+      captionX: 540,
+      captionY: 960,
+      narratorTagY: 850,
+      narratorTagColor: '#00F0FF',
+    };
+    const updated: ClipManifest = {
+      ...manifest,
+      styleConfig: {
+        ...(manifest.styleConfig || { name: 'reach_zero_logo', caption_style: 'reach_default', description: '' }),
+        layout: {
+          ...curLayout,
+          captionX: x,
+          captionY: y,
+        },
+      },
+    };
+    applyManifestUpdate(updated, { caption_x: x, caption_y: y });
+  };
+
+  const handleUpdateHookCard = (hookCard: HookCard) => {
+    if (!manifest) return;
+    const updated: ClipManifest = {
+      ...manifest,
+      hookCard,
+    };
+    applyManifestUpdate(updated);
+  };
+
+  const handleUpdateHookCardPos = (x: number, y: number) => {
+    if (!manifest) return;
+    const curHook = manifest.hookCard || {
+      enabled: true,
+      text: 'WAIT FOR IT... 💀',
+      bgColor: '#FFFFFF',
+      textColor: '#09090B',
+      borderRadius: 20,
+      fontSize: 36,
+      x: 540,
+      y: 360,
+      maxWidth: 860,
+      durationSec: 3.0,
+    };
+    const updated: ClipManifest = {
+      ...manifest,
+      hookCard: {
+        ...curHook,
+        x,
+        y,
+      },
+    };
+    applyManifestUpdate(updated);
+  };
+
+  const handleSwapPanes = () => {
+    if (!manifest) return;
+    const updated: ClipManifest = {
+      ...manifest,
+      facecamCrop: manifest.gameplayCrop || { xPct: 0.22, yPct: 0, wPct: 0.56, hPct: 1.0 },
+      gameplayCrop: manifest.facecamCrop || { xPct: 0, yPct: 0, wPct: 0.25, hPct: 0.28 },
+    };
+    applyManifestUpdate(updated);
+  };
+
+  const handleResetCrop = (pane: 'facecam' | 'gameplay') => {
+    if (!manifest) return;
+    const defaultFacecam: Crop = { xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 };
+    const defaultGameplay: Crop = { xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 };
+    const updated: ClipManifest = {
+      ...manifest,
+      [pane === 'facecam' ? 'facecamCrop' : 'gameplayCrop']: pane === 'facecam' ? defaultFacecam : defaultGameplay,
+    };
+    applyManifestUpdate(updated);
+  };
+
+  const handleToggleHideCam = () => {
+    if (!manifest) return;
+    const updated: ClipManifest = {
+      ...manifest,
+      hideLogos: !manifest.hideLogos,
+    };
+    applyManifestUpdate(updated);
+  };
+
+  const handleUpdateLayoutRanges = (ranges: LayoutRange[]) => {
+    if (!manifest) return;
+    const updated: ClipManifest = {
+      ...manifest,
+      layoutRanges: ranges,
+    };
+    applyManifestUpdate(updated);
+  };
+
+  // 9. Hook Banner Text Change
   const handleChangeHookBanner = (text: string) => {
     if (!manifest) return;
     const dur = manifest.durationSec || 30;
@@ -229,7 +543,7 @@ export const App: React.FC = () => {
     applyManifestUpdate(updated);
   };
 
-  // 9. Caption Word Edit (Inline Popover)
+  // 10. Caption Word Edit (Inline Popover)
   const handleUpdateWord = (index: number, updatedWord: Word) => {
     if (!manifest || !manifest.words) return;
     const newWords = [...manifest.words];
@@ -241,7 +555,7 @@ export const App: React.FC = () => {
     applyManifestUpdate(updatedManifest);
   };
 
-  // 10. Undo & Redo Handlers
+  // 11. Undo & Redo Handlers
   const handleUndo = async () => {
     if (!currentProjectId || !canUndo) return;
     try {
@@ -266,21 +580,24 @@ export const App: React.FC = () => {
     }
   };
 
-  // 11. AI Style Director Prompt
+  // 12. AI Style Director Prompt
   const handleSendStylePrompt = async (prompt: string): Promise<Record<string, any>> => {
     if (!currentProjectId) return {};
     const res = await sendStylePrompt(currentProjectId, prompt, manifest?.styleConfig?.name);
-    if (res.applied_preset && manifest) {
+    if (res.applied_manifest) {
+      setManifest(res.applied_manifest);
+      if (res.can_undo !== undefined) setCanUndo(res.can_undo);
+    } else if (res.applied_preset && manifest) {
       const updated: ClipManifest = {
         ...manifest,
         styleConfig: res.applied_preset,
       };
       applyManifestUpdate(updated);
     }
-    return res.diff;
+    return res;
   };
 
-  // 12. Run Export Job (Full Render + -14 LUFS Mastering)
+  // 13. Run Export Job (Full Render + -14 LUFS Mastering)
   const handleExport = async () => {
     if (!currentProjectId || isExporting) return;
     setIsExporting(true);
@@ -313,7 +630,7 @@ export const App: React.FC = () => {
     }
   };
 
-  // 13. Run Review Sheet Job (--stills)
+  // 14. Run Review Sheet Job (--stills)
   const handleRegenerateSheet = async () => {
     if (!currentProjectId || isRegeneratingSheet) return;
     setIsRegeneratingSheet(true);
@@ -346,7 +663,7 @@ export const App: React.FC = () => {
     }
   };
 
-  // 14. Run Analyze Job (New Clip)
+  // 15. Run Analyze Job (New Clip)
   const handleStartAnalyze = async (payload: {
     input_url: string;
     streamer: string;
@@ -434,9 +751,11 @@ export const App: React.FC = () => {
           hookBannerText={hookTagText}
           onChangeHookBanner={handleChangeHookBanner}
           onUpdateStyleOverride={handleUpdateStyleOverride}
+          hookCard={manifest?.hookCard}
+          onUpdateHookCard={handleUpdateHookCard}
         />
 
-        {/* Center Stage: Live @remotion/player Monitor + Transport Bar */}
+        {/* Center Stage: Live @remotion/player Monitor + On-Screen Manipulation + Transport Bar */}
         {manifest ? (
           <CenterStage
             manifest={manifest}
@@ -449,6 +768,14 @@ export const App: React.FC = () => {
               }
             }}
             playerRef={playerRef}
+            onUpdateSplitRatio={handleUpdateSplitRatio}
+            onUpdateCrop={handleUpdateCrop}
+            onUpdateCaptionY={handleUpdateCaptionY}
+            onUpdateCaptionPos={handleUpdateCaptionPos}
+            onUpdateHookCardPos={handleUpdateHookCardPos}
+            onSwapPanes={handleSwapPanes}
+            onResetCrop={handleResetCrop}
+            onToggleHideCam={handleToggleHideCam}
           />
         ) : (
           <div className="flex-1 flex items-center justify-center text-[#8E8E93] bg-[#09090B]">
@@ -462,6 +789,8 @@ export const App: React.FC = () => {
           activeJob={activeJob}
           audioQA={audioQA}
           logs={logs}
+          onUndo={handleUndo}
+          canUndo={canUndo}
         />
       </main>
 
@@ -480,8 +809,11 @@ export const App: React.FC = () => {
           words={manifest.words || []}
           onUpdateWord={handleUpdateWord}
           layoutRanges={manifest.layoutRanges || []}
+          onUpdateLayoutRanges={handleUpdateLayoutRanges}
+          onSplitLayout={handleSplitLayoutAtTime}
           sfxCues={manifest.sfxCues || []}
           styleConfig={manifest.styleConfig}
+          playerRef={playerRef}
         />
       )}
 

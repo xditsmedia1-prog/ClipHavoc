@@ -8,14 +8,15 @@ export const ViralPop: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
   fps,
-  captionY,
+  captionX = 540,
+  captionY = 960,
   styleConfig,
   alphaSlotReveal = false,
 }) => {
   const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
   const baseFontSize = styleConfig?.typography?.baseFontSize || 96;
   const screamFontSize = styleConfig?.typography?.screamFontSize || 108;
-  const activeWordColor = styleConfig?.typography?.activeWordColor || '#FFE600';
+  const activeWordColor = styleConfig?.typography?.activeWordColor || styleConfig?.typography?.accentColor || '#FFE600';
   const inactiveWordColor = styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
   const profanityColor = styleConfig?.typography?.profanityColor || '#FF2A2A';
   const strokeWidth = styleConfig?.typography?.strokeWidth ?? 4;
@@ -80,9 +81,9 @@ export const ViralPop: React.FC<CaptionPluginProps> = ({
       style={{
         position: 'absolute',
         top: captionY,
-        left: 0,
-        width: '100%',
-        transform: 'translateY(-50%)',
+        left: captionX,
+        width: CENTER_W,
+        transform: 'translate(-50%, -50%)',
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',

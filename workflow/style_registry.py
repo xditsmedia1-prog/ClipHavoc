@@ -34,6 +34,9 @@ VALID_LAYOUTS = {
     "split_42_58",
     "fullscreen",
     "blurred_pillarbox",
+    "smart_switch",
+    "fullscreen_cam",
+    "fullscreen_gameplay",
 }
 
 VALID_FONT_FAMILIES = {
@@ -184,6 +187,26 @@ def validate_overrides(raw_dict: Dict[str, Any]) -> Dict[str, Any]:
         except (ValueError, TypeError):
             pass
 
+    # 9. caption_x & caption_y
+    raw_cx = flat.get("caption_x") or flat.get("captionX")
+    if raw_cx is not None:
+        try:
+            validated["caption_x"] = int(max(0, min(1080, round(float(raw_cx)))))
+        except (ValueError, TypeError):
+            pass
+
+    raw_cy = flat.get("caption_y") or flat.get("captionY")
+    if raw_cy is not None:
+        try:
+            validated["caption_y"] = int(max(0, min(1920, round(float(raw_cy)))))
+        except (ValueError, TypeError):
+            pass
+
+    # 10. split_ratio
+    raw_sr = flat.get("split_ratio") or flat.get("splitRatio")
+    if raw_sr and isinstance(raw_sr, str) and ("/" in raw_sr or raw_sr.isdigit()):
+        validated["split_ratio"] = raw_sr.strip()
+
     return validated
 
 
@@ -236,6 +259,21 @@ def apply_overrides_to_preset(base_preset: Dict[str, Any], overrides: Dict[str, 
             preset["layout"] = {}
         cur_y = preset["layout"].get("captionY", 960)
         preset["layout"]["captionY"] = max(200, min(1800, cur_y + overrides["y_offset"]))
+
+    if "caption_x" in overrides:
+        if not isinstance(preset.get("layout"), dict):
+            preset["layout"] = {}
+        preset["layout"]["captionX"] = overrides["caption_x"]
+
+    if "caption_y" in overrides:
+        if not isinstance(preset.get("layout"), dict):
+            preset["layout"] = {}
+        preset["layout"]["captionY"] = overrides["caption_y"]
+
+    if "split_ratio" in overrides:
+        if not isinstance(preset.get("layout"), dict):
+            preset["layout"] = {}
+        preset["layout"]["splitRatio"] = overrides["split_ratio"]
 
     return preset
 
@@ -295,94 +333,222 @@ def load_preset(preset_name: str = "reach_zero_logo", brand_kit_path: Optional[s
 def apply_style_prompt_ai(
     base_preset: Dict[str, Any],
     style_prompt: str,
-    no_ai: bool = False
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    no_ai: bool = False,
+    transcript: str = "",
+    current_layout: str = "split_50_50",
+    current_hook_card: Optional[Dict[str, Any]] = None,
+    current_backdrop: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], str, Dict[str, Any]]:
     """
-    Translates natural language style adjustments into strictly validated overrides.
-    Uses Gemini AI when enabled, with robust heuristic fallback.
-    Returns (merged_preset, validated_overrides).
+    Translates natural language edit requests into a multi-action edit payload.
+    Modifies layoutMode, full-bleed backdrop, visual hookCard, and captionStyle.
+    Uses Gemini AI with transcript context and robust heuristic fallback.
+    Returns (merged_preset, validated_diff, summary, agent_actions).
     """
     if not style_prompt or not style_prompt.strip():
-        return base_preset, {}
+        return base_preset, {}, "No prompt provided", {}
 
     prompt_clean = style_prompt.strip()
-    raw_overrides: Dict[str, Any] = {}
+    p_lower = prompt_clean.lower()
+    raw_response: Dict[str, Any] = {}
 
     if is_ai_enabled(no_ai):
         client = get_gemini_client()
         if client:
             system_inst = (
-                "You are an elite short-form video styling director. "
-                "Translate the user's natural language style prompt into a JSON object containing ONLY whitelisted style overrides.\n"
-                "WHITELISTED KEYS:\n"
-                "- caption_style: 'reach_default', 'viral_pop', 'glow_pill', 'minimal_bar', or 'clean_authority'\n"
-                "- layout: 'split_50_50', 'split_42_58', 'fullscreen', or 'blurred_pillarbox'\n"
-                "- font_family: 'Montserrat, sans-serif', 'Inter, sans-serif', or 'Roboto, sans-serif'\n"
-                "- font_size: integer between 32 and 140\n"
-                "- accent_hex: valid hex string e.g. '#FFE600', '#00F0FF', '#FF2A2A', '#38BDF8'\n"
-                "- base_hex: valid hex string e.g. '#FFFFFF', '#D1D5DB'\n"
-                "- alpha_reveal: boolean (true for word-by-word reveal, false for whole-block pop)\n"
-                "- y_offset: integer between -500 and +500\n"
-                "Return JSON ONLY with keys that are being changed."
+                "You are an elite short-form video edit director and autonomous AI Edit Agent. "
+                "Analyze the user's edit prompt in context of the video's transcript, current layout, and hook card.\n"
+                "Return a JSON object conforming strictly to this schema:\n"
+                "{\n"
+                "  \"summary\": \"Crisp 1-sentence confirmation of what you changed\",\n"
+                "  \"layoutMode\": \"split_50_50\" | \"split_42_58\" | \"blurred_pillarbox\" | \"smart_switch\" | \"fullscreen_cam\" | \"fullscreen_gameplay\" | null,\n"
+                "  \"backdrop\": {\n"
+                "    \"mode\": \"full_bleed_blur\" | \"solid_black\",\n"
+                "    \"blurPx\": 32,\n"
+                "    \"brightness\": 0.45,\n"
+                "    \"scale\": 1.22\n"
+                "  } | null,\n"
+                "  \"hookCard\": {\n"
+                "    \"enabled\": true,\n"
+                "    \"text\": \"Punchy 4-7 word uppercase viral hook written directly from the video transcript\",\n"
+                "    \"bgColor\": \"#FFFFFF\",\n"
+                "    \"textColor\": \"#09090B\",\n"
+                "    \"borderRadius\": 20,\n"
+                "    \"fontSize\": 42,\n"
+                "    \"x\": 540,\n"
+                "    \"y\": 360,\n"
+                "    \"maxWidth\": 760,\n"
+                "    \"durationSec\": 4.0\n"
+                "  } | null,\n"
+                "  \"captionStyle\": {\n"
+                "    \"caption_style\": \"reach_default\" | \"viral_pop\" | \"glow_pill\" | \"minimal_bar\" | \"clean_authority\" | null,\n"
+                "    \"accent_hex\": \"#FFE600\" | \"#00F0FF\" | \"#FF2A2A\" | \"#22C55E\" | \"#FFFFFF\" | null,\n"
+                "    \"font_size\": integer (32-140) | null,\n"
+                "    \"caption_x\": integer (0-1080) | null,\n"
+                "    \"caption_y\": integer (200-1800) | null,\n"
+                "    \"alpha_reveal\": boolean | null\n"
+                "  } | null\n"
+                "}\n"
+                "IMPORTANT RULES:\n"
+                "1. If user asks to fill the black part with blur or mentions blur / pillarbox, set layoutMode to 'blurred_pillarbox' and backdrop mode to 'full_bleed_blur'.\n"
+                "2. If user asks for a box (e.g. 'add a box in white color and write the visual text hook for it based on the video content'), enable hookCard with the requested bgColor and contrasting textColor, and write a viral hook copy derived from the transcript. DO NOT change captionStyle.accent_hex to #FFFFFF!\n"
+                "3. Only modify captionStyle if the user explicitly asks for changes to captions, subtitles, or word highlight color."
             )
-            content_prompt = f"""BASE PRESET:
+            content_prompt = f"""VIDEO TRANSCRIPT:
+"{transcript[:1500] if transcript else 'No transcript provided'}"
+
+CURRENT LAYOUT: {current_layout}
+CURRENT HOOK CARD: {json.dumps(current_hook_card) if current_hook_card else 'None'}
+CURRENT BACKDROP: {json.dumps(current_backdrop) if current_backdrop else 'None'}
+BASE CAPTION PRESET:
 {json.dumps(base_preset, indent=2)}
 
-USER STYLE PROMPT:
+USER EDIT PROMPT:
 "{prompt_clean}"
 
-Return a JSON object containing ONLY the partial whitelisted override keys to update."""
+Return a structured JSON object."""
             try:
-                print(f"[style_registry] Querying Gemini for style prompt '{prompt_clean}'...")
-                ai_resp = _generate_json_with_fallback(client, content_prompt, system_instruction=system_inst)
+                print(f"[style_registry] Querying Gemini for edit prompt '{prompt_clean}'...")
+                ai_resp = _generate_json_with_fallback(
+                    client,
+                    content_prompt,
+                    system_instruction=system_inst,
+                    model_chain=["gemini-3.5-flash-lite", "gemini-2.0-flash-lite", "gemini-3.6-flash"]
+                )
                 ai_resp.pop("_model_used", None)
                 if isinstance(ai_resp, dict) and ai_resp:
-                    raw_overrides = ai_resp
+                    raw_response = ai_resp
             except Exception as e:
-                print(f"[style_registry:warning] AI style prompt translation failed: {e}. Using heuristic fallback.")
+                print(f"[style_registry:info] Gemini unavailable or rate-limited ({e}). Using robust local heuristic fallback.")
 
-    # Heuristic fallback if AI was disabled or failed to return overrides
-    if not raw_overrides:
-        p_lower = prompt_clean.lower()
-        if "viral" in p_lower or "punch" in p_lower:
-            raw_overrides["caption_style"] = "viral_pop"
-        elif "pill" in p_lower or "glow" in p_lower or "glass" in p_lower:
-            raw_overrides["caption_style"] = "glow_pill"
-        elif "minimal" in p_lower or "bar" in p_lower:
-            raw_overrides["caption_style"] = "minimal_bar"
-        elif "authority" in p_lower or "agency" in p_lower or "clean" in p_lower:
-            raw_overrides["caption_style"] = "clean_authority"
+    # Smart Heuristic Fallback
+    agent_actions: Dict[str, Any] = {}
+    summary_parts: List[str] = []
+    raw_overrides: Dict[str, Any] = {}
 
-        if "bigger" in p_lower or "large" in p_lower:
-            cur_fs = base_preset.get("typography", {}).get("baseFontSize", 82)
-            raw_overrides["font_size"] = cur_fs + 10
-        elif "smaller" in p_lower or "tiny" in p_lower:
-            cur_fs = base_preset.get("typography", {}).get("baseFontSize", 82)
-            raw_overrides["font_size"] = cur_fs - 10
-
-        if "yellow" in p_lower:
-            raw_overrides["accent_hex"] = "#FFE600"
-        elif "cyan" in p_lower or "blue" in p_lower:
-            raw_overrides["accent_hex"] = "#00F0FF"
-        elif "red" in p_lower:
-            raw_overrides["accent_hex"] = "#FF2A2A"
-        elif "green" in p_lower:
-            raw_overrides["accent_hex"] = "#22C55E"
-        elif "white" in p_lower:
-            raw_overrides["accent_hex"] = "#FFFFFF"
-
-        if "reveal" in p_lower or "slot" in p_lower or "typewriter" in p_lower:
-            raw_overrides["alpha_reveal"] = True
-
-        if "fullscreen" in p_lower:
-            raw_overrides["layout"] = "fullscreen"
-        elif "pillarbox" in p_lower or "blur" in p_lower:
+    if raw_response and isinstance(raw_response, dict):
+        if raw_response.get("layoutMode"):
+            agent_actions["layoutMode"] = raw_response["layoutMode"]
+            raw_overrides["layout"] = raw_response["layoutMode"]
+        if raw_response.get("backdrop"):
+            agent_actions["backdrop"] = raw_response["backdrop"]
+        if raw_response.get("hookCard"):
+            agent_actions["hookCard"] = raw_response["hookCard"]
+        if raw_response.get("captionStyle") and isinstance(raw_response["captionStyle"], dict):
+            for k, v in raw_response["captionStyle"].items():
+                if v is not None:
+                    raw_overrides[k] = v
+                    agent_actions[k] = v
+        # Guard: never turn caption highlight white when user asked for a white hook box
+        if ("white" in p_lower and ("box" in p_lower or "card" in p_lower)
+            and not any(w in p_lower for w in ["caption", "subtitle", "word highlight", "text color", "subtitles"])):
+            if raw_overrides.get("accent_hex") == "#FFFFFF":
+                raw_overrides.pop("accent_hex", None)
+            if agent_actions.get("accent_hex") == "#FFFFFF":
+                agent_actions.pop("accent_hex", None)
+        summary = raw_response.get("summary") or "Applied AI edit changes."
+    else:
+        # Heuristic 1: Backdrop & Blur
+        if "blur" in p_lower or "pillarbox" in p_lower or ("black" in p_lower and ("part" in p_lower or "fill" in p_lower)):
+            agent_actions["layoutMode"] = "blurred_pillarbox"
             raw_overrides["layout"] = "blurred_pillarbox"
+            agent_actions["backdrop"] = {
+                "mode": "full_bleed_blur",
+                "blurPx": 32,
+                "brightness": 0.45,
+                "scale": 1.22
+            }
+            summary_parts.append("Enabled full-bleed blurred backdrop with zero black bars")
+        elif "smart" in p_lower and "switch" in p_lower:
+            agent_actions["layoutMode"] = "smart_switch"
+            raw_overrides["layout"] = "smart_switch"
+            summary_parts.append("Switched to dynamic Smart Switch layout")
+
+        # Heuristic 2: Visual Hook Card
+        if ("box" in p_lower or "hook" in p_lower or "card" in p_lower) and not ("minimal_bar" in p_lower):
+            bg_col = "#FFFFFF"
+            tx_col = "#09090B"
+            if "white box" in p_lower or ("white" in p_lower and "box" in p_lower):
+                bg_col = "#FFFFFF"
+                tx_col = "#09090B"
+            elif "dark box" in p_lower or "black box" in p_lower or ("dark" in p_lower and "box" in p_lower):
+                bg_col = "#09090B"
+                tx_col = "#FFFFFF"
+            elif "yellow box" in p_lower or "amber box" in p_lower or ("yellow" in p_lower and "box" in p_lower):
+                bg_col = "#FFE600"
+                tx_col = "#09090B"
+            elif "cyan box" in p_lower or ("cyan" in p_lower and "box" in p_lower):
+                bg_col = "#00F0FF"
+                tx_col = "#09090B"
+
+            # Derive punchy hook text from transcript
+            hook_text = "BRO SHUT UP! 💀"
+            if transcript:
+                t_low = transcript.lower()
+                if "shut up" in t_low:
+                    hook_text = "BRO SHUT UP! GTA 6 WARNING 💀"
+                elif "finish setup" in t_low:
+                    hook_text = "FINISH SETUP?! GTA 6 MOMENT 💀"
+                elif "dude" in t_low or "look" in t_low:
+                    hook_text = "WAIT FOR THE ENDING! 💀"
+                else:
+                    words_clean = [w for w in transcript.split() if len(w) > 2]
+                    if len(words_clean) >= 3:
+                        hook_text = f"{words_clean[0]} {words_clean[1]} {words_clean[2]}?! 💀".upper()
+
+            agent_actions["hookCard"] = {
+                "enabled": True,
+                "text": hook_text,
+                "bgColor": bg_col,
+                "textColor": tx_col,
+                "borderRadius": 20,
+                "fontSize": 42,
+                "x": 540,
+                "y": 360,
+                "maxWidth": 760,
+                "durationSec": 4.0
+            }
+            summary_parts.append(f"Added white visual hook card ('{hook_text}')")
+
+        # Heuristic 3: Caption styling (strictly only if explicitly asked)
+        caption_explicit = any(k in p_lower for k in ["caption", "subtitle", "word", "highlight", "sub", "active word"])
+        if caption_explicit:
+            if "viral" in p_lower or "punch" in p_lower:
+                raw_overrides["caption_style"] = "viral_pop"
+            elif "pill" in p_lower or "glow" in p_lower or "glass" in p_lower:
+                raw_overrides["caption_style"] = "glow_pill"
+            elif "minimal" in p_lower or "bar" in p_lower:
+                raw_overrides["caption_style"] = "minimal_bar"
+            elif "authority" in p_lower or "agency" in p_lower:
+                raw_overrides["caption_style"] = "clean_authority"
+
+            if "yellow" in p_lower:
+                raw_overrides["accent_hex"] = "#FFE600"
+            elif "cyan" in p_lower or "blue" in p_lower:
+                raw_overrides["accent_hex"] = "#00F0FF"
+            elif "red" in p_lower:
+                raw_overrides["accent_hex"] = "#FF2A2A"
+            elif "green" in p_lower:
+                raw_overrides["accent_hex"] = "#22C55E"
+            elif "white" in p_lower and not ("box" in p_lower or "card" in p_lower):
+                raw_overrides["accent_hex"] = "#FFFFFF"
+
+            if "bigger" in p_lower or "large" in p_lower:
+                cur_fs = base_preset.get("typography", {}).get("baseFontSize", 82)
+                raw_overrides["font_size"] = cur_fs + 10
+            elif "smaller" in p_lower:
+                cur_fs = base_preset.get("typography", {}).get("baseFontSize", 82)
+                raw_overrides["font_size"] = cur_fs - 10
+
+            if "reveal" in p_lower or "slot" in p_lower or "typewriter" in p_lower:
+                raw_overrides["alpha_reveal"] = True
+
+        summary = " and ".join(summary_parts) if summary_parts else "Applied requested style updates."
 
     validated_diff = validate_overrides(raw_overrides)
     merged_preset = apply_overrides_to_preset(base_preset, validated_diff)
-    print(f"[style_registry] Overrides validated and applied: {validated_diff}")
-    return merged_preset, validated_diff
+    print(f"[style_registry] Agent actions: {agent_actions}, diff: {validated_diff}, summary: {summary}")
+    return merged_preset, validated_diff, summary, agent_actions
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-import { ClipManifest, Word, StyleConfig, LayoutRange } from '@remotion-src/types';
+import { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop } from '@remotion-src/types';
 
 export interface ProjectSummary {
   id: string;
@@ -51,4 +51,4 @@ export interface JobEvent {
   sheet_url?: string | null;
 }
 
-export type { ClipManifest, Word, StyleConfig, LayoutRange };
+export type { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop };

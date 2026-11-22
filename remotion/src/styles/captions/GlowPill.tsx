@@ -8,7 +8,8 @@ export const GlowPill: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
   fps,
-  captionY,
+  captionX = 540,
+  captionY = 960,
   styleConfig,
   alphaSlotReveal = true,
 }) => {
@@ -44,9 +45,9 @@ export const GlowPill: React.FC<CaptionPluginProps> = ({
       style={{
         position: 'absolute',
         top: captionY,
-        left: 0,
-        width: '100%',
-        transform: 'translateY(-50%)',
+        left: captionX,
+        width: CENTER_W,
+        transform: 'translate(-50%, -50%)',
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',

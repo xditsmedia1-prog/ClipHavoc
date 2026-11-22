@@ -10,7 +10,7 @@ import {
   OffthreadVideo,
 } from 'remotion';
 import { Video, Audio } from '@remotion/media';
-import { ClipManifest } from './types';
+import { ClipManifest, StyleConfig } from './types';
 import { loadFonts } from './fonts';
 import { SAFE, PANE_W, PANE_H } from './theme';
 import { getCaptionComponent } from './styles/captions';
@@ -46,6 +46,8 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
   campaign = '',
   hideLogos = false,
   showSafeZones = false,
+  hookCard,
+  backdrop,
   overrideTime,
   overrideFrame,
   startFrameOffset,
@@ -76,16 +78,70 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
   );
   const activeLayout = activeRange?.layout || styleConfig?.layout?.name || 'split_50_50';
 
-  const isSplitLayout = activeLayout === 'split_50_50' || activeLayout === 'split_42_58';
-  const splitSeamY = activeLayout === 'split_42_58' ? Math.round(height * 0.42) : 960;
+  const isSplitLayout =
+    (activeLayout === 'split_50_50' ||
+      activeLayout === 'split_42_58' ||
+      (activeLayout.startsWith('split_') && activeLayout !== 'smart_switch')) &&
+    !activeLayout.includes('fullscreen') &&
+    !activeLayout.includes('pillarbox');
 
-  // Caption Y anchor: on the split seam for split layouts, or in the bottom safe band for fullscreen/pillarbox
+  // Dynamic split ratio calculation (e.g. '50/50', '42/58', '35/65' or float)
+  let splitPct = 0.5;
+  const rawRatio = styleConfig?.layout?.splitRatio || (activeLayout === 'split_42_58' ? '42/58' : '50/50');
+  if (typeof rawRatio === 'string' && rawRatio.includes('/')) {
+    const [a, b] = rawRatio.split('/').map(Number);
+    if (!isNaN(a) && !isNaN(b) && a + b > 0) {
+      splitPct = a / (a + b);
+    }
+  } else if (typeof rawRatio === 'number') {
+    splitPct = rawRatio > 1 ? rawRatio / 100 : rawRatio;
+  }
+  const splitSeamY = Math.round(height * Math.max(0.25, Math.min(0.75, splitPct)));
+
+  // Caption X & Y anchors: on the split seam for split layouts, or in the bottom safe band for fullscreen/pillarbox
   const defaultCaptionY = isSplitLayout ? splitSeamY : height - Math.round(SAFE.bottom * 0.7);
+  const captionX = styleConfig?.layout?.captionX ?? 540;
   const captionY = styleConfig?.layout?.captionY ?? defaultCaptionY;
 
   // Narrator tag Y anchor
   const narratorTagY = styleConfig?.layout?.narratorTagY ?? (captionY - 140);
   const narratorTagColor = styleConfig?.layout?.narratorTagColor || '#00F0FF';
+
+  // Effective styleConfig with bound accent highlight color across all caption presets
+  const effectiveStyleConfig = React.useMemo<StyleConfig | undefined>(() => {
+    if (!styleConfig) return undefined;
+    const typo = styleConfig.typography;
+    const accent = typo?.accentColor || typo?.activeWordColor || '#FFE600';
+    return {
+      ...styleConfig,
+      typography: {
+        fontFamily: typo?.fontFamily || fontFamily,
+        baseFontSize: typo?.baseFontSize ?? 82,
+        screamFontSize: typo?.screamFontSize ?? 90,
+        activeWordColor: accent,
+        inactiveWordColor: typo?.inactiveWordColor || '#FFFFFF',
+        accentColor: accent,
+        screamColor: typo?.screamColor || '#39FF14',
+        screamFontItalic: typo?.screamFontItalic ?? true,
+        profanityColor: typo?.profanityColor || '#FF2A2A',
+        strokeWidth: typo?.strokeWidth ?? 3,
+        bounceOnActive: typo?.bounceOnActive ?? true,
+        alphaSlotReveal: typo?.alphaSlotReveal ?? false,
+        activeWordGlow:
+          typo?.activeWordGlow ||
+          `0 0 20px ${accent}, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000`,
+        screamGlow:
+          typo?.screamGlow ||
+          '0 0 28px #39FF14, 0 0 45px #FFE600, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000',
+        profanityGlow:
+          typo?.profanityGlow ||
+          '0 0 24px #FF0000, 0 0 44px rgba(255, 0, 0, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000',
+        normalGlow:
+          typo?.normalGlow ||
+          '0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000',
+      },
+    };
+  }, [styleConfig, fontFamily]);
 
   // Seam styling
   const seamColor = styleConfig?.layout?.seamColor || '#FFFFFF';
@@ -358,25 +414,28 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
             />
           </>
         ) : activeLayout === 'blurred_pillarbox' ? (
-          /* BLURRED PILLARBOX: 16:9 CONTENT OVER BLURRED 9:16 BED */
+          /* BLURRED PILLARBOX: 16:9 CONTENT OVER FULL-BLEED BLURRED BED (ZERO BLACK BARS) */
           <div style={{ position: 'absolute', top: 0, left: 0, width, height, overflow: 'hidden' }}>
-            {/* Blurred Background */}
-            <VideoComp
-              src={staticFile(videoSrc)}
-              volume={0}
-              trimBefore={startFrameOffset}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width,
-                height,
-                objectFit: 'cover',
-                filter: 'blur(24px) brightness(0.55)',
-                transform: 'scale(1.1)',
-              }}
-            />
-            {/* Foreground Center Video (height >= 42% = 806px) */}
+            {/* Blurred Background Bed */}
+            {backdrop?.mode === 'solid_black' ? (
+              <div style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', backgroundColor: '#000000' }} />
+            ) : (
+              <AbsoluteFill style={{ overflow: 'hidden', width: '100%', height: '100%' }}>
+                <VideoComp
+                  src={staticFile(videoSrc)}
+                  volume={0}
+                  trimBefore={startFrameOffset}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'cover',
+                    filter: `blur(${backdrop?.blurPx ?? 32}px) brightness(${backdrop?.brightness ?? 0.45})`,
+                    transform: `scale(${backdrop?.scale ?? 1.22})`,
+                  }}
+                />
+              </AbsoluteFill>
+            )}
+            {/* Foreground Center 16:9 Video Box */}
             <div
               style={{
                 position: 'absolute',
@@ -396,26 +455,80 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
                 trimBefore={startFrameOffset}
                 style={{
                   width: '100%',
-                  maxHeight: Math.max(806, height * 0.42),
+                  maxHeight: 608,
                   objectFit: 'contain',
-                  boxShadow: '0 8px 32px rgba(0,0,0,0.85)',
+                  boxShadow: '0 24px 60px rgba(0,0,0,0.65)',
                 }}
               />
             </div>
           </div>
-        ) : (
-          /* FULLSCREEN */
+        ) : activeLayout === 'fullscreen_cam' ? (
+          /* FULL CAM: 100% Vertical Fill Facecam */
           <div style={{ position: 'absolute', top: 0, left: 0, width, height, overflow: 'hidden' }}>
-            <VideoComp
-              src={staticFile(videoSrc)}
-              volume={currentGameplayVolume}
-              trimBefore={startFrameOffset}
-              style={{
-                width,
-                height,
-                objectFit: 'cover',
-              }}
-            />
+            {topVideoSrc && topVideoSrc.trim() ? (
+              <VideoComp
+                src={staticFile(topVideoSrc)}
+                volume={0}
+                trimBefore={startFrameOffset}
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'cover',
+                }}
+              />
+            ) : (
+              <div
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  position: 'relative',
+                  overflow: 'hidden',
+                }}
+              >
+                <VideoComp
+                  src={staticFile(videoSrc)}
+                  volume={0}
+                  trimBefore={startFrameOffset}
+                  style={{
+                    position: 'absolute',
+                    left: `${fcLeft * (height / paneH)}px`,
+                    top: `${fcTop * (height / paneH)}px`,
+                    width: `${fcScaledW * (height / paneH)}px`,
+                    height: `${fcScaledH * (height / paneH)}px`,
+                    maxWidth: 'none',
+                    maxHeight: 'none',
+                    filter: 'contrast(1.06) saturate(1.08)',
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        ) : (
+          /* FULL GAMEPLAY / SMART SWITCH (100% Vertical Fill Gameplay) */
+          <div style={{ position: 'absolute', top: 0, left: 0, width, height, overflow: 'hidden' }}>
+            {bottomVideoSrc && bottomVideoSrc.trim() ? (
+              <VideoComp
+                src={staticFile(bottomVideoSrc)}
+                volume={currentGameplayVolume}
+                trimBefore={startFrameOffset}
+                style={{
+                  width,
+                  height,
+                  objectFit: 'cover',
+                }}
+              />
+            ) : (
+              <VideoComp
+                src={staticFile(videoSrc)}
+                volume={currentGameplayVolume}
+                trimBefore={startFrameOffset}
+                style={{
+                  width,
+                  height,
+                  objectFit: 'cover',
+                }}
+              />
+            )}
           </div>
         )}
       </Freeze>
@@ -451,15 +564,55 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
         </div>
       ) : null}
 
+      {/* ---------------- 3.5 VISUAL HOOK CARD (TOP / OVERLAY VIRAL BOX) ---------------- */}
+      {hookCard && hookCard.enabled && (hookCard.durationSec <= 0 || currentTime <= hookCard.durationSec) ? (
+        <div
+          style={{
+            position: 'absolute',
+            left: hookCard.x ?? 540,
+            top: hookCard.y ?? 360,
+            transform: 'translate(-50%, -50%)',
+            maxWidth: hookCard.maxWidth ?? 760,
+            backgroundColor: hookCard.bgColor || '#FFFFFF',
+            borderRadius: hookCard.borderRadius ?? 20,
+            padding: '16px 28px',
+            boxShadow: '0 12px 36px rgba(0,0,0,0.45)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            textAlign: 'center',
+            zIndex: 26,
+            pointerEvents: 'none',
+            border: hookCard.bgColor === '#FFFFFF' ? 'none' : '1px solid rgba(255,255,255,0.15)',
+          }}
+        >
+          <span
+            style={{
+              fontFamily: "'Montserrat', 'Inter', sans-serif",
+              fontWeight: 900,
+              fontSize: hookCard.fontSize ?? 42,
+              color: hookCard.textColor || '#09090B',
+              textTransform: 'uppercase',
+              letterSpacing: '-0.01em',
+              lineHeight: 1.15,
+              wordBreak: 'break-word',
+            }}
+          >
+            {hookCard.text}
+          </span>
+        </div>
+      ) : null}
+
       {/* ---------------- 4. MODULAR CAPTION PLUGIN RENDERING ---------------- */}
       {!isFrozen && words.length > 0 ? (
         <CaptionComponent
           words={words}
           currentTime={currentTime}
           fps={fps}
+          captionX={captionX}
           captionY={captionY}
-          styleConfig={styleConfig}
-          alphaSlotReveal={styleConfig?.typography?.alphaSlotReveal ?? false}
+          styleConfig={effectiveStyleConfig}
+          alphaSlotReveal={effectiveStyleConfig?.typography?.alphaSlotReveal ?? false}
         />
       ) : null}
 

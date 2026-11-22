@@ -113,10 +113,11 @@ def _call_model_single(client: Any, model_name: str, contents: str, config: Any)
 def _generate_json_with_fallback(
     client: Any,
     contents: str,
-    system_instruction: Optional[str] = None
+    system_instruction: Optional[str] = None,
+    model_chain: Optional[List[str]] = None
 ) -> Dict[str, Any]:
     """
-    Query Gemini with structured JSON output, trying MODEL_PRIORITY_CHAIN in order.
+    Query Gemini with structured JSON output, trying model_chain or MODEL_PRIORITY_CHAIN in order.
     Enforces a 30s thread timeout and 15s rate-limit pacing per call.
     Silences automatic function calling warnings.
     """
@@ -132,8 +133,9 @@ def _generate_json_with_fallback(
         config.system_instruction = system_instruction
 
     last_err = None
+    models_to_try = model_chain or MODEL_PRIORITY_CHAIN
 
-    for model_name in MODEL_PRIORITY_CHAIN:
+    for model_name in models_to_try:
         try:
             print(f"[gemini_director] Trying model '{model_name}' (timeout: 30s)...")
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:

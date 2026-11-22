@@ -71,9 +71,30 @@ export const LayoutConfigSchema = z.object({
   seamColor: z.string().default('#FFFFFF'),
   seamGlow: z.string().default('0 0 16px rgba(255, 255, 255, 0.95), 0 0 4px #FFFFFF, 0 4px 10px rgba(0, 0, 0, 0.6)'),
   seamThickness: z.number().default(4),
+  captionX: z.number().default(540),
   captionY: z.number().default(960),
   narratorTagY: z.number().default(850),
   narratorTagColor: z.string().default('#00F0FF'),
+});
+
+export const HookCardSchema = z.object({
+  enabled: z.boolean().default(false),
+  text: z.string().default(''),
+  bgColor: z.string().default('#FFFFFF'),
+  textColor: z.string().default('#09090B'),
+  borderRadius: z.number().default(20),
+  fontSize: z.number().default(42),
+  x: z.number().default(540),
+  y: z.number().default(360),
+  maxWidth: z.number().default(760),
+  durationSec: z.number().default(4.0),
+});
+
+export const BackdropSchema = z.object({
+  mode: z.enum(['full_bleed_blur', 'solid_black']).default('full_bleed_blur'),
+  blurPx: z.number().default(32),
+  brightness: z.number().default(0.45),
+  scale: z.number().default(1.22),
 });
 
 export const BrandingConfigSchema = z.object({
@@ -122,6 +143,8 @@ export const ClipManifestSchema = z.object({
   campaign: z.string().default(''),
   hideLogos: z.boolean().default(false),
   showSafeZones: z.boolean().optional().default(false),
+  hookCard: HookCardSchema.optional(),
+  backdrop: BackdropSchema.optional(),
 });
 
 export type ClipManifest = z.infer<typeof ClipManifestSchema>;
@@ -130,3 +153,6 @@ export type Impact = z.infer<typeof ImpactSchema>;
 export type SfxCue = z.infer<typeof SfxCueSchema>;
 export type StyleConfig = z.infer<typeof StyleConfigSchema>;
 export type LayoutRange = z.infer<typeof LayoutRangeSchema>;
+export type Crop = z.infer<typeof CropSchema>;
+export type HookCard = z.infer<typeof HookCardSchema>;
+export type Backdrop = z.infer<typeof BackdropSchema>;

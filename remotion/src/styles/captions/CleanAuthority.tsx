@@ -6,6 +6,8 @@ import { CENTER_W } from '../../theme';
 export const CleanAuthority: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
+  fps,
+  captionX = 540,
   captionY = 1400,
   styleConfig,
   alphaSlotReveal = true,
@@ -62,9 +64,9 @@ export const CleanAuthority: React.FC<CaptionPluginProps> = ({
       style={{
         position: 'absolute',
         top: captionY,
-        left: 0,
-        width: '100%',
-        transform: 'translateY(-50%)',
+        left: captionX,
+        width: CENTER_W,
+        transform: 'translate(-50%, -50%)',
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',

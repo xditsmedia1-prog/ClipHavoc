@@ -1,4 +1,4 @@
-import { ProjectSummary, PresetItem, JobEvent, ClipManifest, AudioQA } from './types';
+import { ProjectSummary, PresetItem, JobEvent, ClipManifest, AudioQA, LayoutRange } from './types';
 
 const API_BASE = '/api';
 
@@ -61,15 +61,37 @@ export async function sendStylePrompt(
   projectId: string,
   prompt: string,
   preset?: string
-): Promise<{ diff: Record<string, any>; applied_preset: any }> {
+): Promise<{
+  summary?: string;
+  actions?: Record<string, any>;
+  diff: Record<string, any>;
+  applied_preset?: any;
+  applied_manifest?: any;
+  can_undo?: boolean;
+}> {
   const res = await fetch(`${API_BASE}/style-prompt`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ project_id: projectId, prompt, preset }),
   });
   if (!res.ok) throw new Error('Style prompt failed');
-  const data = await res.json();
-  return { diff: data.diff, applied_preset: data.applied_preset };
+  return await res.json();
+}
+
+export async function autoSwitchProject(projectId: string): Promise<{
+  status: string;
+  project_id: string;
+  layoutRanges: LayoutRange[];
+  manifest: ClipManifest;
+  can_undo: boolean;
+  can_redo: boolean;
+}> {
+  const res = await fetch(`${API_BASE}/projects/${projectId}/auto-switch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  if (!res.ok) throw new Error('Auto-switch failed');
+  return await res.json();
 }
 
 export async function startJob(payload: {

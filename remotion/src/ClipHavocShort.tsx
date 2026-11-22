@@ -223,8 +223,13 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
   );
 
   return (
-    <AbsoluteFill
+    <div
       style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        height: '100%',
         backgroundColor: '#000000',
         transform: 'none',
         transformOrigin: 'center center',
@@ -298,10 +303,10 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
                     src={staticFile(topVideoSrc)}
                     volume={0}
                     trimBefore={startFrameOffset}
+                    objectFit="cover"
                     style={{
                       width: paneW,
                       height: splitSeamY,
-                      objectFit: 'cover',
                     }}
                   />
                 ) : (
@@ -358,10 +363,10 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
                   src={staticFile(bottomVideoSrc)}
                   volume={currentGameplayVolume}
                   trimBefore={startFrameOffset}
+                  objectFit="cover"
                   style={{
                     width: paneW,
                     height: height - splitSeamY,
-                    objectFit: 'cover',
                   }}
                 />
               ) : (
@@ -420,20 +425,20 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
             {backdrop?.mode === 'solid_black' ? (
               <div style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', backgroundColor: '#000000' }} />
             ) : (
-              <AbsoluteFill style={{ overflow: 'hidden', width: '100%', height: '100%' }}>
+              <div style={{ position: 'absolute', top: 0, left: 0, overflow: 'hidden', width: '100%', height: '100%' }}>
                 <VideoComp
                   src={staticFile(videoSrc)}
                   volume={0}
                   trimBefore={startFrameOffset}
+                  objectFit="cover"
                   style={{
                     width: '100%',
                     height: '100%',
-                    objectFit: 'cover',
                     filter: `blur(${backdrop?.blurPx ?? 32}px) brightness(${backdrop?.brightness ?? 0.45})`,
                     transform: `scale(${backdrop?.scale ?? 1.22})`,
                   }}
                 />
-              </AbsoluteFill>
+              </div>
             )}
             {/* Foreground Center 16:9 Video Box */}
             <div
@@ -453,10 +458,10 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
                 src={staticFile(videoSrc)}
                 volume={currentGameplayVolume}
                 trimBefore={startFrameOffset}
+                objectFit="contain"
                 style={{
                   width: '100%',
                   maxHeight: 608,
-                  objectFit: 'contain',
                   boxShadow: '0 24px 60px rgba(0,0,0,0.65)',
                 }}
               />
@@ -470,10 +475,10 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
                 src={staticFile(topVideoSrc)}
                 volume={0}
                 trimBefore={startFrameOffset}
+                objectFit="cover"
                 style={{
                   width: '100%',
                   height: '100%',
-                  objectFit: 'cover',
                 }}
               />
             ) : (
@@ -511,10 +516,10 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
                 src={staticFile(bottomVideoSrc)}
                 volume={currentGameplayVolume}
                 trimBefore={startFrameOffset}
+                objectFit="cover"
                 style={{
                   width,
                   height,
-                  objectFit: 'cover',
                 }}
               />
             ) : (
@@ -522,10 +527,10 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
                 src={staticFile(videoSrc)}
                 volume={currentGameplayVolume}
                 trimBefore={startFrameOffset}
+                objectFit="cover"
                 style={{
                   width,
                   height,
-                  objectFit: 'cover',
                 }}
               />
             )}
@@ -678,6 +683,6 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
           </span>
         </div>
       ) : null}
-    </AbsoluteFill>
+    </div>
   );
 };

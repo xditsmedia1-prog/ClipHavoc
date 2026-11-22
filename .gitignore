@@ -38,6 +38,8 @@ remotion/dist/
 remotion/.cache/
 remotion/public/job/
 remotion/public/sfx/
+studio/node_modules/
+studio/dist/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

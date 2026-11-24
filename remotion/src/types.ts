@@ -84,10 +84,16 @@ export const HookCardSchema = z.object({
   textColor: z.string().default('#09090B'),
   borderRadius: z.number().default(20),
   fontSize: z.number().default(42),
-  x: z.number().default(540),
-  y: z.number().default(360),
-  maxWidth: z.number().default(760),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  maxWidth: z.number().optional(),
   durationSec: z.number().default(4.0),
+});
+
+export const TextStyleSchema = z.object({
+  baseColor: z.string().default('#FFFFFF'),
+  highlightColor: z.string().default('#FFD400'),
+  effect: z.enum(['normal', 'shiny']).default('normal'),
 });
 
 export const BackdropSchema = z.object({
@@ -143,11 +149,18 @@ export const ClipManifestSchema = z.object({
   campaign: z.string().default(''),
   hideLogos: z.boolean().default(false),
   showSafeZones: z.boolean().optional().default(false),
-  hookCard: HookCardSchema.optional(),
-  backdrop: BackdropSchema.optional(),
+  layoutPreset: z.string().optional().default('split_50_50'),
+  textStyle: TextStyleSchema.optional().default({
+    baseColor: '#FFFFFF',
+    highlightColor: '#FFD400',
+    effect: 'normal',
+  }),
+  hookCard: HookCardSchema.optional().nullable(),
+  backdrop: BackdropSchema.optional().nullable(),
 });
 
 export type ClipManifest = z.infer<typeof ClipManifestSchema>;
+export type TextStyle = z.infer<typeof TextStyleSchema>;
 export type Word = z.infer<typeof WordSchema>;
 export type Impact = z.infer<typeof ImpactSchema>;
 export type SfxCue = z.infer<typeof SfxCueSchema>;

@@ -2,23 +2,22 @@ import React from 'react';
 import { interpolate, spring } from 'remotion';
 import { Word } from '../../types';
 import { CaptionPluginProps } from './types';
-import { CENTER_W } from '../../theme';
 
 export const GlowPill: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
   fps,
-  captionX = 540,
-  captionY = 960,
+  maxWidth = 860,
+  textStyle,
   styleConfig,
   alphaSlotReveal = true,
 }) => {
   const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
   const baseFontSize = styleConfig?.typography?.baseFontSize || 76;
   const screamFontSize = styleConfig?.typography?.screamFontSize || 84;
-  const activeWordColor = styleConfig?.typography?.activeWordColor || '#FFFFFF';
-  const inactiveWordColor = styleConfig?.typography?.inactiveWordColor || 'rgba(255, 255, 255, 0.65)';
-  const accentColor = styleConfig?.typography?.accentColor || '#FFE600';
+  const activeWordColor = textStyle?.baseColor || styleConfig?.typography?.activeWordColor || '#FFFFFF';
+  const inactiveWordColor = textStyle?.baseColor || styleConfig?.typography?.inactiveWordColor || 'rgba(255, 255, 255, 0.65)';
+  const accentColor = textStyle?.highlightColor || styleConfig?.typography?.accentColor || '#FFE600';
 
   // Find active word index
   const activeWordIdx = words.findIndex(
@@ -34,7 +33,7 @@ export const GlowPill: React.FC<CaptionPluginProps> = ({
   const endIdx = Math.min(words.length, activeWordIdx + 2);
   const contextWords = words.slice(startIdx, endIdx);
 
-  // Auto-scale font down if total line length exceeds standard width to guarantee fit within CENTER_W (696px)
+  // Auto-scale font down if total line length exceeds standard width
   const totalChars = contextWords.reduce((acc, w) => acc + w.text.length, 0);
   const pillScale = totalChars > 20 ? 0.76 : totalChars > 15 ? 0.84 : totalChars > 11 ? 0.90 : 1.0;
   const scaledBaseFontSize = Math.round(baseFontSize * pillScale);
@@ -43,23 +42,20 @@ export const GlowPill: React.FC<CaptionPluginProps> = ({
   return (
     <div
       style={{
-        position: 'absolute',
-        top: captionY,
-        left: captionX,
-        width: CENTER_W,
-        transform: 'translate(-50%, -50%)',
+        width: '100%',
+        maxWidth,
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',
-        padding: '20px 24px',
+        padding: '12px 20px',
         overflow: 'visible',
-        zIndex: 25,
         pointerEvents: 'none',
+        boxSizing: 'border-box',
       }}
     >
       <div
         style={{
-          maxWidth: CENTER_W,
+          maxWidth: '100%',
           width: '100%',
           display: 'flex',
           justifyContent: 'center',

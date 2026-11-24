@@ -1,22 +1,21 @@
 import React from 'react';
 import { Word } from '../../types';
 import { CaptionPluginProps } from './types';
-import { CENTER_W } from '../../theme';
 
 export const MinimalBar: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
   fps,
-  captionX = 540,
-  captionY = 960,
+  maxWidth = 860,
+  textStyle,
   styleConfig,
   alphaSlotReveal = true,
 }) => {
   const fontFamily = styleConfig?.typography?.fontFamily || "'Inter', sans-serif";
   const baseFontSize = styleConfig?.typography?.baseFontSize || 72;
-  const activeWordColor = styleConfig?.typography?.activeWordColor || '#FFE600';
-  const inactiveWordColor = styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
-  const accentColor = styleConfig?.typography?.accentColor || '#FFE600';
+  const activeWordColor = textStyle?.highlightColor || styleConfig?.typography?.activeWordColor || '#FFE600';
+  const inactiveWordColor = textStyle?.baseColor || styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
+  const accentColor = textStyle?.highlightColor || styleConfig?.typography?.accentColor || '#FFE600';
 
   // Chunking 3-4 words per sentence bar
   const chunks = React.useMemo(() => {
@@ -63,55 +62,52 @@ export const MinimalBar: React.FC<CaptionPluginProps> = ({
     <div
       key={`minbar-chunk-${activeChunkIndex}`}
       style={{
-        position: 'absolute',
-        top: captionY,
-        left: captionX,
-        width: CENTER_W,
-        transform: 'translate(-50%, -50%)',
+        width: '100%',
+        maxWidth,
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',
-        padding: '20px 40px',
+        padding: '16px 20px',
         overflow: 'visible',
-        zIndex: 25,
         pointerEvents: 'none',
+        boxSizing: 'border-box',
       }}
     >
       <div
         style={{
-          display: 'inline-flex',
+          maxWidth: '100%',
+          width: '100%',
+          display: 'flex',
+          flexWrap: 'wrap',
+          justifyContent: 'center',
           alignItems: 'center',
           gap: 16,
-          maxWidth: CENTER_W,
+          backgroundColor: 'rgba(9, 9, 11, 0.88)',
+          borderLeft: `4px solid ${accentColor}`,
+          borderRadius: 8,
+          padding: '14px 28px',
+          boxShadow: '0 8px 32px rgba(0,0,0,0.7)',
           boxSizing: 'border-box',
-          backgroundColor: 'rgba(12, 14, 20, 0.92)',
-          borderLeft: `6px solid ${accentColor}`,
-          borderRadius: 14,
-          padding: '16px 28px',
-          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.65)',
         }}
       >
         {activeWordsToDisplay.map((w, i) => {
           const isCurrent = w.start <= currentTime && currentTime <= w.end;
           const isSpoken = currentTime >= w.start;
-
-          // Alpha slot reveal: unspoken words in the line render at opacity: 0
-          const opacity = alphaSlotReveal ? (isSpoken ? 1 : 0) : 1;
-          const color = isCurrent ? activeWordColor : inactiveWordColor;
+          const opacity = alphaSlotReveal ? (isSpoken ? 1 : 0.45) : 1;
 
           return (
             <span
-              key={`mb-word-${activeChunkIndex}-${i}-${w.text}`}
+              key={`minbar-word-${activeChunkIndex}-${i}-${w.text}`}
               style={{
                 fontFamily,
                 fontWeight: 800,
                 fontSize: baseFontSize,
-                color,
-                letterSpacing: '-0.01em',
-                textTransform: 'uppercase',
-                display: 'inline-block',
-                lineHeight: 1.15,
+                color: isCurrent ? activeWordColor : inactiveWordColor,
                 opacity,
+                textTransform: 'uppercase',
+                letterSpacing: '-0.01em',
+                lineHeight: 1.15,
+                transition: 'color 0.1s ease',
               }}
             >
               {w.text}

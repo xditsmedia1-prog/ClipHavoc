@@ -479,6 +479,7 @@ def handle_style_prompt(payload: StylePromptPayload):
         if actions.get("backdrop"):
             cur_manifest["backdrop"] = actions["backdrop"]
         if actions.get("layoutMode"):
+            cur_manifest["layoutPreset"] = actions["layoutMode"]
             if not isinstance(cur_manifest.get("styleConfig"), dict):
                 cur_manifest["styleConfig"] = {}
             if not isinstance(cur_manifest["styleConfig"].get("layout"), dict):

@@ -10,7 +10,8 @@ import {
   OffthreadVideo,
 } from 'remotion';
 import { Video, Audio } from '@remotion/media';
-import { ClipManifest, StyleConfig } from './types';
+import { ClipManifest, StyleConfig, TextStyle } from './types';
+import { getLayoutPreset } from './presets/layoutPresets';
 import { loadFonts } from './fonts';
 import { SAFE, PANE_W, PANE_H } from './theme';
 import { getCaptionComponent } from './styles/captions';
@@ -39,6 +40,8 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
   impacts = [],
   sfxCues = [],
   layoutRanges = [],
+  layoutPreset = 'split_50_50',
+  textStyle,
   styleConfig,
   climaxFreeze = { enabled: false, startTime: 0, emoji: '😂' },
   bgmSrc = '',
@@ -58,12 +61,45 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
   const frame = overrideFrame !== undefined ? overrideFrame : currentFrameHook;
   const currentTime = overrideTime !== undefined ? overrideTime : frame / fps;
 
-  // In still preview mode (ReviewSheet), use OffthreadVideo with startFrom offset to seek exact frames.
-  // In normal video rendering, keep Video from @remotion/media 100% untouched.
-  const isStillMode = startFrameOffset !== undefined;
-  const VideoComp: React.ComponentType<any> = isStillMode ? OffthreadVideo : Video;
+  // Use OffthreadVideo for bulletproof Node CLI rendering and frame accuracy
+  const VideoComp: React.ComponentType<any> = OffthreadVideo;
 
-  // 1. Resolve Style Configuration & Fallbacks
+  // 1. Resolve Locked Framing Preset & Anchors from Single Registry
+  const activeRange = layoutRanges.find(
+    (r) => r.start <= currentTime && currentTime <= r.end
+  );
+  const rawPresetKey =
+    layoutPreset ||
+    styleConfig?.layout?.name ||
+    activeRange?.layout ||
+    'split_50_50';
+  const preset = getLayoutPreset(rawPresetKey);
+
+  const isSplitLayout = preset.framing.type === 'split';
+  const splitSeamY = preset.framing.seamY ?? (preset.id === 'split_30_70' ? 576 : 960);
+
+  // Hook & Caption anchors strictly locked to preset geometry (Safe zone compliant)
+  const hookAnchor = preset.hookAnchor;
+  const captionAnchor = preset.captionAnchor;
+
+  // Narrator tag Y anchor locked relative to framing/caption
+  const narratorTagY = isSplitLayout ? splitSeamY - 140 : captionAnchor.topPx - 140;
+  const narratorTagColor = styleConfig?.layout?.narratorTagColor || '#00F0FF';
+
+  // Resolved textStyle with defaults
+  const effectiveTextStyle = React.useMemo<TextStyle>(() => {
+    return {
+      baseColor: textStyle?.baseColor || styleConfig?.typography?.inactiveWordColor || '#FFFFFF',
+      highlightColor:
+        textStyle?.highlightColor ||
+        styleConfig?.typography?.accentColor ||
+        styleConfig?.typography?.activeWordColor ||
+        '#FFD400',
+      effect: textStyle?.effect || 'normal',
+    };
+  }, [textStyle, styleConfig]);
+
+  // 2. Resolve Branding Configuration & Fallbacks
   const effectiveHideLogos =
     styleConfig?.branding?.hideLogos ?? (campaign.toLowerCase() === 'lacy' || hideLogos);
   const effectiveGameBadge = styleConfig?.branding?.gameBadge ?? gameBadge;
@@ -71,41 +107,6 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
   const effectiveWatermark = styleConfig?.branding?.watermark ?? watermark;
 
   const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
-
-  // Resolve active layout from layoutRanges or preset
-  const activeRange = layoutRanges.find(
-    (r) => r.start <= currentTime && currentTime <= r.end
-  );
-  const activeLayout = activeRange?.layout || styleConfig?.layout?.name || 'split_50_50';
-
-  const isSplitLayout =
-    (activeLayout === 'split_50_50' ||
-      activeLayout === 'split_42_58' ||
-      (activeLayout.startsWith('split_') && activeLayout !== 'smart_switch')) &&
-    !activeLayout.includes('fullscreen') &&
-    !activeLayout.includes('pillarbox');
-
-  // Dynamic split ratio calculation (e.g. '50/50', '42/58', '35/65' or float)
-  let splitPct = 0.5;
-  const rawRatio = styleConfig?.layout?.splitRatio || (activeLayout === 'split_42_58' ? '42/58' : '50/50');
-  if (typeof rawRatio === 'string' && rawRatio.includes('/')) {
-    const [a, b] = rawRatio.split('/').map(Number);
-    if (!isNaN(a) && !isNaN(b) && a + b > 0) {
-      splitPct = a / (a + b);
-    }
-  } else if (typeof rawRatio === 'number') {
-    splitPct = rawRatio > 1 ? rawRatio / 100 : rawRatio;
-  }
-  const splitSeamY = Math.round(height * Math.max(0.25, Math.min(0.75, splitPct)));
-
-  // Caption X & Y anchors: on the split seam for split layouts, or in the bottom safe band for fullscreen/pillarbox
-  const defaultCaptionY = isSplitLayout ? splitSeamY : height - Math.round(SAFE.bottom * 0.7);
-  const captionX = styleConfig?.layout?.captionX ?? 540;
-  const captionY = styleConfig?.layout?.captionY ?? defaultCaptionY;
-
-  // Narrator tag Y anchor
-  const narratorTagY = styleConfig?.layout?.narratorTagY ?? (captionY - 140);
-  const narratorTagColor = styleConfig?.layout?.narratorTagColor || '#00F0FF';
 
   // Effective styleConfig with bound accent highlight color across all caption presets
   const effectiveStyleConfig = React.useMemo<StyleConfig | undefined>(() => {
@@ -418,7 +419,7 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
               }}
             />
           </>
-        ) : activeLayout === 'blurred_pillarbox' ? (
+        ) : preset.framing.type === 'blurred_pillarbox' ? (
           /* BLURRED PILLARBOX: 16:9 CONTENT OVER FULL-BLEED BLURRED BED (ZERO BLACK BARS) */
           <div style={{ position: 'absolute', top: 0, left: 0, width, height, overflow: 'hidden' }}>
             {/* Blurred Background Bed */}
@@ -467,7 +468,7 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
               />
             </div>
           </div>
-        ) : activeLayout === 'fullscreen_cam' ? (
+        ) : preset.framing.type === 'full_cam' ? (
           /* FULL CAM: 100% Vertical Fill Facecam */
           <div style={{ position: 'absolute', top: 0, left: 0, width, height, overflow: 'hidden' }}>
             {topVideoSrc && topVideoSrc.trim() ? (
@@ -509,7 +510,7 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
             )}
           </div>
         ) : (
-          /* FULL GAMEPLAY / SMART SWITCH (100% Vertical Fill Gameplay) */
+          /* FULL GAMEPLAY (100% Vertical Fill Gameplay) */
           <div style={{ position: 'absolute', top: 0, left: 0, width, height, overflow: 'hidden' }}>
             {bottomVideoSrc && bottomVideoSrc.trim() ? (
               <VideoComp
@@ -569,56 +570,82 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
         </div>
       ) : null}
 
-      {/* ---------------- 3.5 VISUAL HOOK CARD (TOP / OVERLAY VIRAL BOX) ---------------- */}
+      {/* ---------------- 3.5 VISUAL HOOK CARD (LOCKED TO PRESET HOOK ANCHOR) ---------------- */}
       {hookCard && hookCard.enabled && (hookCard.durationSec <= 0 || currentTime <= hookCard.durationSec) ? (
         <div
           style={{
             position: 'absolute',
-            left: hookCard.x ?? 540,
-            top: hookCard.y ?? 360,
+            left: 540,
+            top: hookAnchor.topPx,
             transform: 'translate(-50%, -50%)',
-            maxWidth: hookCard.maxWidth ?? 760,
-            backgroundColor: hookCard.bgColor || '#FFFFFF',
-            borderRadius: hookCard.borderRadius ?? 20,
-            padding: '16px 28px',
-            boxShadow: '0 12px 36px rgba(0,0,0,0.45)',
+            width: '100%',
+            maxWidth: hookAnchor.maxWidthPx,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            textAlign: 'center',
             zIndex: 26,
             pointerEvents: 'none',
-            border: hookCard.bgColor === '#FFFFFF' ? 'none' : '1px solid rgba(255,255,255,0.15)',
+            padding: '0 20px',
+            boxSizing: 'border-box',
           }}
         >
-          <span
+          <div
             style={{
-              fontFamily: "'Montserrat', 'Inter', sans-serif",
-              fontWeight: 900,
-              fontSize: hookCard.fontSize ?? 42,
-              color: hookCard.textColor || '#09090B',
-              textTransform: 'uppercase',
-              letterSpacing: '-0.01em',
-              lineHeight: 1.15,
-              wordBreak: 'break-word',
+              backgroundColor: hookCard.bgColor || '#FFFFFF',
+              borderRadius: hookCard.borderRadius ?? 20,
+              padding: '16px 28px',
+              boxShadow: '0 12px 36px rgba(0,0,0,0.45)',
+              textAlign: 'center',
+              maxWidth: '100%',
+              border: hookCard.bgColor === '#FFFFFF' ? 'none' : '1px solid rgba(255,255,255,0.15)',
             }}
           >
-            {hookCard.text}
-          </span>
+            <span
+              style={{
+                fontFamily: "'Montserrat', 'Inter', sans-serif",
+                fontWeight: 900,
+                fontSize: hookCard.fontSize ?? 42,
+                color: hookCard.textColor || '#09090B',
+                textTransform: 'uppercase',
+                letterSpacing: '-0.01em',
+                lineHeight: 1.15,
+                wordBreak: 'break-word',
+              }}
+            >
+              {hookCard.text}
+            </span>
+          </div>
         </div>
       ) : null}
 
-      {/* ---------------- 4. MODULAR CAPTION PLUGIN RENDERING ---------------- */}
+      {/* ---------------- 4. MODULAR CAPTION PLUGIN (LOCKED TO PRESET CAPTION ANCHOR) ---------------- */}
       {!isFrozen && words.length > 0 ? (
-        <CaptionComponent
-          words={words}
-          currentTime={currentTime}
-          fps={fps}
-          captionX={captionX}
-          captionY={captionY}
-          styleConfig={effectiveStyleConfig}
-          alphaSlotReveal={effectiveStyleConfig?.typography?.alphaSlotReveal ?? false}
-        />
+        <div
+          style={{
+            position: 'absolute',
+            left: 540,
+            top: captionAnchor.topPx,
+            transform: 'translate(-50%, -50%)',
+            width: '100%',
+            maxWidth: captionAnchor.maxWidthPx,
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            zIndex: 25,
+            pointerEvents: 'none',
+            boxSizing: 'border-box',
+          }}
+        >
+          <CaptionComponent
+            words={words}
+            currentTime={currentTime}
+            fps={fps}
+            maxWidth={captionAnchor.maxWidthPx}
+            textStyle={effectiveTextStyle}
+            styleConfig={effectiveStyleConfig}
+            alphaSlotReveal={effectiveStyleConfig?.typography?.alphaSlotReveal ?? false}
+          />
+        </div>
       ) : null}
 
       {/* ---------------- 5. GAME BADGE (0.0s - 2.25s AT BOTTOM-CENTER) ---------------- */}

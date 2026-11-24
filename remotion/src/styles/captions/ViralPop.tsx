@@ -2,37 +2,25 @@ import React from 'react';
 import { spring, interpolate } from 'remotion';
 import { Word } from '../../types';
 import { CaptionPluginProps } from './types';
-import { CENTER_W } from '../../theme';
+import { getWordTypographyStyle } from '../../presets/layoutPresets';
 
 export const ViralPop: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
   fps,
-  captionX = 540,
-  captionY = 960,
+  maxWidth = 860,
+  textStyle,
   styleConfig,
   alphaSlotReveal = false,
 }) => {
   const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
   const baseFontSize = styleConfig?.typography?.baseFontSize || 96;
   const screamFontSize = styleConfig?.typography?.screamFontSize || 108;
-  const activeWordColor = styleConfig?.typography?.activeWordColor || styleConfig?.typography?.accentColor || '#FFE600';
-  const inactiveWordColor = styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
-  const profanityColor = styleConfig?.typography?.profanityColor || '#FF2A2A';
   const strokeWidth = styleConfig?.typography?.strokeWidth ?? 4;
 
-  const activeWordGlow =
-    styleConfig?.typography?.activeWordGlow ||
-    '0 0 24px rgba(255, 230, 0, 0.9), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
-  const screamGlow =
-    styleConfig?.typography?.screamGlow ||
-    '0 0 28px #FF2A2A, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
-  const profanityGlow =
-    styleConfig?.typography?.profanityGlow ||
-    '0 0 24px #FF2A2A, 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
-  const normalGlow =
-    styleConfig?.typography?.normalGlow ||
-    '0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
+  const baseColor = textStyle?.baseColor || styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
+  const highlightColor = textStyle?.highlightColor || styleConfig?.typography?.accentColor || styleConfig?.typography?.activeWordColor || '#FFD400';
+  const effect = textStyle?.effect || 'normal';
 
   // Chunks words into 1-2 words per punch-burst
   const chunks = React.useMemo(() => {
@@ -79,23 +67,20 @@ export const ViralPop: React.FC<CaptionPluginProps> = ({
     <div
       key={`viral-pop-chunk-${activeChunkIndex}`}
       style={{
-        position: 'absolute',
-        top: captionY,
-        left: captionX,
-        width: CENTER_W,
-        transform: 'translate(-50%, -50%)',
+        width: '100%',
+        maxWidth,
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',
-        padding: '20px 32px',
+        padding: '12px 20px',
         overflow: 'visible',
-        zIndex: 25,
         pointerEvents: 'none',
+        boxSizing: 'border-box',
       }}
     >
       <div
         style={{
-          maxWidth: CENTER_W,
+          maxWidth: '100%',
           width: '100%',
           boxSizing: 'border-box',
           display: 'flex',
@@ -129,20 +114,17 @@ export const ViralPop: React.FC<CaptionPluginProps> = ({
               })
             : 1.0;
 
-          let color = inactiveWordColor;
-          let glow = normalGlow;
           const fontSize = isScream ? screamFontSize : baseFontSize;
-
-          if (isProfanity) {
-            color = profanityColor;
-            glow = profanityGlow;
-          } else if (isCurrent) {
-            color = activeWordColor;
-            glow = isScream ? screamGlow : activeWordGlow;
-          } else {
-            color = inactiveWordColor;
-            glow = normalGlow;
-          }
+          const wordStyle = getWordTypographyStyle({
+            isCurrent,
+            isScream,
+            isProfanity,
+            baseColor,
+            highlightColor,
+            effect,
+            currentTime,
+            strokeWidth,
+          });
 
           return (
             <span
@@ -151,16 +133,13 @@ export const ViralPop: React.FC<CaptionPluginProps> = ({
                 fontFamily,
                 fontWeight: 900,
                 fontSize,
-                color,
-                textShadow: glow,
-                WebkitTextStroke: `${strokeWidth}px #000000`,
-                paintOrder: 'stroke fill',
                 transform: `scale(${scale})`,
                 transformOrigin: 'center center',
                 letterSpacing: '-0.02em',
                 textTransform: 'uppercase',
                 display: 'inline-block',
                 opacity,
+                ...wordStyle,
               }}
             >
               {w.text}

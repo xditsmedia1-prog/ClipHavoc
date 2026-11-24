@@ -32,6 +32,12 @@ const defaultManifest: ClipManifest = {
   campaign: '',
   hideLogos: false,
   showSafeZones: false,
+  layoutPreset: 'split_50_50',
+  textStyle: {
+    baseColor: '#FFFFFF',
+    highlightColor: '#FFD400',
+    effect: 'normal',
+  },
 };
 
 export const Root: React.FC = () => {

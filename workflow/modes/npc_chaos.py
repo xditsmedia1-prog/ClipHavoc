@@ -1,0 +1,287 @@
+"""
+NPC Chaos Runner (mode="npc_chaos").
+Targets no-commentary gameplay for funny NPC dialogue, arguments, and fights:
+  1. Keeps 100% live in-game NPC audio + NPC captions (TTS strictly OFF).
+  2. Audio DSP epoch analysis ('bang' impulse bursts + vocal shout/screaming spikes).
+  3. Hardware-accelerated video slicing with frozen-frame detection.
+  4. Precise GOP keyframe sync via PCM cross-correlation alignment.
+  5. Defaults to layoutPreset="full_game" and preEffect.preset="bw_zoom_freeze".
+"""
+
+import os
+import subprocess
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+from workflow.core.audio_dsp import (
+    align_slice_by_pcm_correlation,
+    compute_audio_dsp_epochs,
+    stream_audio_pcm_8k,
+)
+from workflow.core.fast_ingest import (
+    apply_glossary,
+    detect_audio_energy_windows,
+    fetch_youtube_word_captions,
+    select_safe_whisper_model,
+)
+from workflow.core.media_guard import (
+    get_encoder_video_args,
+    is_frozen_clip,
+    probe_best_h264_encoder,
+)
+from workflow.media_utils import (
+    FFMPEG_BIN,
+    download_youtube_audio,
+    download_youtube_video_slice,
+    get_whisper_model,
+    is_youtube_url,
+    load_audio_pcm,
+)
+from workflow.remotion_bridge import (
+    build_clip_manifest,
+    render_with_remotion,
+)
+
+
+def run_npc_chaos(
+    url_or_path: str,
+    output_dir: str = "output/npc_chaos",
+    words_to_avoid: Optional[List[str]] = None,
+    preset: str = "full_game",
+    pre_effect: str = "bw_zoom_freeze",
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    render: bool = False,
+    game_badge: str = "GTA 6 NPC",
+    watermark: str = "CLIPHAVOC",
+    hook_text: Optional[str] = None,
+    glossary_dict: Optional[Dict[str, str]] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Execute NPC Chaos pipeline targeting funny NPC dialogue/fights."""
+    os.makedirs(output_dir, exist_ok=True)
+    is_yt = is_youtube_url(url_or_path)
+
+    print(f"[npc_chaos] Ingesting gameplay source: {url_or_path}")
+
+    # 1. Fetch Fast-path or Whisper Captions
+    words: Optional[List[Dict[str, Any]]] = None
+    if is_yt:
+        words = fetch_youtube_word_captions(url_or_path, out_dir=output_dir)
+
+    # 2. Audio Ingestion
+    if is_yt:
+        audio_path = download_youtube_audio(url_or_path, output_dir=output_dir)
+    else:
+        audio_path = os.path.join(output_dir, "gameplay_audio.wav")
+        if not os.path.exists(audio_path):
+            cmd = [
+                FFMPEG_BIN,
+                "-y",
+                "-i",
+                url_or_path,
+                "-vn",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                audio_path,
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # 3. Whisper Fallback if needed
+    if not words:
+        model_size = select_safe_whisper_model()
+        print(f"[npc_chaos] Transcribing NPC dialogue with Whisper ({model_size})...")
+        whisper_model = get_whisper_model(model_size)
+        audio_pcm = load_audio_pcm(audio_path)
+        segments, _ = whisper_model.transcribe(
+            audio_pcm,
+            word_timestamps=True,
+            vad_filter=False,
+            condition_on_previous_text=False,
+        )
+        words = []
+        for seg in segments:
+            if seg.words:
+                for w in seg.words:
+                    clean_w = w.word.strip()
+                    if clean_w:
+                        words.append(
+                            {
+                                "word": clean_w,
+                                "start": round(float(w.start), 3),
+                                "end": round(float(w.end), 3),
+                            }
+                        )
+        print(f"[npc_chaos] Transcribed {len(words)} dialogue words.")
+
+    # Apply game glossary normalization to words
+    if words:
+        words = apply_glossary(words, glossary_dict)
+
+    # 4. Audio DSP Epoch Analysis ('bang' sub-bass + vocal shout/screaming spikes)
+    if start is not None and end is not None:
+        win_start, win_end = float(start), float(end)
+        print(f"[npc_chaos] Using explicit timestamps: {win_start:.2f}s - {win_end:.2f}s")
+    else:
+        print("[npc_chaos] Analyzing audio DSP for chaos bursts (bang impulse + vocal shouts)...")
+        try:
+            pcm_8k = stream_audio_pcm_8k(audio_path)
+            dsp = compute_audio_dsp_epochs(pcm_8k)
+            # Chaos score highlights physical impacts (gunshots/crashes/punches) and loud shouts
+            chaos_score = (dsp["bang"] * 0.45) + (dsp["shout_ratio"] * 0.40) + (dsp["z_norm"] * 0.15)
+            total_sec = len(chaos_score)
+        except Exception as dsp_err:
+            print(f"[npc_chaos] DSP error ({dsp_err}); falling back to standard loudness.")
+            chaos_score = None
+            total_sec = 0
+
+        windows = detect_audio_energy_windows(
+            audio_path,
+            top_k=12,
+            words_to_avoid=words_to_avoid,
+            words=words,
+        )
+
+        if chaos_score is not None and len(chaos_score) > 0 and windows:
+            for w in windows:
+                s_idx = max(0, int(w["start"]))
+                e_idx = min(total_sec, int(w["end"]))
+                if e_idx > s_idx:
+                    c_mean = float(np.mean(chaos_score[s_idx:e_idx]))
+                else:
+                    c_mean = float(chaos_score[min(s_idx, total_sec - 1)])
+                w["score"] = round(0.4 * w["score"] + 0.6 * c_mean, 3)
+
+            windows.sort(key=lambda x: x["score"], reverse=True)
+
+        if windows:
+            best_win = windows[0]
+            win_start, win_end = best_win["start"], best_win["end"]
+            print(
+                f"[npc_chaos] Winning NPC confrontation: {win_start:.2f}s - {win_end:.2f}s "
+                f"(Chaos score: {best_win['score']:.4f})"
+            )
+        else:
+            win_start, win_end = 0.0, min(30.0, float(len(words) * 0.4 if words else 30.0))
+
+    # 5. Precise HD Video Slicing with Hardware Acceleration
+    encoder = probe_best_h264_encoder()
+    video_slice_path = os.path.join(output_dir, "source_clip.mp4")
+
+    if is_yt:
+        print(f"[npc_chaos] Slicing gameplay video from YouTube ({win_start:.1f}s to {win_end:.1f}s)...")
+        download_youtube_video_slice(
+            url_or_path,
+            win_start,
+            win_end,
+            video_slice_path,
+        )
+    else:
+        print(f"[npc_chaos] Slicing local file via {encoder} ({win_start:.1f}s to {win_end:.1f}s)...")
+        slice_dur = win_end - win_start
+        enc_args = get_encoder_video_args(encoder)
+        cmd = [
+            FFMPEG_BIN,
+            "-y",
+            "-ss",
+            str(win_start),
+            "-i",
+            url_or_path,
+            "-t",
+            str(slice_dur),
+            *enc_args,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-avoid_negative_ts",
+            "make_zero",
+            video_slice_path,
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # 6. Frozen-Frame Safety Check
+    if is_frozen_clip(video_slice_path):
+        print("[npc_chaos:warning] Video slice detected as frozen (pause menu / loading screen).")
+
+    # 7. Sample-Accurate GOP Keyframe Sync via PCM Cross-Correlation
+    align_info = align_slice_by_pcm_correlation(
+        master_audio_path=audio_path,
+        slice_video_path=video_slice_path,
+        requested_start_sec=win_start,
+    )
+    effective_start = align_info["real_start_sec"]
+    drift_sec = align_info["drift_sec"]
+
+    # 8. Sliced NPC Word Captions
+    sliced_words: List[Dict[str, Any]] = []
+    if words:
+        for w in words:
+            if effective_start <= w["start"] <= (effective_start + (win_end - win_start)):
+                sliced_words.append(
+                    {
+                        "text": w.get("text") or w.get("word") or "",
+                        "start": max(0.0, round(w["start"] - effective_start, 3)),
+                        "end": max(0.05, round(w["end"] - effective_start, 3)),
+                        "style": "scream" if any(p in (w.get("text") or w.get("word") or "") for p in ["!", "?", "*"]) else "normal",
+                    }
+                )
+
+    # Determine default hook text from first NPC line if not provided
+    effective_hook = hook_text
+    if not effective_hook and sliced_words:
+        first_few = [w["text"] for w in sliced_words[:4]]
+        effective_hook = " ".join(first_few).upper()
+
+    # 9. Pre-Effect Configuration (defaults to bw_zoom_freeze)
+    has_pe = pre_effect.strip().lower() not in ("", "none", "false")
+    pre_effect_dict = {
+        "enabled": has_pe,
+        "preset": pre_effect if has_pe else "bw_zoom_freeze",
+        "durationSec": 1.5,
+        "sourceOffsetSec": 0.0,
+        "zoomFrom": 1.05,
+        "zoomTo": 1.25,
+        "hookText": effective_hook or "NPC LOST IT 😂",
+        "sfx": "",
+    }
+
+    # 10. Build Remotion Manifest (TTS strictly OFF, 100% live in-game audio)
+    manifest_path = os.path.join(output_dir, "clip.manifest.json")
+    manifest = build_clip_manifest(
+        source_clip_path=video_slice_path,
+        raw_words=sliced_words,
+        output_manifest_path=manifest_path,
+        hook_text=effective_hook,
+        game_badge=game_badge,
+        watermark=watermark,
+        layout_preset=preset,  # defaults to "full_game"
+        pre_effect=pre_effect_dict,
+        mode="npc_chaos",
+    )
+    print(f"[npc_chaos] Manifest generated: {manifest_path}")
+
+    # 11. Headless Render if requested
+    rendered_mp4: Optional[str] = None
+    if render:
+        rendered_mp4 = os.path.join(output_dir, "rendered_short.mp4")
+        print(f"[npc_chaos] Triggering headless Remotion render: {rendered_mp4}...")
+        render_with_remotion(manifest_path, rendered_mp4)
+        print(f"[npc_chaos] Render complete: {rendered_mp4}")
+
+    return {
+        "mode": "npc_chaos",
+        "manifest_path": manifest_path,
+        "manifest": manifest,
+        "video_path": video_slice_path,
+        "rendered_mp4": rendered_mp4,
+        "start": effective_start,
+        "end": win_end,
+        "keyframe_drift_sec": drift_sec,
+        "words_count": len(sliced_words),
+    }

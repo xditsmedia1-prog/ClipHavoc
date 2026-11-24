@@ -52,6 +52,8 @@ from workflow.media_utils import (
     devanagari_to_hinglish,
     register_nvidia_dlls,
     capture_youtube_stream,
+    download_youtube_audio,
+    download_youtube_video_slice,
     is_youtube_url
 )
 from workflow.gemini_director import (
@@ -720,7 +722,8 @@ def render_viral_short(
     layout: Optional[str] = None,
     stills: bool = False,
     brand_kit: Optional[str] = None,
-    restyle_manifest_path: Optional[str] = None
+    restyle_manifest_path: Optional[str] = None,
+    no_sfx: bool = False
 ) -> Dict[str, Any]:
     """
     End-to-end decoupled rendering pipeline:
@@ -851,15 +854,39 @@ def render_viral_short(
 
     is_hindi_mode = (spoken_language == "hi" or region == "in")
 
-    # Ingest YouTube stream if input is a live stream or VOD URL
+    # Audio-first stream ingestion for YouTube URLs
     if is_youtube_url(input_media):
+        youtube_source_url = input_media
         candidates_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), "..", "candidates")
-        captured_file, _ = capture_youtube_stream(
-            url=input_media,
-            output_dir=os.path.abspath(candidates_dir),
-            capture_seconds=int(duration_sec or 180)
+        os.makedirs(candidates_dir, exist_ok=True)
+        print(f"\n[pipeline:audio_first] Ingesting YouTube URL via Audio-First path: {youtube_source_url}")
+
+        # a) Download audio-only first via yt-dlp -f bestaudio
+        audio_file = download_youtube_audio(
+            url=youtube_source_url,
+            output_dir=os.path.abspath(candidates_dir)
+        )
+
+        audio_info = probe_media(audio_file)
+        audio_dur = audio_info["duration"]
+
+        clip_target_dur = float(duration_sec if duration_sec and duration_sec > 0 else min(35.0, audio_dur - start_sec))
+        slice_start = float(start_sec or 0.0)
+        slice_end = min(audio_dur, slice_start + clip_target_dur)
+
+        # b) Download ONLY the winning video slice padded +/-2.5s, then trim cleanly with FFmpeg
+        clean_stem = re.sub(r'[^a-zA-Z0-9_\-]', '_', os.path.splitext(os.path.basename(output_path))[0])
+        slice_out_path = os.path.join(candidates_dir, f"{clean_stem}_slice.mp4")
+
+        captured_file = download_youtube_video_slice(
+            url=youtube_source_url,
+            start_sec=slice_start,
+            end_sec=slice_end,
+            output_path=slice_out_path
         )
         input_media = captured_file
+        start_sec = 0.0
+        duration_sec = slice_end - slice_start
 
     # 1. Probe Input Media
     media_info = probe_media(input_media)
@@ -1048,13 +1075,15 @@ def render_viral_short(
             words_data = [w for w in words_data if float(w.get("start", 0.0)) <= clip_duration]
 
     # Never trim or cut mid-word at the end of a Short:
-    # Always pad the clip end at least +0.85s AFTER the final word's end timestamp
+    # Pad the clip end if ending abruptly, but respect explicit duration_sec >= 40.0
     if words_data and len(words_data) > 0:
         last_word_end = max(float(w.get("end", 0.0)) for w in words_data)
         min_pad_dur = round(last_word_end + 0.85, 2)
-        if min_pad_dur > clip_duration:
+        if (duration_sec is None or duration_sec < 40.0) and min_pad_dur > clip_duration:
             clip_duration = min(min_pad_dur, total_media_dur - start_sec)
             print(f"[pipeline:word_pad] Padded clip duration to {clip_duration:.2f}s (+0.85s after final word ending at {last_word_end:.2f}s)")
+        elif duration_sec and duration_sec >= 40.0:
+            clip_duration = min(duration_sec, total_media_dur - start_sec)
 
     # Apply safe 1-to-1 caption fixes and scream styles to words_data
     words_data = apply_ai_director_to_words(
@@ -1119,6 +1148,11 @@ def render_viral_short(
         # Slice source clip if start_sec > 0 or clip_duration < total_media_dur
         source_slice_path = os.path.join(temp_dir, f"{base_name}_remotion_slice.mp4")
         if start_sec > 0 or clip_duration < (total_media_dur - 0.5):
+            if os.path.isfile(source_slice_path):
+                try:
+                    os.remove(source_slice_path)
+                except Exception:
+                    pass
             cmd_slice = [
                 FFMPEG_BIN, "-y",
                 "-ss", f"{start_sec:.3f}",
@@ -1128,8 +1162,10 @@ def render_viral_short(
                 "-c:a", "aac", "-b:a", "192k",
                 source_slice_path
             ]
-            subprocess.run(cmd_slice, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            remotion_input = source_slice_path
+            run_res = subprocess.run(cmd_slice, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if run_res.returncode != 0:
+                print(f"[pipeline:slice:warning] ffmpeg slice error: {run_res.stderr[-300:]}")
+            remotion_input = source_slice_path if os.path.isfile(source_slice_path) else input_media
         else:
             remotion_input = input_media
 
@@ -1155,9 +1191,21 @@ def render_viral_short(
             bgm_volume=final_bgm_vol,
             ai_director_data=ai_director_result,
             campaign=effective_campaign,
-            sfx_cues=ai_director_result.get("sfxCues", []),
+            sfx_cues=[] if (no_sfx or effective_campaign == "lacy") else ai_director_result.get("sfxCues", []),
             style_config=style_cfg_merged,
-            layout_ranges=layout_ranges
+            layout_ranges=layout_ranges,
+            hook_card={
+                "enabled": True,
+                "text": hook_title.strip().replace("*", "").upper(),
+                "bgColor": "#FFFFFF",
+                "textColor": "#000000",
+                "borderRadius": 24,
+                "fontSize": 38,
+                "x": 540,
+                "y": 140,
+                "maxWidth": 880,
+                "durationSec": 4.5
+            } if (hook_title and hook_title.strip()) else None
         )
 
         if stills:
@@ -1427,6 +1475,7 @@ def main():
     parser.add_argument("--style-prompt", default=None, help="Natural language style adjustment prompt (e.g. 'bigger yellow active highlight')")
     parser.add_argument("--trim-dead-air", dest="trim_dead_air", action="store_true", default=None, help="Force surgical dead-air trimming")
     parser.add_argument("--no-trim-dead-air", dest="no_trim_dead_air", action="store_true", default=False, help="Disable dead-air trimming")
+    parser.add_argument("--no-sfx", action="store_true", default=False, help="Completely disable sound effects (zero SFX cues)")
     parser.add_argument("--skip-master", action="store_true", default=False, help="Skip pure-FFmpeg broadcast mastering")
     parser.add_argument("--no-ai", action="store_true", help="Disable Gemini AI director and force heuristic fallback mode")
     parser.add_argument("--dry-run", action="store_true", help="Validate configs and build filtergraphs without rendering")
@@ -1486,7 +1535,8 @@ def main():
         layout=args.layout,
         stills=args.stills,
         brand_kit=args.brand_kit,
-        restyle_manifest_path=args.restyle
+        restyle_manifest_path=args.restyle,
+        no_sfx=args.no_sfx
     )
 
 if __name__ == "__main__":

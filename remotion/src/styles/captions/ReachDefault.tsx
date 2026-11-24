@@ -1,14 +1,14 @@
 import React from 'react';
 import { Word } from '../../types';
 import { CaptionPluginProps } from './types';
-import { CENTER_W } from '../../theme';
+import { getWordTypographyStyle } from '../../presets/layoutPresets';
 
 export const ReachDefault: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
   fps,
-  captionX = 540,
-  captionY = 960,
+  maxWidth = 860,
+  textStyle,
   styleConfig,
   alphaSlotReveal = false,
 }) => {
@@ -16,24 +16,12 @@ export const ReachDefault: React.FC<CaptionPluginProps> = ({
   const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
   const baseFontSize = styleConfig?.typography?.baseFontSize || 82;
   const screamFontSize = styleConfig?.typography?.screamFontSize || 90;
-  const activeWordColor = styleConfig?.typography?.activeWordColor || styleConfig?.typography?.accentColor || '#FFE600';
-  const inactiveWordColor = styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
-  const profanityColor = styleConfig?.typography?.profanityColor || '#FF2A2A';
   const bounceOnActive = styleConfig?.typography?.bounceOnActive ?? true;
   const strokeWidth = styleConfig?.typography?.strokeWidth ?? 3;
 
-  const activeWordGlow =
-    styleConfig?.typography?.activeWordGlow ||
-    '0 0 20px rgba(255, 230, 0, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
-  const screamGlow =
-    styleConfig?.typography?.screamGlow ||
-    '0 0 24px rgba(255, 230, 0, 0.85), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
-  const profanityGlow =
-    styleConfig?.typography?.profanityGlow ||
-    '0 0 24px #FF2A2A, 0 0 44px rgba(255, 42, 42, 0.8), 0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
-  const normalGlow =
-    styleConfig?.typography?.normalGlow ||
-    '0 4px 12px rgba(0,0,0,0.95), -3px -3px 0 #000, 3px -3px 0 #000, -3px 3px 0 #000, 3px 3px 0 #000';
+  const baseColor = textStyle?.baseColor || styleConfig?.typography?.inactiveWordColor || '#FFFFFF';
+  const highlightColor = textStyle?.highlightColor || styleConfig?.typography?.accentColor || styleConfig?.typography?.activeWordColor || '#FFD400';
+  const effect = textStyle?.effect || 'normal';
 
   // 1. Chunking with Gap Protection & Punctuation
   const chunks = React.useMemo(() => {
@@ -79,7 +67,7 @@ export const ReachDefault: React.FC<CaptionPluginProps> = ({
 
   const totalChars = activeWordsToDisplay.reduce((acc, w) => acc + w.text.length, 0);
   const wordCount = activeWordsToDisplay.length;
-  // Auto-scale font down if line exceeds standard width to guarantee fit within CENTER_W (696px)
+  // Auto-scale font down if line exceeds standard width to guarantee fit within maxWidth
   const fontScale =
     totalChars > 20 || wordCount >= 4
       ? 0.74
@@ -93,23 +81,20 @@ export const ReachDefault: React.FC<CaptionPluginProps> = ({
     <div
       key={`reach-chunk-${activeChunkIndex}`}
       style={{
-        position: 'absolute',
-        top: captionY,
-        left: captionX,
-        width: CENTER_W,
-        transform: 'translate(-50%, -50%)',
+        width: '100%',
+        maxWidth,
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',
-        padding: '24px 32px',
+        padding: '16px 20px',
         overflow: 'visible',
-        zIndex: 25,
         pointerEvents: 'none',
+        boxSizing: 'border-box',
       }}
     >
       <div
         style={{
-          maxWidth: CENTER_W,
+          maxWidth: '100%',
           width: '100%',
           display: 'flex',
           flexWrap: 'wrap',
@@ -136,21 +121,19 @@ export const ReachDefault: React.FC<CaptionPluginProps> = ({
               ? 1.0 + Math.max(0, 0.05 * Math.exp(-wordElapsed * 0.15))
               : 1.0;
 
-          let color = inactiveWordColor;
-          let glow = normalGlow;
           const baseSize = isScream ? screamFontSize : baseFontSize;
           const fontSize = Math.round(baseSize * fontScale);
 
-          if (isProfanity) {
-            color = profanityColor;
-            glow = profanityGlow;
-          } else if (isCurrent) {
-            color = activeWordColor;
-            glow = isScream ? screamGlow : activeWordGlow;
-          } else {
-            color = inactiveWordColor;
-            glow = normalGlow;
-          }
+          const wordStyle = getWordTypographyStyle({
+            isCurrent,
+            isScream,
+            isProfanity,
+            baseColor,
+            highlightColor,
+            effect,
+            currentTime,
+            strokeWidth,
+          });
 
           return (
             <span
@@ -160,10 +143,6 @@ export const ReachDefault: React.FC<CaptionPluginProps> = ({
                 fontWeight: 900,
                 fontStyle: 'normal',
                 fontSize,
-                color,
-                textShadow: glow,
-                WebkitTextStroke: `${strokeWidth}px #000000`,
-                paintOrder: 'stroke fill',
                 transform: `scale(${popScale})`,
                 transformOrigin: 'center center',
                 letterSpacing: '-0.02em',
@@ -171,6 +150,7 @@ export const ReachDefault: React.FC<CaptionPluginProps> = ({
                 display: 'inline-block',
                 lineHeight: 1.15,
                 opacity,
+                ...wordStyle,
               }}
             >
               {w.text}

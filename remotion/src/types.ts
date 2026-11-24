@@ -84,10 +84,60 @@ export const HookCardSchema = z.object({
   textColor: z.string().default('#09090B'),
   borderRadius: z.number().default(20),
   fontSize: z.number().default(42),
-  x: z.number().default(540),
-  y: z.number().default(360),
-  maxWidth: z.number().default(760),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  maxWidth: z.number().optional(),
   durationSec: z.number().default(4.0),
+});
+
+export const PreEffectSchema = z.object({
+  enabled: z.boolean().default(false),
+  preset: z.string().default('none'),
+  durationSec: z.number().default(1.5),
+  sourceOffsetSec: z.number().default(0),
+  zoomFrom: z.number().default(1.05),
+  zoomTo: z.number().default(1.24),
+  hookText: z.string().default(''),
+  sfx: z.string().default(''),
+});
+
+export const ModeSchema = z.enum([
+  'stream_clip',
+  'npc_chaos',
+  'faceless_guide',
+  'comparison_split',
+]);
+
+export const StoryBeatWordSchema = z.object({
+  word: z.string(),
+  start: z.number(),
+  end: z.number(),
+});
+
+export const StoryBeatSchema = z.object({
+  id: z.string(),
+  role: z.string(),
+  line: z.string(),
+  ttsAudio: z.string().optional(),
+  ttsDurationSec: z.number().default(2.0),
+  sourceSrc: z.string().optional(),
+  sourceStart: z.number().default(0),
+  sourceEnd: z.number().default(0),
+  words: z.array(StoryBeatWordSchema).optional(),
+});
+
+export const ComparisonConfigSchema = z.object({
+  topLabel: z.string().default('CLIP A'),
+  bottomLabel: z.string().default('CLIP B'),
+  topSrc: z.string(),
+  bottomSrc: z.string(),
+  audioSource: z.enum(['top', 'bottom', 'both', 'tts']).default('top'),
+});
+
+export const TextStyleSchema = z.object({
+  baseColor: z.string().default('#FFFFFF'),
+  highlightColor: z.string().default('#FFD400'),
+  effect: z.enum(['normal', 'shiny']).default('normal'),
 });
 
 export const BackdropSchema = z.object({
@@ -143,11 +193,36 @@ export const ClipManifestSchema = z.object({
   campaign: z.string().default(''),
   hideLogos: z.boolean().default(false),
   showSafeZones: z.boolean().optional().default(false),
-  hookCard: HookCardSchema.optional(),
-  backdrop: BackdropSchema.optional(),
+  layoutPreset: z.string().optional().default('split_50_50'),
+  textStyle: TextStyleSchema.optional().default({
+    baseColor: '#FFFFFF',
+    highlightColor: '#FFD400',
+    effect: 'normal',
+  }),
+  hookCard: HookCardSchema.optional().nullable(),
+  backdrop: BackdropSchema.optional().nullable(),
+  preEffect: PreEffectSchema.optional().default({
+    enabled: false,
+    preset: 'none',
+    durationSec: 1.5,
+    sourceOffsetSec: 0,
+    zoomFrom: 1.05,
+    zoomTo: 1.24,
+    hookText: '',
+    sfx: '',
+  }),
+  mode: ModeSchema.optional().default('stream_clip'),
+  storyBeats: z.array(StoryBeatSchema).optional(),
+  comparison: ComparisonConfigSchema.optional().nullable(),
 });
 
 export type ClipManifest = z.infer<typeof ClipManifestSchema>;
+export type TextStyle = z.infer<typeof TextStyleSchema>;
+export type PreEffect = z.infer<typeof PreEffectSchema>;
+export type Mode = z.infer<typeof ModeSchema>;
+export type StoryBeat = z.infer<typeof StoryBeatSchema>;
+export type StoryBeatWord = z.infer<typeof StoryBeatWordSchema>;
+export type ComparisonConfig = z.infer<typeof ComparisonConfigSchema>;
 export type Word = z.infer<typeof WordSchema>;
 export type Impact = z.infer<typeof ImpactSchema>;
 export type SfxCue = z.infer<typeof SfxCueSchema>;

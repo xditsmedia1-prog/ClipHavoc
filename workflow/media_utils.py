@@ -506,6 +506,179 @@ def is_youtube_url(url_or_string: str) -> bool:
         url_or_string.startswith("http://") or url_or_string.startswith("https://")
     ) and any(d in url_or_string for d in ("youtube.com", "youtu.be", "googlevideo.com"))
 
+def download_youtube_audio(
+    url: str,
+    output_dir: str = r"c:\gta clip\output\candidates",
+    cookies_path: str = r"c:\gta clip\cookies.txt",
+    target_filename: Optional[str] = None,
+    force_fresh: bool = False,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None
+) -> str:
+    """
+    Audio-first stream ingestion:
+    Downloads audio-only first via yt-dlp -f bestaudio for fast Whisper transcription
+    and viral moment scoring. When start_sec and end_sec are provided, downloads only
+    that slice using --download-sections, saving massive bandwidth on long streams.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    video_id = extract_youtube_id(url) or "audio_stream"
+
+    has_section = start_sec is not None and end_sec is not None
+
+    if target_filename:
+        out_base = os.path.join(output_dir, target_filename)
+    elif has_section:
+        out_base = os.path.join(output_dir, f"audio_{video_id}_{int(start_sec)}_{int(end_sec)}")
+    else:
+        out_base = os.path.join(output_dir, f"audio_{video_id}")
+
+    # Check for existing audio file
+    for ext in (".m4a", ".webm", ".opus", ".mp3", ".aac"):
+        candidate_file = f"{out_base}{ext}" if not out_base.endswith(ext) else out_base
+        if not force_fresh and os.path.isfile(candidate_file) and os.path.getsize(candidate_file) > 1024 * 50:
+            print(f"[media_utils:audio_first] Reusing cached audio: {candidate_file}")
+            return candidate_file
+
+    out_pattern = f"{out_base}.%(ext)s" if not any(out_base.endswith(ext) for ext in (".m4a", ".webm", ".opus", ".mp3", ".aac")) else out_base
+
+    print(f"[media_utils:audio_first] Downloading audio-only via yt-dlp -f bestaudio for {url}...")
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "-f", "bestaudio",
+        "-o", out_pattern,
+    ]
+    if has_section:
+        sec_start = max(0.0, float(start_sec) - 2.5)
+        sec_end = float(end_sec) + 2.5
+        cmd.extend(["--download-sections", f"*{sec_start:.2f}-{sec_end:.2f}", "--force-keyframes-at-cuts"])
+    cmd.append(url)
+    if os.path.isfile(cookies_path):
+        cmd.extend(["--cookies", cookies_path])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(f"[media_utils:audio_first] Retrying with generic audio format fallback: {proc.stderr.strip()[:200]}")
+        cmd_fallback = [
+            sys.executable, "-m", "yt_dlp",
+            "-f", "ba/b",
+            "-o", out_pattern,
+        ]
+        if has_section:
+            sec_start = max(0.0, float(start_sec) - 2.5)
+            sec_end = float(end_sec) + 2.5
+            cmd_fallback.extend(["--download-sections", f"*{sec_start:.2f}-{sec_end:.2f}", "--force-keyframes-at-cuts"])
+        cmd_fallback.append(url)
+        if os.path.isfile(cookies_path):
+            cmd_fallback.extend(["--cookies", cookies_path])
+        proc = subprocess.run(cmd_fallback, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"yt-dlp audio download failed: {proc.stderr.strip()}")
+
+    for ext in (".m4a", ".webm", ".opus", ".mp3", ".aac"):
+        candidate_file = f"{out_base}{ext}" if not out_base.endswith(ext) else out_base
+        if os.path.isfile(candidate_file):
+            print(f"[media_utils:audio_first] Audio downloaded successfully: {candidate_file} ({os.path.getsize(candidate_file)/(1024*1024):.2f} MB)")
+            return candidate_file
+
+    for fname in os.listdir(output_dir):
+        if fname.startswith(f"audio_{video_id}"):
+            res_path = os.path.join(output_dir, fname)
+            print(f"[media_utils:audio_first] Found downloaded audio: {res_path}")
+            return res_path
+
+    raise RuntimeError(f"Could not locate downloaded audio file for {url} in {output_dir}")
+
+def download_youtube_video_slice(
+    url: str,
+    start_sec: float,
+    end_sec: float,
+    output_path: str,
+    cookies_path: str = r"c:\gta clip\cookies.txt",
+    temp_dir: Optional[str] = None
+) -> str:
+    """
+    Once winning clip start/end timestamps are selected, download ONLY those video slices
+    using yt-dlp --download-sections "*<start>-<end>" --force-keyframes-at-cuts padded by +/- 2.5 seconds,
+    then trim cleanly to exact timestamps with FFmpeg so cuts never freeze or drift.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    if temp_dir is None:
+        temp_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), "_temp_slices")
+    os.makedirs(temp_dir, exist_ok=True)
+
+    video_id = extract_youtube_id(url) or "slice"
+    dur = float(end_sec) - float(start_sec)
+    if dur <= 0:
+        raise ValueError(f"Invalid clip boundaries: start={start_sec}, end={end_sec}")
+
+    # Pad by +/- 2.5 seconds
+    pad_start = max(0.0, float(start_sec) - 2.5)
+    pad_end = float(end_sec) + 2.5
+
+    temp_slice = os.path.join(temp_dir, f"raw_slice_{video_id}_{int(start_sec)}_{int(end_sec)}.mp4")
+
+    print(f"[media_utils:slice] Downloading section *{pad_start:.2f}-{pad_end:.2f} (padded +/-2.5s) for {url}...")
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--download-sections", f"*{pad_start:.2f}-{pad_end:.2f}",
+        "--force-keyframes-at-cuts",
+        "-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/b",
+        "--merge-output-format", "mp4",
+        "-o", temp_slice,
+        url
+    ]
+    if os.path.isfile(cookies_path):
+        cmd.extend(["--cookies", cookies_path])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        cmd_fb = [
+            sys.executable, "-m", "yt_dlp",
+            "--download-sections", f"*{pad_start:.2f}-{pad_end:.2f}",
+            "--force-keyframes-at-cuts",
+            "-f", "b/best",
+            "--merge-output-format", "mp4",
+            "-o", temp_slice,
+            url
+        ]
+        if os.path.isfile(cookies_path):
+            cmd_fb.extend(["--cookies", cookies_path])
+        proc = subprocess.run(cmd_fb, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"yt-dlp slice download failed: {proc.stderr.strip()}")
+
+    if not os.path.isfile(temp_slice):
+        raise RuntimeError(f"Downloaded slice file not found: {temp_slice}")
+
+    # Trim cleanly to exact timestamps with FFmpeg so cuts never freeze or drift
+    offset_in_slice = float(start_sec) - pad_start
+    print(f"[media_utils:slice] Trimming slice with FFmpeg: offset {offset_in_slice:.3f}s, dur {dur:.3f}s -> {output_path}...")
+
+    trim_cmd = [
+        FFMPEG_BIN, "-y", "-v", "error",
+        "-ss", f"{offset_in_slice:.3f}",
+        "-i", temp_slice,
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-c:a", "aac", "-b:a", "192k",
+        "-avoid_negative_ts", "make_zero",
+        output_path
+    ]
+    res = subprocess.run(trim_cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg slice trim failed: {res.stderr.strip()}")
+
+    try:
+        if os.path.isfile(temp_slice):
+            os.remove(temp_slice)
+    except Exception:
+        pass
+
+    info = probe_media(output_path)
+    print(f"[media_utils:slice] Exact slice trimmed cleanly: {output_path} ({info['duration']:.2f}s, {info['width']}x{info['height']})")
+    return output_path
+
 def capture_youtube_stream(
     url: str,
     output_dir: str = r"c:\gta clip\output\candidates",

@@ -1,22 +1,21 @@
 import React from 'react';
 import { Word } from '../../types';
 import { CaptionPluginProps } from './types';
-import { CENTER_W } from '../../theme';
 
 export const CleanAuthority: React.FC<CaptionPluginProps> = ({
   words = [],
   currentTime,
   fps,
-  captionX = 540,
-  captionY = 1400,
+  maxWidth = 860,
+  textStyle,
   styleConfig,
   alphaSlotReveal = true,
 }) => {
   const fontFamily = styleConfig?.typography?.fontFamily || "'Inter', sans-serif";
   const baseFontSize = styleConfig?.typography?.baseFontSize || 68;
-  const activeWordColor = styleConfig?.typography?.activeWordColor || '#38BDF8';
-  const inactiveWordColor = styleConfig?.typography?.inactiveWordColor || '#F8FAFC';
-  const accentColor = styleConfig?.typography?.accentColor || '#38BDF8';
+  const activeWordColor = textStyle?.highlightColor || styleConfig?.typography?.activeWordColor || '#38BDF8';
+  const inactiveWordColor = textStyle?.baseColor || styleConfig?.typography?.inactiveWordColor || '#F8FAFC';
+  const accentColor = textStyle?.highlightColor || styleConfig?.typography?.accentColor || '#38BDF8';
 
   const chunks = React.useMemo(() => {
     const result: Word[][] = [];
@@ -62,18 +61,15 @@ export const CleanAuthority: React.FC<CaptionPluginProps> = ({
     <div
       key={`clean-auth-${activeChunkIndex}`}
       style={{
-        position: 'absolute',
-        top: captionY,
-        left: captionX,
-        width: CENTER_W,
-        transform: 'translate(-50%, -50%)',
+        width: '100%',
+        maxWidth,
         display: 'flex',
         justifyContent: 'center',
         alignItems: 'center',
-        padding: '16px 36px',
+        padding: '16px 20px',
         overflow: 'visible',
-        zIndex: 25,
         pointerEvents: 'none',
+        boxSizing: 'border-box',
       }}
     >
       <div
@@ -81,7 +77,7 @@ export const CleanAuthority: React.FC<CaptionPluginProps> = ({
           display: 'inline-flex',
           alignItems: 'center',
           gap: 14,
-          maxWidth: CENTER_W,
+          maxWidth: '100%',
           boxSizing: 'border-box',
           backgroundColor: 'rgba(15, 23, 42, 0.88)',
           border: `1.5px solid ${accentColor}66`,

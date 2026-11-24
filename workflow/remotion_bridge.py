@@ -266,16 +266,21 @@ def preprocess_intermediate_panes(
         "hqdn3d=1.5:1.5:3:3,"
         "scale=1080:960:force_original_aspect_ratio=increase:flags=lanczos,"
         "crop=1080:960:(iw-1080)/2:(ih-960)/2,"
+        "setsar=1,"
         "cas=strength=0.65,"
         "unsharp=3:3:0.35:3:3:0.0,"
         "eq=contrast=1.08:saturation=1.12"
     )
 
     if is_lacy:
-        # Verified exact HUD-free and webcam-free crop for Lacy (x=510 completely clears top-left webcam at x=495)
+        # Verified exact HUD-free, webcam-free, and in-game-subtitle-free crop for Lacy
+        # x=510 completely clears top-left webcam (x=495)
+        # y=200..930 completely clears bottom in-game dialogue subtitles (y=950..1060)
+        # setsar=1 ensures square pixel aspect ratio so WebCodecs decodes natively with zero errors
         gp_filter = (
-            "crop=960:853:510:220,"
+            "crop=960:730:510:200,"
             "scale=1080:960:flags=lanczos,"
+            "setsar=1,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
         )
@@ -284,6 +289,7 @@ def preprocess_intermediate_panes(
         gp_filter = (
             "crop=in_w*0.52:in_h*0.83:in_w*0.15:in_h*0.05,"
             "scale=1080:960:flags=lanczos,"
+            "setsar=1,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
         )
@@ -291,6 +297,7 @@ def preprocess_intermediate_panes(
         gp_filter = (
             "crop=in_w*0.56:in_h*0.82:in_w*0.22:in_h*0.16,"
             "scale=1080:960:flags=lanczos,"
+            "setsar=1,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
         )
@@ -300,7 +307,8 @@ def preprocess_intermediate_panes(
         FFMPEG_BIN, "-y",
         "-i", source_clip_path,
         "-vf", fc_filter,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "14", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p",
+        "-g", "15", "-keyint_min", "15", "-bf", "0", "-tune", "fastdecode",
         "-an",
         top_video_dest
     ]
@@ -311,7 +319,8 @@ def preprocess_intermediate_panes(
         FFMPEG_BIN, "-y",
         "-i", source_clip_path,
         "-vf", gp_filter,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "14", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-pix_fmt", "yuv420p",
+        "-g", "15", "-keyint_min", "15", "-bf", "0", "-tune", "fastdecode",
         "-c:a", "aac", "-b:a", "192k",
         bottom_video_dest
     ]
@@ -339,7 +348,13 @@ def build_clip_manifest(
     style_config: Optional[Dict[str, Any]] = None,
     layout_ranges: Optional[List[Dict[str, Any]]] = None,
     hook_card: Optional[Dict[str, Any]] = None,
-    backdrop: Optional[Dict[str, Any]] = None
+    backdrop: Optional[Dict[str, Any]] = None,
+    layout_preset: Optional[str] = None,
+    text_style: Optional[Dict[str, Any]] = None,
+    pre_effect: Optional[Dict[str, Any]] = None,
+    mode: Optional[str] = "stream_clip",
+    story_beats: Optional[List[Dict[str, Any]]] = None,
+    comparison: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -608,23 +623,16 @@ def build_clip_manifest(
 
     formatted_words = collapsed_formatted
 
-    # 6. Narrator tags: ONLY allow opening hook (0.5s–3.0s)
-    # Never allow mid-clip narrator tags to collide with captions
+    # 6. Narrator tags: Only if hook_card is NOT active, or if explicitly requested without collision
+    # Never allow mid-clip narrator tags to collide with captions or duplicate visual hook card
     narrator_tags = []
-    if is_lacy:
-        context_lower = (source_clip_path + " " + (hook_text or "")).lower()
-        clean_tag = "*LACY OPENS THE WRONG VAN*" if any(k in context_lower for k in ("tiger", "van")) else "*LACY VS GTA 6 ALLIGATOR*"
-        narrator_tags.append({
-            "text": clean_tag,
-            "start": 0.5,
-            "end": min(3.0, dur)
-        })
-    elif hook_text and hook_text.strip():
-        narrator_tags.append({
-            "text": hook_text.strip().replace("*", "").upper(),
-            "start": 0.5,
-            "end": min(3.0, dur)
-        })
+    if not (hook_card and hook_card.get("enabled")):
+        if hook_text and hook_text.strip():
+            narrator_tags.append({
+                "text": hook_text.strip().replace("*", "").upper(),
+                "start": 0.5,
+                "end": min(3.0, dur)
+            })
 
     # 7. Climax Freeze: Disabled by default for Reach & zero-logo presets
     preset_freeze = style_config.get("pacing", {}).get("climaxFreeze", {}) if style_config else {}
@@ -635,32 +643,37 @@ def build_clip_manifest(
     else:
         climax_freeze = {"enabled": False, "startTime": 0.0, "emoji": ""}
 
-    # 8. Dynamic SFX Cues: Restraint enforced (max 2-3 cues strictly on peak jump-scare / reactions / teaser cut)
+    # 8. Dynamic SFX Cues: Restraint enforced (zero SFX if explicitly disabled or empty list passed)
     max_sfx = style_config.get("pacing", {}).get("maxSfxCues", 3) if style_config else 3
-    active_sfx_cues = list(sfx_cues or (ai_director_data.get("sfxCues", []) if ai_director_data else []))
+    if sfx_cues is not None and len(sfx_cues) == 0:
+        active_sfx_cues = []
+    else:
+        active_sfx_cues = list(sfx_cues or (ai_director_data.get("sfxCues", []) if ai_director_data else []))
+        # If the video has a cold-open teaser hook and SFX enabled, add transition whoosh
+        has_whoosh = any(c.get("role") in ("whoosh", "transition") for c in active_sfx_cues)
+        if not has_whoosh and hook_text and (sfx_cues is None or len(sfx_cues) > 0):
+            active_sfx_cues.append({
+                "approxTime": 2.1,
+                "sfxFile": "whooshes/whoosh.wav",
+                "role": "whoosh",
+                "volume": 0.50,
+                "reason": "Cold-open teaser transition seam"
+            })
 
-    # If the video has a cold-open teaser hook, ensure a clean transition whoosh at the 2.1s seam
-    has_whoosh = any(c.get("role") in ("whoosh", "transition") for c in active_sfx_cues)
-    if not has_whoosh and hook_text:
-        active_sfx_cues.append({
-            "approxTime": 2.1,
-            "sfxFile": "whooshes/whoosh.wav",
-            "role": "whoosh",
-            "volume": 0.50,
-            "reason": "Cold-open teaser transition seam"
-        })
-
-    filtered_cues = [
-        c for c in active_sfx_cues
-        if (
-            (c.get("role") in ("whoosh", "transition") and float(c.get("approxTime", 0.0)) >= 1.0)
-            or (c.get("role") in ("impact", "comedy") and float(c.get("approxTime", 0.0)) >= 3.0)
-            or c.get("role") in ("riser",)
-        )
-    ]
-    if len(filtered_cues) > max_sfx:
-        filtered_cues = filtered_cues[-max_sfx:]
-    snapped_cues = snap_sfx_cues_to_transients(filtered_cues, source_clip_path, bgm_path=dest_bgm if rel_bgm_src else None)
+    if sfx_cues is not None and len(sfx_cues) == 0:
+        snapped_cues = []
+    else:
+        filtered_cues = [
+            c for c in active_sfx_cues
+            if (
+                (c.get("role") in ("whoosh", "transition") and float(c.get("approxTime", 0.0)) >= 1.0)
+                or (c.get("role") in ("impact", "comedy") and float(c.get("approxTime", 0.0)) >= 3.0)
+                or c.get("role") in ("riser",)
+            )
+        ]
+        if len(filtered_cues) > max_sfx:
+            filtered_cues = filtered_cues[-max_sfx:]
+        snapped_cues = snap_sfx_cues_to_transients(filtered_cues, source_clip_path, bgm_path=dest_bgm if rel_bgm_src else None)
 
     # Impacts strictly empty - zero screen shake or zoom punches
     impacts = []
@@ -677,6 +690,77 @@ def build_clip_manifest(
             }
         ]
 
+    # Layout preset resolution
+    eff_layout_preset = (
+        layout_preset
+        or (style_config or {}).get("layoutPreset")
+        or (style_config or {}).get("layout", {}).get("name")
+        or "split_50_50"
+    )
+
+    # Text style resolution
+    eff_text_style = text_style or (style_config or {}).get("textStyle") or {
+        "baseColor": "#FFFFFF",
+        "highlightColor": "#FFD400",
+        "effect": "normal"
+    }
+
+    # Pre-Effect resolution (Cold Open engine)
+    default_pre_effect = {
+        "enabled": False,
+        "preset": "none",
+        "durationSec": 1.5,
+        "sourceOffsetSec": 0,
+        "zoomFrom": 1.05,
+        "zoomTo": 1.24,
+        "hookText": "",
+        "sfx": ""
+    }
+    eff_pre_effect = dict(default_pre_effect)
+    if pre_effect and isinstance(pre_effect, dict):
+        eff_pre_effect.update(pre_effect)
+
+    # Asset sync & duration calculation for story_beats (faceless_guide)
+    processed_story_beats = None
+    if story_beats:
+        processed_story_beats = []
+        for b_idx, b in enumerate(story_beats):
+            beat_item = dict(b)
+            tts_f = beat_item.get("ttsAudio")
+            if tts_f and os.path.isfile(tts_f):
+                dest_tts_name = f"{clean_stem}_beat_{b_idx}.wav"
+                dest_tts = os.path.join(REMOTION_JOB_DIR, dest_tts_name)
+                shutil.copy2(tts_f, dest_tts)
+                beat_item["ttsAudio"] = f"job/{dest_tts_name}"
+            beat_v = beat_item.get("sourceSrc")
+            if beat_v and os.path.isfile(beat_v):
+                dest_bv_name = f"{clean_stem}_beat_{b_idx}.mp4"
+                dest_bv = os.path.join(REMOTION_JOB_DIR, dest_bv_name)
+                shutil.copy2(beat_v, dest_bv)
+                beat_item["sourceSrc"] = f"job/{dest_bv_name}"
+            processed_story_beats.append(beat_item)
+
+        if mode == "faceless_guide":
+            dur = sum(float(b.get("ttsDurationSec", 0.0)) for b in processed_story_beats)
+
+    # Asset sync for comparison mode (comparison_split)
+    processed_comparison = None
+    if comparison:
+        processed_comparison = dict(comparison)
+        top_s = processed_comparison.get("topSrc")
+        if top_s and os.path.isfile(top_s):
+            dest_t_name = f"{clean_stem}_comp_top.mp4"
+            dest_t = os.path.join(REMOTION_JOB_DIR, dest_t_name)
+            shutil.copy2(top_s, dest_t)
+            processed_comparison["topSrc"] = f"job/{dest_t_name}"
+
+        bottom_s = processed_comparison.get("bottomSrc")
+        if bottom_s and os.path.isfile(bottom_s):
+            dest_b_name = f"{clean_stem}_comp_bottom.mp4"
+            dest_b = os.path.join(REMOTION_JOB_DIR, dest_b_name)
+            shutil.copy2(bottom_s, dest_b)
+            processed_comparison["bottomSrc"] = f"job/{dest_b_name}"
+
     manifest = {
         "videoSrc": f"job/{target_video_name}",
         "topVideoSrc": top_video_src,
@@ -692,6 +776,12 @@ def build_clip_manifest(
         "impacts": impacts,
         "sfxCues": snapped_cues,
         "layoutRanges": layout_ranges,
+        "layoutPreset": eff_layout_preset,
+        "textStyle": eff_text_style,
+        "preEffect": eff_pre_effect,
+        "mode": mode or "stream_clip",
+        "storyBeats": processed_story_beats,
+        "comparison": processed_comparison,
         "styleConfig": style_config or {},
         "climaxFreeze": climax_freeze,
         "bgmSrc": rel_bgm_src,
@@ -727,11 +817,12 @@ def render_with_remotion(
     abs_manifest_path = os.path.abspath(manifest_path)
     os.makedirs(os.path.dirname(abs_output_mp4), exist_ok=True)
 
-    concurrency = min(2, os.cpu_count() or 2)
+    concurrency = 1
     ps_command = (
+        f"$env:NODE_OPTIONS = '--max-old-space-size=8192'; "
         f"npx.cmd remotion render {composition_id} '{abs_output_mp4}' "
         f"--props='{abs_manifest_path}' --gl=swangle --disable-shared-memory-capture "
-        f"--concurrency={concurrency} --crf=15 --pixel-format=yuv420p --x264-preset=fast --jpeg-quality=95"
+        f"--concurrency={concurrency} --crf=15 --pixel-format=yuv420p --x264-preset=fast --jpeg-quality=95 --timeout=120000"
     )
     cmd = [
         "powershell",

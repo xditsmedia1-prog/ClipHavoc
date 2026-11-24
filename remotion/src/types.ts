@@ -90,6 +90,17 @@ export const HookCardSchema = z.object({
   durationSec: z.number().default(4.0),
 });
 
+export const PreEffectSchema = z.object({
+  enabled: z.boolean().default(false),
+  preset: z.string().default('none'),
+  durationSec: z.number().default(1.5),
+  sourceOffsetSec: z.number().default(0),
+  zoomFrom: z.number().default(1.05),
+  zoomTo: z.number().default(1.24),
+  hookText: z.string().default(''),
+  sfx: z.string().default(''),
+});
+
 export const TextStyleSchema = z.object({
   baseColor: z.string().default('#FFFFFF'),
   highlightColor: z.string().default('#FFD400'),
@@ -157,10 +168,21 @@ export const ClipManifestSchema = z.object({
   }),
   hookCard: HookCardSchema.optional().nullable(),
   backdrop: BackdropSchema.optional().nullable(),
+  preEffect: PreEffectSchema.optional().default({
+    enabled: false,
+    preset: 'none',
+    durationSec: 1.5,
+    sourceOffsetSec: 0,
+    zoomFrom: 1.05,
+    zoomTo: 1.24,
+    hookText: '',
+    sfx: '',
+  }),
 });
 
 export type ClipManifest = z.infer<typeof ClipManifestSchema>;
 export type TextStyle = z.infer<typeof TextStyleSchema>;
+export type PreEffect = z.infer<typeof PreEffectSchema>;
 export type Word = z.infer<typeof WordSchema>;
 export type Impact = z.infer<typeof ImpactSchema>;
 export type SfxCue = z.infer<typeof SfxCueSchema>;

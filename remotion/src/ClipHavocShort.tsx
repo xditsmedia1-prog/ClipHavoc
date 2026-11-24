@@ -8,13 +8,15 @@ import {
   Sequence,
   Freeze,
   OffthreadVideo,
+  Series,
 } from 'remotion';
 import { Video, Audio } from '@remotion/media';
-import { ClipManifest, StyleConfig, TextStyle } from './types';
+import { ClipManifest, StyleConfig, TextStyle, PreEffect } from './types';
 import { getLayoutPreset } from './presets/layoutPresets';
 import { loadFonts } from './fonts';
 import { SAFE, PANE_W, PANE_H } from './theme';
 import { getCaptionComponent } from './styles/captions';
+import { getPreEffectDefinition } from './preEffects/registry';
 
 // Ensure fonts are loaded with delayRender/continueRender safety
 loadFonts();
@@ -25,7 +27,7 @@ export interface ClipHavocShortProps extends ClipManifest {
   startFrameOffset?: number;
 }
 
-export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
+const MainClipContent: React.FC<ClipHavocShortProps> = ({
   videoSrc = 'job/source_clip.mp4',
   topVideoSrc = '',
   bottomVideoSrc = '',
@@ -712,4 +714,84 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = ({
       ) : null}
     </div>
   );
+};
+
+export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
+  const {
+    preEffect,
+    fps = 60,
+    durationSec = 30,
+    videoSrc = 'job/source_clip.mp4',
+    narratorTags = [],
+    hookCard,
+    layoutPreset = 'split_50_50',
+    styleConfig,
+    overrideFrame,
+    overrideTime,
+  } = props;
+
+  const hasPreEffect = Boolean(
+    preEffect?.enabled && preEffect?.preset && preEffect.preset !== 'none'
+  );
+  const preEffectFrames = hasPreEffect
+    ? Math.round((preEffect?.durationSec ?? 1.5) * fps)
+    : 0;
+  const mainDurationFrames = Math.max(60, Math.round(durationSec * fps));
+
+  const rawPresetKey =
+    layoutPreset ||
+    styleConfig?.layout?.name ||
+    'split_50_50';
+  const preset = getLayoutPreset(rawPresetKey);
+  const hookAnchor = preset.hookAnchor;
+  const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
+  const defaultHook = narratorTags[0]?.text || (hookCard?.enabled ? hookCard?.text : '') || '';
+
+  // If overrideTime or overrideFrame is explicitly passed (e.g. still review sheet or thumbnail preview):
+  if (overrideTime !== undefined || overrideFrame !== undefined) {
+    if (overrideFrame !== undefined && hasPreEffect && overrideFrame < preEffectFrames) {
+      const PreEffectComp = getPreEffectDefinition(preEffect?.preset).component;
+      return (
+        <PreEffectComp
+          preEffect={preEffect!}
+          videoSrc={videoSrc}
+          fps={fps}
+          durationInFrames={preEffectFrames}
+          hookAnchor={hookAnchor}
+          fontFamily={fontFamily}
+          defaultHookText={defaultHook}
+        />
+      );
+    }
+    // Still preview of the main content
+    const adjustedFrame =
+      overrideFrame !== undefined
+        ? (hasPreEffect ? Math.max(0, overrideFrame - preEffectFrames) : overrideFrame)
+        : undefined;
+    return <MainClipContent {...props} overrideFrame={adjustedFrame} />;
+  }
+
+  if (hasPreEffect) {
+    const PreEffectComp = getPreEffectDefinition(preEffect?.preset).component;
+    return (
+      <Series>
+        <Series.Sequence durationInFrames={preEffectFrames}>
+          <PreEffectComp
+            preEffect={preEffect!}
+            videoSrc={videoSrc}
+            fps={fps}
+            durationInFrames={preEffectFrames}
+            hookAnchor={hookAnchor}
+            fontFamily={fontFamily}
+            defaultHookText={defaultHook}
+          />
+        </Series.Sequence>
+        <Series.Sequence durationInFrames={mainDurationFrames}>
+          <MainClipContent {...props} />
+        </Series.Sequence>
+      </Series>
+    );
+  }
+
+  return <MainClipContent {...props} />;
 };

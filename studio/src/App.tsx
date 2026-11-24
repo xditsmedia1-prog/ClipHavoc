@@ -11,6 +11,7 @@ import {
   LayoutRange,
   HookCard,
   TextStyle,
+  PreEffect,
   LayoutPresetId,
 } from './types';
 import {
@@ -71,10 +72,13 @@ const mergeOverridesIntoManifest = (base: ClipManifest, overrides?: Record<strin
     inactiveWordColor: nextTextStyle.baseColor,
   };
 
+  const nextPreEffect = overrides.preEffect || base.preEffect;
+
   return {
     ...base,
     layoutPreset: nextPreset,
     textStyle: nextTextStyle,
+    preEffect: nextPreEffect,
     styleConfig: {
       ...curStyle,
       typography: nextTypo,
@@ -251,7 +255,11 @@ export const App: React.FC = () => {
       } else if (e.code === 'ArrowRight') {
         e.preventDefault();
         if (playerRef.current) {
-          const totalFrames = Math.round((manifest?.durationSec || 30) * (manifest?.fps || 60));
+          const preEffectSec =
+            manifest?.preEffect?.enabled && manifest?.preEffect?.preset && manifest?.preEffect.preset !== 'none'
+              ? (manifest.preEffect.durationSec ?? 1.5)
+              : 0;
+          const totalFrames = Math.round(((manifest?.durationSec || 30) + preEffectSec) * (manifest?.fps || 60));
           const step = e.shiftKey ? 10 : 1;
           const targetF = Math.min(totalFrames - 1, currentFrame + step);
           playerRef.current.seekTo(targetF);
@@ -341,6 +349,30 @@ export const App: React.FC = () => {
       textStyle: nextStyle,
     };
     applyManifestUpdate(updated, update);
+  };
+
+  // 7.5 Pre-Effect Controls (Cold Open Engine)
+  const handleUpdatePreEffect = (update: Partial<PreEffect>) => {
+    if (!manifest) return;
+    const current: PreEffect = manifest.preEffect || {
+      enabled: false,
+      preset: 'none',
+      durationSec: 1.5,
+      sourceOffsetSec: 0,
+      zoomFrom: 1.05,
+      zoomTo: 1.24,
+      hookText: '',
+      sfx: '',
+    };
+    const nextPreEffect: PreEffect = {
+      ...current,
+      ...update,
+    };
+    const updated: ClipManifest = {
+      ...manifest,
+      preEffect: nextPreEffect,
+    };
+    applyManifestUpdate(updated, { preEffect: nextPreEffect });
   };
 
   // 8. Hook Card & Crop Handlers
@@ -629,6 +661,10 @@ export const App: React.FC = () => {
           onUpdateTextStyle={handleUpdateTextStyle}
           hookCard={manifest?.hookCard}
           onUpdateHookCard={handleUpdateHookCard}
+          preEffect={manifest?.preEffect}
+          onUpdatePreEffect={handleUpdatePreEffect}
+          currentPlaybackTime={currentFrame / (manifest?.fps || 60)}
+          clipHookText={manifest?.narratorTags?.[0]?.text || manifest?.hookCard?.text || ''}
         />
 
         {/* Center Stage: Clean @remotion/player Preview Canvas + Transport Bar */}
@@ -665,7 +701,12 @@ export const App: React.FC = () => {
       {/* 3. Bottom Dock: Multi-Track Timeline */}
       {manifest && (
         <BottomTimeline
-          durationSec={manifest.durationSec || 30}
+          durationSec={
+            (manifest.durationSec || 30) +
+            (manifest.preEffect?.enabled && manifest.preEffect?.preset && manifest.preEffect.preset !== 'none'
+              ? (manifest.preEffect.durationSec ?? 1.5)
+              : 0)
+          }
           fps={manifest.fps || 60}
           currentFrame={currentFrame}
           onSeek={(f) => {

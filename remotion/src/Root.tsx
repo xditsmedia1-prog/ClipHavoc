@@ -38,6 +38,16 @@ const defaultManifest: ClipManifest = {
     highlightColor: '#FFD400',
     effect: 'normal',
   },
+  preEffect: {
+    enabled: false,
+    preset: 'none',
+    durationSec: 1.5,
+    sourceOffsetSec: 0,
+    zoomFrom: 1.05,
+    zoomTo: 1.24,
+    hookText: '',
+    sfx: '',
+  },
 };
 
 export const Root: React.FC = () => {
@@ -56,7 +66,11 @@ export const Root: React.FC = () => {
           const m = props as Partial<ClipManifest>;
           const durSec = m?.durationSec ?? 30;
           const fpsVal = m?.fps ?? 60;
-          const totalFrames = Math.max(60, Math.round(durSec * fpsVal));
+          let totalFrames = Math.max(60, Math.round(durSec * fpsVal));
+          if (m?.preEffect?.enabled && m?.preEffect?.preset && m?.preEffect.preset !== 'none') {
+            const preEffectFrames = Math.round((m.preEffect.durationSec ?? 1.5) * fpsVal);
+            totalFrames += preEffectFrames;
+          }
           return {
             durationInFrames: totalFrames,
             fps: fpsVal,

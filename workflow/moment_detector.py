@@ -37,6 +37,8 @@ from workflow.media_utils import (
     load_audio_pcm,
     probe_media,
     capture_youtube_stream,
+    download_youtube_audio,
+    download_youtube_video_slice,
     is_youtube_url,
     extract_youtube_id
 )
@@ -663,13 +665,13 @@ def find_viral_moments(
     candidates_dir = output_dir if output_dir.endswith("candidates") else os.path.join(output_dir, "candidates")
     os.makedirs(candidates_dir, exist_ok=True)
 
-    # Ingest YouTube stream if input is a live stream or VOD URL
+    # Audio-first stream ingestion for YouTube URLs: download audio-only first
     if is_youtube_url(media_path):
         source_url = media_path
-        captured_path, _ = capture_youtube_stream(
+        print(f"\n[moment_detector:audio_first] Audio-first ingest: downloading audio-only via yt-dlp -f bestaudio...")
+        captured_path = download_youtube_audio(
             url=media_path,
-            output_dir=candidates_dir,
-            capture_seconds=capture_seconds
+            output_dir=candidates_dir
         )
         media_path = captured_path
 
@@ -881,28 +883,37 @@ def find_viral_moments(
         c.candidate_id = i + 1
         clip_name = f"clip_{c.candidate_id:02d}.mp4"
         clip_path = os.path.join(candidates_dir, clip_name)
-        print(f"[moment_detector] Extracting candidate #{c.candidate_id} ({c.start_sec:.2f}s - {c.end_sec:.2f}s) -> {clip_path}...")
-        slice_cmd = [
-            FFMPEG_BIN, "-y", "-v", "error",
-            "-ss", f"{c.start_sec:.3f}",
-            "-to", f"{c.end_sec:.3f}",
-            "-i", media_path,
-            "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "20",
-            "-c:a", "aac", "-b:a", "192k",
-            clip_path
-        ]
-        res = subprocess.run(slice_cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            slice_cmd_fallback = [
+        if source_url and is_youtube_url(source_url):
+            print(f"[moment_detector:slice] Audio-first: Downloading ONLY winning video slice #{c.candidate_id} ({c.start_sec:.2f}s - {c.end_sec:.2f}s)...")
+            download_youtube_video_slice(
+                url=source_url,
+                start_sec=c.start_sec,
+                end_sec=c.end_sec,
+                output_path=clip_path
+            )
+        else:
+            print(f"[moment_detector] Extracting candidate #{c.candidate_id} ({c.start_sec:.2f}s - {c.end_sec:.2f}s) -> {clip_path}...")
+            slice_cmd = [
                 FFMPEG_BIN, "-y", "-v", "error",
                 "-ss", f"{c.start_sec:.3f}",
                 "-to", f"{c.end_sec:.3f}",
                 "-i", media_path,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "20",
                 "-c:a", "aac", "-b:a", "192k",
                 clip_path
             ]
-            subprocess.run(slice_cmd_fallback, check=True)
+            res = subprocess.run(slice_cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                slice_cmd_fallback = [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-ss", f"{c.start_sec:.3f}",
+                    "-to", f"{c.end_sec:.3f}",
+                    "-i", media_path,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                    "-c:a", "aac", "-b:a", "192k",
+                    clip_path
+                ]
+                subprocess.run(slice_cmd_fallback, check=True)
         c.clip_path = clip_path
 
     manifest_path = os.path.join(candidates_dir, "candidates_manifest.json")

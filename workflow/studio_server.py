@@ -146,7 +146,19 @@ def load_project_manifest(project_id: str) -> Dict[str, Any]:
     if not os.path.isfile(manifest_path):
         raise HTTPException(status_code=404, detail=f"Manifest not found for project '{pid}'")
     with open(manifest_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    if "preEffect" not in data:
+        data["preEffect"] = {
+            "enabled": False,
+            "preset": "none",
+            "durationSec": 1.5,
+            "sourceOffsetSec": 0,
+            "zoomFrom": 1.05,
+            "zoomTo": 1.24,
+            "hookText": "",
+            "sfx": ""
+        }
+    return data
 
 def save_project_manifest(project_id: str, manifest_data: Dict[str, Any]):
     pid = clean_project_id(project_id)
@@ -787,8 +799,12 @@ def _run_analyze_task(job: JobState, input_url: str, streamer: str, preset: str,
         for line in proc.stdout:
             clean_l = line.strip()
             # Map stdout keywords to stages
-            if "Transcribing" in clean_l or "whisper" in clean_l.lower():
-                job.emit({"stage": "transcribe", "progress": 0.25, "log": clean_l})
+            if "audio_first" in clean_l.lower() or "bestaudio" in clean_l.lower():
+                job.emit({"stage": "ingest", "progress": 0.10, "log": clean_l})
+            elif "downloading section" in clean_l.lower() or "trimming slice" in clean_l.lower():
+                job.emit({"stage": "ingest", "progress": 0.20, "log": clean_l})
+            elif "Transcribing" in clean_l or "whisper" in clean_l.lower():
+                job.emit({"stage": "transcribe", "progress": 0.35, "log": clean_l})
             elif "Gemini" in clean_l or "AI Director" in clean_l or "SFX" in clean_l:
                 job.emit({"stage": "direct", "progress": 0.40, "log": clean_l})
             elif "Dead-air" in clean_l or "trimming" in clean_l.lower() or "cutting" in clean_l.lower():

@@ -350,7 +350,8 @@ def build_clip_manifest(
     hook_card: Optional[Dict[str, Any]] = None,
     backdrop: Optional[Dict[str, Any]] = None,
     layout_preset: Optional[str] = None,
-    text_style: Optional[Dict[str, Any]] = None
+    text_style: Optional[Dict[str, Any]] = None,
+    pre_effect: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -701,6 +702,21 @@ def build_clip_manifest(
         "effect": "normal"
     }
 
+    # Pre-Effect resolution (Cold Open engine)
+    default_pre_effect = {
+        "enabled": False,
+        "preset": "none",
+        "durationSec": 1.5,
+        "sourceOffsetSec": 0,
+        "zoomFrom": 1.05,
+        "zoomTo": 1.24,
+        "hookText": "",
+        "sfx": ""
+    }
+    eff_pre_effect = dict(default_pre_effect)
+    if pre_effect and isinstance(pre_effect, dict):
+        eff_pre_effect.update(pre_effect)
+
     manifest = {
         "videoSrc": f"job/{target_video_name}",
         "topVideoSrc": top_video_src,
@@ -718,6 +734,7 @@ def build_clip_manifest(
         "layoutRanges": layout_ranges,
         "layoutPreset": eff_layout_preset,
         "textStyle": eff_text_style,
+        "preEffect": eff_pre_effect,
         "styleConfig": style_config or {},
         "climaxFreeze": climax_freeze,
         "bgmSrc": rel_bgm_src,

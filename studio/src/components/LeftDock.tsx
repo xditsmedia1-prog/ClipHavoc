@@ -1,5 +1,5 @@
 import React from 'react';
-import { TextStyle, HookCard } from '../types';
+import { TextStyle, HookCard, PreEffect } from '../types';
 import { LayoutPresetId, LAYOUT_PRESETS } from '@remotion-src/presets/layoutPresets';
 import {
   LayoutGrid,
@@ -9,6 +9,7 @@ import {
   Box,
   Layers,
   ShieldCheck,
+  Timer,
 } from 'lucide-react';
 
 interface LeftDockProps {
@@ -18,6 +19,10 @@ interface LeftDockProps {
   onUpdateTextStyle: (update: Partial<TextStyle>) => void;
   hookCard?: HookCard | null;
   onUpdateHookCard?: (hookCard: HookCard) => void;
+  preEffect?: PreEffect | null;
+  onUpdatePreEffect?: (update: Partial<PreEffect>) => void;
+  currentPlaybackTime?: number;
+  clipHookText?: string;
 }
 
 const BASE_COLOR_SWATCHES = [
@@ -100,10 +105,25 @@ export const LeftDock: React.FC<LeftDockProps> = React.memo(({
   onUpdateTextStyle,
   hookCard,
   onUpdateHookCard,
+  preEffect,
+  onUpdatePreEffect,
+  currentPlaybackTime = 0,
+  clipHookText = '',
 }) => {
   const currentBaseColor = (textStyle?.baseColor || '#FFFFFF').toUpperCase();
   const currentHighlightColor = (textStyle?.highlightColor || '#FFD400').toUpperCase();
   const currentEffect = textStyle?.effect || 'normal';
+
+  const effectivePreEffect: PreEffect = {
+    enabled: preEffect?.enabled ?? false,
+    preset: preEffect?.preset ?? 'none',
+    durationSec: preEffect?.durationSec ?? 1.5,
+    sourceOffsetSec: preEffect?.sourceOffsetSec ?? 0,
+    zoomFrom: preEffect?.zoomFrom ?? 1.05,
+    zoomTo: preEffect?.zoomTo ?? 1.24,
+    hookText: preEffect?.hookText ?? '',
+    sfx: preEffect?.sfx ?? '',
+  };
 
   return (
     <aside className="w-80 h-full bg-[#111113] border-r border-[rgba(255,255,255,0.08)] flex flex-col shrink-0 select-none overflow-hidden">
@@ -390,6 +410,125 @@ export const LeftDock: React.FC<LeftDockProps> = React.memo(({
                     {opt.name}
                   </button>
                 ))}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* ================= 4. PRE-EFFECT (COLD OPEN) ================= */}
+        <section className="space-y-2.5 pt-3 border-t border-[rgba(255,255,255,0.08)]">
+          <div className="flex items-center justify-between">
+            <div className="space-y-0.5">
+              <div className="text-xs font-semibold text-[#F4F4F5] flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-[#F59E0B]" />
+                <span>Pre-Effect (Cold Open)</span>
+              </div>
+              <div className="text-[10px] text-[#8E8E93]">Intro hook freeze & zoom teaser</div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdatePreEffect?.({
+                  enabled: !effectivePreEffect.enabled,
+                  preset: effectivePreEffect.preset === 'none' ? 'bw_zoom_freeze' : effectivePreEffect.preset,
+                })
+              }
+              className={`w-10 h-5 rounded-full transition-colors relative flex items-center px-0.5 ${
+                effectivePreEffect.enabled ? 'bg-[#F59E0B]' : 'bg-[#27272A]'
+              }`}
+              title="Toggle Pre-Effect"
+            >
+              <div
+                className={`w-4 h-4 rounded-full bg-[#FFFFFF] shadow-sm transition-transform ${
+                  effectivePreEffect.enabled ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          {effectivePreEffect.enabled && (
+            <div className="space-y-2.5 pt-1">
+              {/* Preset dropdown */}
+              <div className="space-y-1">
+                <label className="text-[10px] font-mono text-[#8E8E93] uppercase">Preset</label>
+                <select
+                  value={effectivePreEffect.preset || 'none'}
+                  onChange={(e) =>
+                    onUpdatePreEffect?.({
+                      preset: e.target.value,
+                    })
+                  }
+                  className="w-full bg-[#18181B] text-xs text-[#F4F4F5] px-2.5 py-1.5 rounded border border-[rgba(255,255,255,0.08)] focus:border-[#F59E0B] outline-none cursor-pointer"
+                >
+                  <option value="none">None</option>
+                  <option value="bw_zoom_freeze">B&W Zoom Freeze</option>
+                </select>
+              </div>
+
+              {/* Duration slider (0.5s to 3.0s, step 0.1s) */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8E93]">
+                  <span className="uppercase">Duration</span>
+                  <span className="text-[#F4F4F5]">{(effectivePreEffect.durationSec ?? 1.5).toFixed(1)}s</span>
+                </div>
+                <input
+                  type="range"
+                  min="0.5"
+                  max="3.0"
+                  step="0.1"
+                  value={effectivePreEffect.durationSec ?? 1.5}
+                  onChange={(e) =>
+                    onUpdatePreEffect?.({
+                      durationSec: parseFloat(e.target.value),
+                    })
+                  }
+                  className="w-full accent-[#F59E0B] bg-[#27272A] h-1.5 rounded-lg cursor-pointer"
+                />
+                <div className="flex justify-between text-[9px] font-mono text-[#71717A]">
+                  <span>0.5s</span>
+                  <span>1.5s</span>
+                  <span>3.0s</span>
+                </div>
+              </div>
+
+              {/* Use Playhead Frame button */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8E93]">
+                  <span className="uppercase">Freeze Frame Offset</span>
+                  <span className="text-[#F4F4F5]">{(effectivePreEffect.sourceOffsetSec ?? 0).toFixed(2)}s</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const timeToUse = currentPlaybackTime !== undefined ? currentPlaybackTime : 0;
+                    onUpdatePreEffect?.({
+                      sourceOffsetSec: Math.round(timeToUse * 100) / 100,
+                    });
+                  }}
+                  className="w-full py-1.5 px-2 bg-[#1F1F23] hover:bg-[#2A2A2E] text-xs font-semibold text-[#F4F4F5] border border-[rgba(255,255,255,0.1)] rounded flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Timer className="w-3.5 h-3.5 text-[#F59E0B]" />
+                  <span>Use Playhead Frame ({(currentPlaybackTime || 0).toFixed(2)}s)</span>
+                </button>
+              </div>
+
+              {/* Optional Hook Text override input */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8E93]">
+                  <span className="uppercase">Hook Text Override</span>
+                  <span className="text-[9px] text-[#71717A] lowercase">optional</span>
+                </div>
+                <input
+                  type="text"
+                  value={effectivePreEffect.hookText ?? ''}
+                  onChange={(e) =>
+                    onUpdatePreEffect?.({
+                      hookText: e.target.value,
+                    })
+                  }
+                  placeholder={clipHookText || 'Defaults to clip hook text...'}
+                  className="w-full bg-[#18181B] text-xs text-[#F4F4F5] px-2.5 py-1.5 rounded border border-[rgba(255,255,255,0.08)] focus:border-[#F59E0B] outline-none"
+                />
               </div>
             </div>
           )}

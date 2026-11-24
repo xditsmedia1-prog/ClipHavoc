@@ -1,4 +1,4 @@
-import { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop, TextStyle } from '@remotion-src/types';
+import { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop, TextStyle, PreEffect } from '@remotion-src/types';
 import { LayoutPresetId, LayoutPreset } from '@remotion-src/presets/layoutPresets';
 
 export interface ProjectSummary {
@@ -52,4 +52,4 @@ export interface JobEvent {
   sheet_url?: string | null;
 }
 
-export type { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop, TextStyle, LayoutPresetId, LayoutPreset };
+export type { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop, TextStyle, PreEffect, LayoutPresetId, LayoutPreset };

@@ -52,6 +52,8 @@ from workflow.media_utils import (
     devanagari_to_hinglish,
     register_nvidia_dlls,
     capture_youtube_stream,
+    download_youtube_audio,
+    download_youtube_video_slice,
     is_youtube_url
 )
 from workflow.gemini_director import (
@@ -852,15 +854,39 @@ def render_viral_short(
 
     is_hindi_mode = (spoken_language == "hi" or region == "in")
 
-    # Ingest YouTube stream if input is a live stream or VOD URL
+    # Audio-first stream ingestion for YouTube URLs
     if is_youtube_url(input_media):
+        youtube_source_url = input_media
         candidates_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), "..", "candidates")
-        captured_file, _ = capture_youtube_stream(
-            url=input_media,
-            output_dir=os.path.abspath(candidates_dir),
-            capture_seconds=int(duration_sec or 180)
+        os.makedirs(candidates_dir, exist_ok=True)
+        print(f"\n[pipeline:audio_first] Ingesting YouTube URL via Audio-First path: {youtube_source_url}")
+
+        # a) Download audio-only first via yt-dlp -f bestaudio
+        audio_file = download_youtube_audio(
+            url=youtube_source_url,
+            output_dir=os.path.abspath(candidates_dir)
+        )
+
+        audio_info = probe_media(audio_file)
+        audio_dur = audio_info["duration"]
+
+        clip_target_dur = float(duration_sec if duration_sec and duration_sec > 0 else min(35.0, audio_dur - start_sec))
+        slice_start = float(start_sec or 0.0)
+        slice_end = min(audio_dur, slice_start + clip_target_dur)
+
+        # b) Download ONLY the winning video slice padded +/-2.5s, then trim cleanly with FFmpeg
+        clean_stem = re.sub(r'[^a-zA-Z0-9_\-]', '_', os.path.splitext(os.path.basename(output_path))[0])
+        slice_out_path = os.path.join(candidates_dir, f"{clean_stem}_slice.mp4")
+
+        captured_file = download_youtube_video_slice(
+            url=youtube_source_url,
+            start_sec=slice_start,
+            end_sec=slice_end,
+            output_path=slice_out_path
         )
         input_media = captured_file
+        start_sec = 0.0
+        duration_sec = slice_end - slice_start
 
     # 1. Probe Input Media
     media_info = probe_media(input_media)

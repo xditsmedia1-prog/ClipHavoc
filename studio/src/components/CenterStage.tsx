@@ -40,7 +40,11 @@ export const CenterStage: React.FC<CenterStageProps> = React.memo(({
 
   const fps = manifest.fps || 60;
   const durSec = manifest.durationSec || 30;
-  const totalFrames = Math.max(60, Math.round(durSec * fps));
+  const preEffectFrames =
+    manifest.preEffect?.enabled && manifest.preEffect?.preset && manifest.preEffect.preset !== 'none'
+      ? Math.round((manifest.preEffect.durationSec ?? 1.5) * fps)
+      : 0;
+  const totalFrames = Math.max(60, Math.round(durSec * fps) + preEffectFrames);
 
   // Sync external currentFrame when scrubbing
   useEffect(() => {

@@ -351,7 +351,10 @@ def build_clip_manifest(
     backdrop: Optional[Dict[str, Any]] = None,
     layout_preset: Optional[str] = None,
     text_style: Optional[Dict[str, Any]] = None,
-    pre_effect: Optional[Dict[str, Any]] = None
+    pre_effect: Optional[Dict[str, Any]] = None,
+    mode: Optional[str] = "stream_clip",
+    story_beats: Optional[List[Dict[str, Any]]] = None,
+    comparison: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -717,6 +720,47 @@ def build_clip_manifest(
     if pre_effect and isinstance(pre_effect, dict):
         eff_pre_effect.update(pre_effect)
 
+    # Asset sync & duration calculation for story_beats (faceless_guide)
+    processed_story_beats = None
+    if story_beats:
+        processed_story_beats = []
+        for b_idx, b in enumerate(story_beats):
+            beat_item = dict(b)
+            tts_f = beat_item.get("ttsAudio")
+            if tts_f and os.path.isfile(tts_f):
+                dest_tts_name = f"{clean_stem}_beat_{b_idx}.wav"
+                dest_tts = os.path.join(REMOTION_JOB_DIR, dest_tts_name)
+                shutil.copy2(tts_f, dest_tts)
+                beat_item["ttsAudio"] = f"job/{dest_tts_name}"
+            beat_v = beat_item.get("sourceSrc")
+            if beat_v and os.path.isfile(beat_v):
+                dest_bv_name = f"{clean_stem}_beat_{b_idx}.mp4"
+                dest_bv = os.path.join(REMOTION_JOB_DIR, dest_bv_name)
+                shutil.copy2(beat_v, dest_bv)
+                beat_item["sourceSrc"] = f"job/{dest_bv_name}"
+            processed_story_beats.append(beat_item)
+
+        if mode == "faceless_guide":
+            dur = sum(float(b.get("ttsDurationSec", 0.0)) for b in processed_story_beats)
+
+    # Asset sync for comparison mode (comparison_split)
+    processed_comparison = None
+    if comparison:
+        processed_comparison = dict(comparison)
+        top_s = processed_comparison.get("topSrc")
+        if top_s and os.path.isfile(top_s):
+            dest_t_name = f"{clean_stem}_comp_top.mp4"
+            dest_t = os.path.join(REMOTION_JOB_DIR, dest_t_name)
+            shutil.copy2(top_s, dest_t)
+            processed_comparison["topSrc"] = f"job/{dest_t_name}"
+
+        bottom_s = processed_comparison.get("bottomSrc")
+        if bottom_s and os.path.isfile(bottom_s):
+            dest_b_name = f"{clean_stem}_comp_bottom.mp4"
+            dest_b = os.path.join(REMOTION_JOB_DIR, dest_b_name)
+            shutil.copy2(bottom_s, dest_b)
+            processed_comparison["bottomSrc"] = f"job/{dest_b_name}"
+
     manifest = {
         "videoSrc": f"job/{target_video_name}",
         "topVideoSrc": top_video_src,
@@ -735,6 +779,9 @@ def build_clip_manifest(
         "layoutPreset": eff_layout_preset,
         "textStyle": eff_text_style,
         "preEffect": eff_pre_effect,
+        "mode": mode or "stream_clip",
+        "storyBeats": processed_story_beats,
+        "comparison": processed_comparison,
         "styleConfig": style_config or {},
         "climaxFreeze": climax_freeze,
         "bgmSrc": rel_bgm_src,

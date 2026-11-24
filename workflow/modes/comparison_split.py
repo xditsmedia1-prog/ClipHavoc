@@ -1,0 +1,158 @@
+"""
+Comparison Split Runner (mode="comparison_split").
+Accepts two sources/timestamp ranges (Clip A top, Clip B bottom) with topLabel/bottomLabel.
+Outputs a locked split_50_50 manifest with optional A/B game audio routing.
+"""
+
+import os
+import subprocess
+from typing import Any, Dict, List, Optional
+
+from workflow.media_utils import (
+    FFMPEG_BIN,
+    download_youtube_video_slice,
+    is_youtube_url,
+)
+from workflow.remotion_bridge import (
+    build_clip_manifest,
+    render_with_remotion,
+)
+
+
+def _slice_source(
+    src: str,
+    start_sec: float,
+    end_sec: float,
+    out_path: str,
+) -> str:
+    """Slice a segment from YouTube or local media file."""
+    if is_youtube_url(src):
+        return download_youtube_video_slice(src, start_sec, end_sec, out_path)
+
+    dur = end_sec - start_sec
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-ss",
+        str(start_sec),
+        "-i",
+        src,
+        "-t",
+        str(dur),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-avoid_negative_ts",
+        "make_zero",
+        out_path,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return out_path
+
+
+def run_comparison_split(
+    source_a: str,
+    source_b: Optional[str] = None,
+    top_label: str = "BEFORE",
+    bottom_label: str = "AFTER",
+    output_dir: str = "output/comparison",
+    start_a: float = 0.0,
+    end_a: Optional[float] = None,
+    start_b: float = 0.0,
+    end_b: Optional[float] = None,
+    duration_sec: float = 15.0,
+    audio_source: str = "both",
+    preset: str = "split_50_50",
+    pre_effect: str = "none",
+    render: bool = False,
+    game_badge: str = "COMPARISON",
+    watermark: str = "CLIPHAVOC",
+    hook_text: Optional[str] = None,
+    words_to_avoid: Optional[List[str]] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Execute locked 50/50 comparison split pipeline."""
+    os.makedirs(output_dir, exist_ok=True)
+    actual_source_b = source_b if (source_b and source_b.strip()) else source_a
+
+    # Resolve durations
+    eff_end_a = end_a if (end_a is not None and end_a > start_a) else (start_a + duration_sec)
+    eff_end_b = end_b if (end_b is not None and end_b > start_b) else (start_b + duration_sec)
+    actual_dur = max(eff_end_a - start_a, eff_end_b - start_b)
+
+    # 1. Slice Clip A (Top)
+    clip_a_path = os.path.join(output_dir, "clip_a_top.mp4")
+    print(f"[comparison_split] Slicing Top Clip A ({start_a:.1f}s - {eff_end_a:.1f}s)...")
+    _slice_source(source_a, start_a, eff_end_a, clip_a_path)
+
+    # 2. Slice Clip B (Bottom)
+    clip_b_path = os.path.join(output_dir, "clip_b_bottom.mp4")
+    print(f"[comparison_split] Slicing Bottom Clip B ({start_b:.1f}s - {eff_end_b:.1f}s)...")
+    _slice_source(actual_source_b, start_b, eff_end_b, clip_b_path)
+
+    # 3. Configure Comparison Object
+    valid_audio_sources = {"top", "bottom", "both", "tts"}
+    eff_audio_source = audio_source.lower() if audio_source.lower() in valid_audio_sources else "both"
+
+    comparison_config = {
+        "topLabel": top_label,
+        "bottomLabel": bottom_label,
+        "topSrc": clip_a_path,
+        "bottomSrc": clip_b_path,
+        "audioSource": eff_audio_source,
+    }
+
+    # 4. Configure Pre-Effect
+    has_pe = pre_effect.strip().lower() not in ("", "none", "false")
+    effective_hook = hook_text or f"{top_label} VS {bottom_label}"
+    pre_effect_dict = {
+        "enabled": has_pe,
+        "preset": pre_effect if has_pe else "none",
+        "durationSec": 1.5,
+        "sourceOffsetSec": 0.0,
+        "zoomFrom": 1.05,
+        "zoomTo": 1.24,
+        "hookText": effective_hook,
+        "sfx": "",
+    }
+
+    # 5. Build Remotion Manifest
+    manifest_path = os.path.join(output_dir, "clip.manifest.json")
+    manifest = build_clip_manifest(
+        source_clip_path=clip_a_path,
+        top_video_src=clip_a_path,
+        bottom_video_src=clip_b_path,
+        raw_words=[],
+        output_manifest_path=manifest_path,
+        game_badge=game_badge,
+        watermark=watermark,
+        layout_preset=preset,  # locked to split_50_50
+        pre_effect=pre_effect_dict,
+        mode="comparison_split",
+        comparison=comparison_config,
+    )
+    print(f"[comparison_split] Manifest written: {manifest_path}")
+
+    # 6. Headless Render if requested
+    rendered_mp4: Optional[str] = None
+    if render:
+        rendered_mp4 = os.path.join(output_dir, "rendered_short.mp4")
+        print(f"[comparison_split] Triggering headless Remotion render: {rendered_mp4}...")
+        render_with_remotion(manifest_path, rendered_mp4)
+        print(f"[comparison_split] Render complete: {rendered_mp4}")
+
+    return {
+        "mode": "comparison_split",
+        "manifest_path": manifest_path,
+        "manifest": manifest,
+        "clip_a_path": clip_a_path,
+        "clip_b_path": clip_b_path,
+        "rendered_mp4": rendered_mp4,
+        "duration_sec": actual_dur,
+        "comparison": comparison_config,
+    }

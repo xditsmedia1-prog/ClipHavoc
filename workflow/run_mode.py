@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""
+ClipHavoc Segregated 4-Mode CLI Runner.
+
+CLI entrypoint for executing all Phase 3 short-form production pipelines:
+  1. stream_clip: Audio-first fast ingest + loudness energy spikes + Remotion split layout.
+  2. npc_chaos: Funny NPC dialogue, arguments, and fights; 100% in-game live audio + captions.
+  3. faceless_guide: 4-beat LLM-scripted guide, TTS voiceover per beat, full_game HD gameplay.
+  4. comparison_split: 50/50 locked split comparison with A/B labels and audio routing.
+
+Usage:
+  py workflow/run_mode.py --mode stream_clip -i <URL_or_path> [--render]
+  py workflow/run_mode.py --mode npc_chaos -i <URL_or_path> [--render]
+  py workflow/run_mode.py --mode faceless_guide -i <URL_or_path> --topic "secret weapon" [--render]
+  py workflow/run_mode.py --mode comparison_split -i <URL_A> --clip-b <URL_B> --label-a "RTX OFF" --label-b "RTX ON" [--render]
+"""
+
+import argparse
+import json
+import os
+import sys
+from typing import List, Optional
+
+# Ensure repository root is on PYTHONPATH
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from workflow.modes.stream_clip import run_stream_clip
+from workflow.modes.npc_chaos import run_npc_chaos
+from workflow.modes.faceless_guide import run_faceless_guide
+from workflow.modes.comparison_split import run_comparison_split
+
+
+def parse_words_to_avoid(raw: Optional[str]) -> Optional[List[str]]:
+    """Parse comma-separated or space-separated words to avoid."""
+    if not raw:
+        return None
+    # Support comma, semicolon, or whitespace separation
+    cleaned = raw.replace(";", ",").replace("\n", ",")
+    words = [w.strip() for w in cleaned.split(",") if w.strip()]
+    return words if words else None
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the clean CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="run_mode.py",
+        description="ClipHavoc Segregated 4-Mode Pipeline CLI Runner (Phase 3 Clean-Room Core).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+    parser.add_argument(
+        "--mode",
+        choices=["stream_clip", "npc_chaos", "faceless_guide", "comparison_split"],
+        required=True,
+        help="Target short-form production format mode.",
+    )
+
+    parser.add_argument(
+        "-i",
+        "--input",
+        dest="input_source",
+        required=True,
+        help="Primary input source (YouTube URL or local video/audio filepath).",
+    )
+
+    parser.add_argument(
+        "--clip-b",
+        dest="clip_b",
+        default=None,
+        help="Secondary input source for comparison_split mode (Clip B bottom).",
+    )
+
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        dest="output_dir",
+        default=None,
+        help="Target output directory (defaults to output/<mode>).",
+    )
+
+    parser.add_argument(
+        "--preset",
+        dest="preset",
+        default=None,
+        help="Framing layout preset (split_50_50, full_game, split_30_70, blurred_pillarbox).",
+    )
+
+    parser.add_argument(
+        "--pre-effect",
+        dest="pre_effect",
+        default=None,
+        help="Pre-Effect cold open preset (none, bw_zoom_freeze).",
+    )
+
+    parser.add_argument(
+        "--words-to-avoid",
+        dest="words_to_avoid",
+        default=None,
+        help="Prohibited keywords/phrases to filter from candidate clips (comma-separated).",
+    )
+
+    parser.add_argument(
+        "--start",
+        dest="start",
+        type=float,
+        default=None,
+        help="Explicit start timestamp (seconds) for Clip A.",
+    )
+
+    parser.add_argument(
+        "--end",
+        dest="end",
+        type=float,
+        default=None,
+        help="Explicit end timestamp (seconds) for Clip A.",
+    )
+
+    parser.add_argument(
+        "--start-b",
+        dest="start_b",
+        type=float,
+        default=0.0,
+        help="Explicit start timestamp (seconds) for Clip B in comparison_split.",
+    )
+
+    parser.add_argument(
+        "--end-b",
+        dest="end_b",
+        type=float,
+        default=None,
+        help="Explicit end timestamp (seconds) for Clip B in comparison_split.",
+    )
+
+    parser.add_argument(
+        "--label-a",
+        dest="label_a",
+        default="BEFORE",
+        help="Top pane badge label for comparison_split (default: 'BEFORE').",
+    )
+
+    parser.add_argument(
+        "--label-b",
+        dest="label_b",
+        default="AFTER",
+        help="Bottom pane badge label for comparison_split (default: 'AFTER').",
+    )
+
+    parser.add_argument(
+        "--audio-source",
+        dest="audio_source",
+        choices=["top", "bottom", "both", "tts"],
+        default="both",
+        help="Audio routing for comparison_split mode (default: 'both').",
+    )
+
+    parser.add_argument(
+        "--topic",
+        dest="topic",
+        default=None,
+        help="Topic / goal theme for faceless_guide script generation.",
+    )
+
+    parser.add_argument(
+        "--dry-run-tts",
+        dest="dry_run_tts",
+        action="store_true",
+        help="Generate synthetic dry-run voiceover without requiring Kokoro server.",
+    )
+
+    parser.add_argument(
+        "--hook-text",
+        dest="hook_text",
+        default=None,
+        help="Optional hook text override for hook cards and pre-effects.",
+    )
+
+    parser.add_argument(
+        "--game-badge",
+        dest="game_badge",
+        default="GTA 6",
+        help="Branding game badge (default: 'GTA 6').",
+    )
+
+    parser.add_argument(
+        "--watermark",
+        dest="watermark",
+        default="CLIPHAVOC",
+        help="Watermark branding text (default: 'CLIPHAVOC').",
+    )
+
+    parser.add_argument(
+        "--render",
+        action="store_true",
+        help="Trigger headless Remotion MP4 export after writing manifest.",
+    )
+
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    mode = args.mode
+    out_dir = args.output_dir or os.path.join("output", mode)
+    words_to_avoid = parse_words_to_avoid(args.words_to_avoid)
+
+    print("=" * 64)
+    print(f" ClipHavoc CLI Runner: Mode = {mode.upper()}")
+    print(f" Input: {args.input_source}")
+    print(f" Output directory: {out_dir}")
+    if words_to_avoid:
+        print(f" Words to avoid: {', '.join(words_to_avoid)}")
+    print("=" * 64)
+
+    try:
+        if mode == "stream_clip":
+            preset = args.preset or "split_50_50"
+            pre_effect = args.pre_effect or "none"
+            result = run_stream_clip(
+                url_or_path=args.input_source,
+                output_dir=out_dir,
+                words_to_avoid=words_to_avoid,
+                preset=preset,
+                pre_effect=pre_effect,
+                start=args.start,
+                end=args.end,
+                render=args.render,
+                game_badge=args.game_badge,
+                watermark=args.watermark,
+                hook_text=args.hook_text,
+            )
+
+        elif mode == "npc_chaos":
+            preset = args.preset or "full_game"
+            pre_effect = args.pre_effect or "bw_zoom_freeze"
+            result = run_npc_chaos(
+                url_or_path=args.input_source,
+                output_dir=out_dir,
+                words_to_avoid=words_to_avoid,
+                preset=preset,
+                pre_effect=pre_effect,
+                start=args.start,
+                end=args.end,
+                render=args.render,
+                game_badge=args.game_badge or "GTA 6 NPC",
+                watermark=args.watermark,
+                hook_text=args.hook_text,
+            )
+
+        elif mode == "faceless_guide":
+            preset = args.preset or "full_game"
+            pre_effect = args.pre_effect or "none"
+            result = run_faceless_guide(
+                url_or_path=args.input_source,
+                output_dir=out_dir,
+                topic=args.topic,
+                words_to_avoid=words_to_avoid,
+                preset=preset,
+                pre_effect=pre_effect,
+                render=args.render,
+                dry_run_tts=args.dry_run_tts,
+                game_badge=args.game_badge or "GTA 6 GUIDE",
+                watermark=args.watermark,
+            )
+
+        elif mode == "comparison_split":
+            preset = args.preset or "split_50_50"
+            pre_effect = args.pre_effect or "none"
+            result = run_comparison_split(
+                source_a=args.input_source,
+                source_b=args.clip_b,
+                top_label=args.label_a,
+                bottom_label=args.label_b,
+                output_dir=out_dir,
+                start_a=args.start or 0.0,
+                end_a=args.end,
+                start_b=args.start_b,
+                end_b=args.end_b,
+                duration_sec=15.0,
+                audio_source=args.audio_source,
+                preset=preset,
+                pre_effect=pre_effect,
+                render=args.render,
+                game_badge=args.game_badge or "COMPARISON",
+                watermark=args.watermark,
+                hook_text=args.hook_text,
+                words_to_avoid=words_to_avoid,
+            )
+
+        else:
+            print(f"[ERROR] Unknown mode: {mode}", file=sys.stderr)
+            return 1
+
+        print("\n" + "=" * 64)
+        print(" RUN COMPLETED SUCCESSFULLY")
+        print(f" Manifest: {result.get('manifest_path')}")
+        if result.get("rendered_mp4"):
+            print(f" Rendered Video: {result.get('rendered_mp4')}")
+        print("=" * 64)
+        return 0
+
+    except Exception as exc:
+        print(f"\n[ERROR] Mode execution failed: {exc}", file=sys.stderr)
+        import traceback
+        traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

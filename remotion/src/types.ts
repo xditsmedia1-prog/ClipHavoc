@@ -101,6 +101,39 @@ export const PreEffectSchema = z.object({
   sfx: z.string().default(''),
 });
 
+export const ModeSchema = z.enum([
+  'stream_clip',
+  'npc_chaos',
+  'faceless_guide',
+  'comparison_split',
+]);
+
+export const StoryBeatWordSchema = z.object({
+  word: z.string(),
+  start: z.number(),
+  end: z.number(),
+});
+
+export const StoryBeatSchema = z.object({
+  id: z.string(),
+  role: z.string(),
+  line: z.string(),
+  ttsAudio: z.string().optional(),
+  ttsDurationSec: z.number().default(2.0),
+  sourceSrc: z.string().optional(),
+  sourceStart: z.number().default(0),
+  sourceEnd: z.number().default(0),
+  words: z.array(StoryBeatWordSchema).optional(),
+});
+
+export const ComparisonConfigSchema = z.object({
+  topLabel: z.string().default('CLIP A'),
+  bottomLabel: z.string().default('CLIP B'),
+  topSrc: z.string(),
+  bottomSrc: z.string(),
+  audioSource: z.enum(['top', 'bottom', 'both', 'tts']).default('top'),
+});
+
 export const TextStyleSchema = z.object({
   baseColor: z.string().default('#FFFFFF'),
   highlightColor: z.string().default('#FFD400'),
@@ -178,11 +211,18 @@ export const ClipManifestSchema = z.object({
     hookText: '',
     sfx: '',
   }),
+  mode: ModeSchema.optional().default('stream_clip'),
+  storyBeats: z.array(StoryBeatSchema).optional(),
+  comparison: ComparisonConfigSchema.optional().nullable(),
 });
 
 export type ClipManifest = z.infer<typeof ClipManifestSchema>;
 export type TextStyle = z.infer<typeof TextStyleSchema>;
 export type PreEffect = z.infer<typeof PreEffectSchema>;
+export type Mode = z.infer<typeof ModeSchema>;
+export type StoryBeat = z.infer<typeof StoryBeatSchema>;
+export type StoryBeatWord = z.infer<typeof StoryBeatWordSchema>;
+export type ComparisonConfig = z.infer<typeof ComparisonConfigSchema>;
 export type Word = z.infer<typeof WordSchema>;
 export type Impact = z.infer<typeof ImpactSchema>;
 export type SfxCue = z.infer<typeof SfxCueSchema>;

@@ -48,6 +48,7 @@ const defaultManifest: ClipManifest = {
     hookText: '',
     sfx: '',
   },
+  mode: 'stream_clip',
 };
 
 export const Root: React.FC = () => {
@@ -64,7 +65,13 @@ export const Root: React.FC = () => {
         defaultProps={defaultManifest}
         calculateMetadata={async ({ props }) => {
           const m = props as Partial<ClipManifest>;
-          const durSec = m?.durationSec ?? 30;
+          let durSec = m?.durationSec ?? 30;
+          if (m?.mode === 'faceless_guide' && m?.storyBeats && m.storyBeats.length > 0) {
+            const beatsDur = m.storyBeats.reduce((acc, b) => acc + (b.ttsDurationSec || 0), 0);
+            if (beatsDur > 0) {
+              durSec = beatsDur;
+            }
+          }
           const fpsVal = m?.fps ?? 60;
           let totalFrames = Math.max(60, Math.round(durSec * fpsVal));
           if (m?.preEffect?.enabled && m?.preEffect?.preset && m?.preEffect.preset !== 'none') {

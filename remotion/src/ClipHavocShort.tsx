@@ -11,7 +11,7 @@ import {
   Series,
 } from 'remotion';
 import { Video, Audio } from '@remotion/media';
-import { ClipManifest, StyleConfig, TextStyle, PreEffect } from './types';
+import { ClipManifest, StyleConfig, TextStyle, PreEffect, Word, StoryBeat, ComparisonConfig } from './types';
 import { getLayoutPreset } from './presets/layoutPresets';
 import { loadFonts } from './fonts';
 import { SAFE, PANE_W, PANE_H } from './theme';
@@ -27,6 +27,104 @@ export interface ClipHavocShortProps extends ClipManifest {
   startFrameOffset?: number;
 }
 
+interface FacelessGuideBeatProps {
+  beat: StoryBeat;
+  fps: number;
+  defaultVideoSrc: string;
+  captionAnchor: { topPx: number; maxWidthPx: number };
+  textStyle: TextStyle;
+  styleConfig?: StyleConfig;
+  fontFamily: string;
+}
+
+const FacelessGuideBeat: React.FC<FacelessGuideBeatProps> = ({
+  beat,
+  fps,
+  defaultVideoSrc,
+  captionAnchor,
+  textStyle,
+  styleConfig,
+  fontFamily,
+}) => {
+  const frame = useCurrentFrame();
+  const currentTime = frame / fps;
+  const CaptionComponent = getCaptionComponent(styleConfig?.caption_style || styleConfig?.name);
+
+  const videoSrc = beat.sourceSrc && beat.sourceSrc.trim() ? beat.sourceSrc : defaultVideoSrc;
+  const trimStart = Math.max(0, Math.round((beat.sourceStart || 0) * fps));
+
+  const words: Word[] = (beat.words && beat.words.length > 0)
+    ? beat.words.map((w: any) => ({
+        text: w.text || w.word || '',
+        start: Number(w.start) || 0,
+        end: Number(w.end) || 0,
+        style: (w.style || 'normal') as 'normal' | 'scream' | 'profanity',
+      }))
+    : beat.line
+    ? beat.line.split(/\s+/).map((word, idx, arr) => {
+        const beatDur = beat.ttsDurationSec || 1.0;
+        const wordDur = beatDur / Math.max(1, arr.length);
+        return {
+          text: word,
+          start: idx * wordDur,
+          end: (idx + 1) * wordDur,
+          style: 'normal' as const,
+        };
+      })
+    : [];
+
+  return (
+    <div style={{ position: 'absolute', top: 0, left: 0, width: 1080, height: 1920, overflow: 'hidden' }}>
+      {/* Ducked gameplay video (volume 0.18) */}
+      <OffthreadVideo
+        src={staticFile(videoSrc)}
+        volume={0.18}
+        trimBefore={trimStart}
+        style={{
+          width: 1080,
+          height: 1920,
+          objectFit: 'cover',
+        }}
+      />
+
+      {/* TTS Narration Audio */}
+      {beat.ttsAudio && beat.ttsAudio.trim() ? (
+        <Audio src={staticFile(beat.ttsAudio)} volume={1.0} />
+      ) : null}
+
+      {/* Beat Captions */}
+      {words.length > 0 ? (
+        <div
+          style={{
+            position: 'absolute',
+            left: 540,
+            top: captionAnchor.topPx,
+            transform: 'translate(-50%, -50%)',
+            width: '100%',
+            maxWidth: captionAnchor.maxWidthPx,
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            zIndex: 25,
+            pointerEvents: 'none',
+            boxSizing: 'border-box',
+          }}
+        >
+          <CaptionComponent
+            words={words}
+            currentTime={currentTime}
+            fps={fps}
+            maxWidth={captionAnchor.maxWidthPx}
+            textStyle={textStyle}
+            styleConfig={styleConfig}
+            alphaSlotReveal={styleConfig?.typography?.alphaSlotReveal ?? false}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
 const MainClipContent: React.FC<ClipHavocShortProps> = ({
   videoSrc = 'job/source_clip.mp4',
   topVideoSrc = '',
@@ -35,6 +133,9 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
   fps = 60,
   gameBadge = 'GTA 6',
   watermark = 'CLIPHAVOC',
+  mode,
+  storyBeats = [],
+  comparison,
   facecamCrop = { xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 },
   gameplayCrop = { xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 },
   words = [],
@@ -274,12 +375,190 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
               );
             })}
 
-      {/* ---------------- 2. VIDEO PANELS (SPLIT, FULLSCREEN, OR BLURRED PILLARBOX) ---------------- */}
-      <Freeze
-        frame={Math.round((climaxFreeze?.startTime || 0) * fps)}
-        active={Boolean(isFrozen)}
-      >
-        {isSplitLayout ? (
+      {/* ---------------- 2. VIDEO PANELS (FACELESS_GUIDE, COMPARISON, SPLIT, FULLSCREEN, OR BLURRED PILLARBOX) ---------------- */}
+      {mode === 'faceless_guide' && storyBeats && storyBeats.length > 0 ? (
+        <Series>
+          {storyBeats.map((beat, bIdx) => {
+            const beatFrames = Math.max(1, Math.round((beat.ttsDurationSec || 1.0) * fps));
+            return (
+              <Series.Sequence key={beat.id || `beat-${bIdx}`} durationInFrames={beatFrames}>
+                <FacelessGuideBeat
+                  beat={beat}
+                  fps={fps}
+                  defaultVideoSrc={videoSrc}
+                  captionAnchor={captionAnchor}
+                  textStyle={effectiveTextStyle}
+                  styleConfig={effectiveStyleConfig}
+                  fontFamily={fontFamily}
+                />
+              </Series.Sequence>
+            );
+          })}
+        </Series>
+      ) : (
+        <Freeze
+          frame={Math.round((climaxFreeze?.startTime || 0) * fps)}
+          active={Boolean(isFrozen)}
+        >
+          {mode === 'comparison_split' || comparison ? (
+            /* LOCKED SPLIT 50/50 COMPARISON MODE */
+            <>
+              {/* TOP PANE: CLIP A (1080xsplitSeamY) */}
+              <div
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: paneW,
+                  height: splitSeamY,
+                  overflow: 'hidden',
+                  backgroundColor: '#0A0A0A',
+                }}
+              >
+                <VideoComp
+                  src={staticFile(comparison?.topSrc || topVideoSrc || videoSrc)}
+                  volume={
+                    comparison?.audioSource === 'top'
+                      ? 1.0
+                      : comparison?.audioSource === 'bottom'
+                      ? 0.0
+                      : comparison?.audioSource === 'tts'
+                      ? 0.18
+                      : 0.5
+                  }
+                  trimBefore={startFrameOffset}
+                  objectFit="cover"
+                  style={{
+                    width: paneW,
+                    height: splitSeamY,
+                  }}
+                />
+                {/* Safe zone top label badge */}
+                {comparison?.topLabel ? (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      top: 220,
+                      left: '50%',
+                      transform: 'translateX(-50%)',
+                      backgroundColor: 'rgba(0, 0, 0, 0.78)',
+                      border: '2px solid rgba(255, 255, 255, 0.85)',
+                      borderRadius: 16,
+                      padding: '8px 26px',
+                      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.65)',
+                      zIndex: 20,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontFamily,
+                        fontWeight: 900,
+                        fontSize: 28,
+                        color: '#FFFFFF',
+                        letterSpacing: '2px',
+                        textTransform: 'uppercase',
+                        textShadow: '0 2px 8px rgba(0, 0, 0, 0.9)',
+                      }}
+                    >
+                      {comparison.topLabel}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* BOTTOM PANE: CLIP B (1080xsplitSeamY) */}
+              <div
+                style={{
+                  position: 'absolute',
+                  top: splitSeamY,
+                  left: 0,
+                  width: paneW,
+                  height: height - splitSeamY,
+                  overflow: 'hidden',
+                  backgroundColor: '#050505',
+                }}
+              >
+                <VideoComp
+                  src={staticFile(comparison?.bottomSrc || bottomVideoSrc || videoSrc)}
+                  volume={
+                    comparison?.audioSource === 'bottom'
+                      ? 1.0
+                      : comparison?.audioSource === 'top'
+                      ? 0.0
+                      : comparison?.audioSource === 'tts'
+                      ? 0.18
+                      : 0.5
+                  }
+                  trimBefore={startFrameOffset}
+                  objectFit="cover"
+                  style={{
+                    width: paneW,
+                    height: height - splitSeamY,
+                  }}
+                />
+                {/* Safe zone bottom label badge */}
+                {comparison?.bottomLabel ? (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      top: 40,
+                      left: '50%',
+                      transform: 'translateX(-50%)',
+                      backgroundColor: 'rgba(0, 0, 0, 0.78)',
+                      border: '2px solid #FFD400',
+                      borderRadius: 16,
+                      padding: '8px 26px',
+                      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.65)',
+                      zIndex: 20,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontFamily,
+                        fontWeight: 900,
+                        fontSize: 28,
+                        color: '#FFD400',
+                        letterSpacing: '2px',
+                        textTransform: 'uppercase',
+                        textShadow: '0 2px 8px rgba(0, 0, 0, 0.9)',
+                      }}
+                    >
+                      {comparison.bottomLabel}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Seam Dark Gradient & Divider Bar */}
+              <div
+                style={{
+                  position: 'absolute',
+                  top: splitSeamY - 110,
+                  left: 0,
+                  width: paneW,
+                  height: 220,
+                  background:
+                    'linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.72) 50%, rgba(0,0,0,0) 100%)',
+                  zIndex: 10,
+                  pointerEvents: 'none',
+                }}
+              />
+              <div
+                style={{
+                  position: 'absolute',
+                  top: splitSeamY - Math.floor(seamThickness / 2),
+                  left: 0,
+                  width: paneW,
+                  height: seamThickness,
+                  backgroundColor: seamColor,
+                  boxShadow: seamGlow,
+                  zIndex: 11,
+                }}
+              />
+            </>
+          ) : isSplitLayout ? (
           <>
             {/* TOP PANE: TIGHT FACECAM ONLY (1080xsplitSeamY) */}
             <div
@@ -540,6 +819,7 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
           </div>
         )}
       </Freeze>
+    )}
 
       {/* ---------------- 3. NARRATOR TAGS (ELECTRIC CYAN TYPEWRITER TEXT) ---------------- */}
       {activeNarratorTag && activeNarratorTag.text ? (
@@ -621,7 +901,7 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
       ) : null}
 
       {/* ---------------- 4. MODULAR CAPTION PLUGIN (LOCKED TO PRESET CAPTION ANCHOR) ---------------- */}
-      {!isFrozen && words.length > 0 ? (
+      {!isFrozen && mode !== 'faceless_guide' && words.length > 0 ? (
         <div
           style={{
             position: 'absolute',
@@ -728,6 +1008,9 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
     styleConfig,
     overrideFrame,
     overrideTime,
+    mode,
+    storyBeats,
+    comparison,
   } = props;
 
   const hasPreEffect = Boolean(
@@ -736,7 +1019,20 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
   const preEffectFrames = hasPreEffect
     ? Math.round((preEffect?.durationSec ?? 1.5) * fps)
     : 0;
-  const mainDurationFrames = Math.max(60, Math.round(durationSec * fps));
+
+  const beatsDurationSec =
+    mode === 'faceless_guide' && storyBeats && storyBeats.length > 0
+      ? storyBeats.reduce((acc, b) => acc + (b.ttsDurationSec || 0), 0)
+      : 0;
+  const effectiveDurationSec = beatsDurationSec > 0 ? beatsDurationSec : durationSec;
+  const mainDurationFrames = Math.max(60, Math.round(effectiveDurationSec * fps));
+
+  const effectiveVideoSrc =
+    (mode === 'faceless_guide' && storyBeats && storyBeats[0]?.sourceSrc)
+      ? storyBeats[0].sourceSrc
+      : (mode === 'comparison_split' && comparison?.topSrc)
+      ? comparison.topSrc
+      : videoSrc;
 
   const rawPresetKey =
     layoutPreset ||
@@ -745,7 +1041,11 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
   const preset = getLayoutPreset(rawPresetKey);
   const hookAnchor = preset.hookAnchor;
   const fontFamily = styleConfig?.typography?.fontFamily || "'Montserrat', sans-serif";
-  const defaultHook = narratorTags[0]?.text || (hookCard?.enabled ? hookCard?.text : '') || '';
+  const defaultHook =
+    narratorTags[0]?.text ||
+    (hookCard?.enabled ? hookCard?.text : '') ||
+    (storyBeats && storyBeats[0]?.line ? storyBeats[0].line : '') ||
+    '';
 
   // If overrideTime or overrideFrame is explicitly passed (e.g. still review sheet or thumbnail preview):
   if (overrideTime !== undefined || overrideFrame !== undefined) {
@@ -754,7 +1054,7 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
       return (
         <PreEffectComp
           preEffect={preEffect!}
-          videoSrc={videoSrc}
+          videoSrc={effectiveVideoSrc}
           fps={fps}
           durationInFrames={preEffectFrames}
           hookAnchor={hookAnchor}
@@ -768,7 +1068,7 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
       overrideFrame !== undefined
         ? (hasPreEffect ? Math.max(0, overrideFrame - preEffectFrames) : overrideFrame)
         : undefined;
-    return <MainClipContent {...props} overrideFrame={adjustedFrame} />;
+    return <MainClipContent {...props} durationSec={effectiveDurationSec} overrideFrame={adjustedFrame} />;
   }
 
   if (hasPreEffect) {
@@ -778,7 +1078,7 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
         <Series.Sequence durationInFrames={preEffectFrames}>
           <PreEffectComp
             preEffect={preEffect!}
-            videoSrc={videoSrc}
+            videoSrc={effectiveVideoSrc}
             fps={fps}
             durationInFrames={preEffectFrames}
             hookAnchor={hookAnchor}
@@ -787,11 +1087,11 @@ export const ClipHavocShort: React.FC<ClipHavocShortProps> = (props) => {
           />
         </Series.Sequence>
         <Series.Sequence durationInFrames={mainDurationFrames}>
-          <MainClipContent {...props} />
+          <MainClipContent {...props} durationSec={effectiveDurationSec} />
         </Series.Sequence>
       </Series>
     );
   }
 
-  return <MainClipContent {...props} />;
+  return <MainClipContent {...props} durationSec={effectiveDurationSec} />;
 };

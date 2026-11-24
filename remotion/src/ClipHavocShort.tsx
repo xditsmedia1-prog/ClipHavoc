@@ -164,8 +164,8 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
   const frame = overrideFrame !== undefined ? overrideFrame : currentFrameHook;
   const currentTime = overrideTime !== undefined ? overrideTime : frame / fps;
 
-  // Use OffthreadVideo for bulletproof Node CLI rendering and frame accuracy
-  const VideoComp: React.ComponentType<any> = OffthreadVideo;
+  // Use native Video in browser Player for smooth 60fps playback; OffthreadVideo in Node CLI for frame-accuracy
+  const VideoComp: React.ComponentType<any> = typeof window !== 'undefined' ? Video : OffthreadVideo;
 
   // 1. Resolve Locked Framing Preset & Anchors from Single Registry
   const activeRange = layoutRanges.find(

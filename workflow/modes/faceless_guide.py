@@ -19,7 +19,7 @@ from workflow.core.media_guard import (
     is_frozen_clip,
     probe_best_h264_encoder,
 )
-from workflow.core.tts_client import generate_voiceover
+from workflow.core.tts_client import generate_voiceover, synthesize_story_beats
 from workflow.media_utils import (
     FFMPEG_BIN,
     download_youtube_video_slice,
@@ -250,26 +250,30 @@ def run_faceless_guide(
     # 2. Plan Story Beats
     raw_beats = _generate_story_plan(meta, topic=topic, words_to_avoid=words_to_avoid)
 
-    # 3. Generate TTS Voiceover per Beat & Slice Gameplay
+    # 3. Batch Voiceover Synthesis (Qwen3 voice cloning, Kokoro, or dry-run)
+    tts_engine = kwargs.get("tts_engine")
+    if not tts_engine:
+        tts_engine = "qwen3" if kwargs.get("voice_ref") else "kokoro"
+    if dry_run_tts:
+        tts_engine = "dry_run"
+
+    print(f"[faceless_guide] Synthesizing voiceover for {len(raw_beats)} story beats via {tts_engine.upper()}...")
+    synth_beats = synthesize_story_beats(
+        beats=raw_beats,
+        out_dir=output_dir,
+        engine=tts_engine,
+        ref_audio=kwargs.get("voice_ref"),
+        ref_text=kwargs.get("voice_ref_text"),
+        qwen_model=kwargs.get("qwen_model", "1.7b"),
+        force_dry_run=dry_run_tts,
+        glossary_dict=glossary_dict,
+    )
+
+    # 4. Slice matching HD gameplay range for each beat with frozen-frame rejection
     story_beats: List[Dict[str, Any]] = []
-    for idx, beat in enumerate(raw_beats):
+    for idx, beat in enumerate(synth_beats):
         b_id = beat.get("id", f"beat_{idx}")
-        b_role = beat.get("role", "step")
-        b_line = beat.get("line", "")
-
-        beat_wav = os.path.join(output_dir, f"{b_id}.wav")
-        print(f"[faceless_guide] Generating TTS for {b_id} ({b_role}): \"{b_line}\"")
-        wav_path, dur_sec, words = generate_voiceover(
-            text=b_line,
-            output_wav_path=beat_wav,
-            force_dry_run=dry_run_tts,
-        )
-
-        # Apply glossary to beat caption words
-        if words:
-            words = apply_glossary(words, glossary_dict)
-
-        # 4. Slice matching HD gameplay range for this beat with frozen-frame rejection
+        dur_sec = float(beat.get("ttsDurationSec", 2.0))
         src_start = max(0.0, float(beat.get("sourceStart", idx * 5.0)))
         needed_dur = dur_sec + 0.6  # slight buffer so gameplay never cuts short
 
@@ -284,19 +288,11 @@ def run_faceless_guide(
                 print(f"[faceless_guide:frozen_guard] {b_id} is frozen; retrying at {alt_start:.1f}s...")
                 _slice_gameplay_beat(url_or_path, alt_start, needed_dur, beat_video_path, encoder)
 
-        story_beats.append(
-            {
-                "id": b_id,
-                "role": b_role,
-                "line": b_line,
-                "ttsAudio": wav_path,
-                "ttsDurationSec": dur_sec,
-                "sourceSrc": beat_video_path,
-                "sourceStart": 0.0,
-                "sourceEnd": dur_sec,
-                "words": words,
-            }
-        )
+        item = dict(beat)
+        item["sourceSrc"] = beat_video_path
+        item["sourceStart"] = 0.0
+        item["sourceEnd"] = dur_sec
+        story_beats.append(item)
 
     # 5. Pre-Effect Configuration
     has_pe = pre_effect.strip().lower() not in ("", "none", "false")

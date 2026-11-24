@@ -15,7 +15,7 @@ from .fast_ingest import (
     apply_glossary,
     DEFAULT_GTA_GLOSSARY,
 )
-from .tts_client import generate_voiceover
+from .tts_client import generate_voiceover, synthesize_story_beats
 from .audio_dsp import (
     stream_audio_pcm_8k,
     compute_audio_dsp_epochs,
@@ -37,6 +37,7 @@ __all__ = [
     "apply_glossary",
     "DEFAULT_GTA_GLOSSARY",
     "generate_voiceover",
+    "synthesize_story_beats",
     "stream_audio_pcm_8k",
     "compute_audio_dsp_epochs",
     "align_slice_by_pcm_correlation",

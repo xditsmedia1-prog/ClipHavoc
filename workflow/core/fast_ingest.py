@@ -51,8 +51,10 @@ def fetch_youtube_word_captions(
     target_prefix = os.path.join(out_dir, f"subs_{video_id}")
     out_template = f"{target_prefix}.%(ext)s"
 
-    # Check for existing cached json3 subs
-    existing = glob.glob(f"{target_prefix}*.json3")
+    # Check for existing cached json3 subs (prefer Hindi for Indian/Hindi broadcasts)
+    existing_hi = glob.glob(f"{target_prefix}*.hi.json3")
+    existing_en = glob.glob(f"{target_prefix}*.en.json3")
+    existing = existing_hi if existing_hi else (existing_en if existing_en else glob.glob(f"{target_prefix}*.json3"))
     if existing:
         parsed = _parse_youtube_json3(existing[0])
         if parsed and len(parsed) >= 5:
@@ -136,11 +138,13 @@ def _parse_youtube_json3(json3_file_path: str) -> Optional[List[Dict[str, Any]]]
 
             token_duration = max(0.15, (seg_end - token_start) / max(1, len(tokens)))
 
+            from workflow.media_utils import devanagari_to_hinglish, mask_profanity
             for t_idx, token in enumerate(tokens):
                 w_s = round(token_start + (t_idx * token_duration), 2)
                 w_e = round(min(seg_end, w_s + token_duration), 2)
+                clean_tok = mask_profanity(devanagari_to_hinglish(token)).upper()
                 words_data.append({
-                    "word": token.upper(),
+                    "word": clean_tok,
                     "start": w_s,
                     "end": max(w_s + 0.10, w_e)
                 })

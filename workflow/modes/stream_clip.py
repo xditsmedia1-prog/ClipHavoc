@@ -80,8 +80,13 @@ def run_stream_clip(
 
     # 2. Audio Ingestion
     if is_yt:
-        print("[stream_clip] Downloading audio-only stream via yt-dlp...")
-        audio_path = download_youtube_audio(url_or_path, output_dir=output_dir)
+        print("[stream_clip] Downloading audio stream via yt-dlp...")
+        audio_path = download_youtube_audio(
+            url_or_path,
+            output_dir=output_dir,
+            start_sec=start,
+            end_sec=end,
+        )
     else:
         # Local media file
         audio_path = os.path.join(output_dir, "source_audio.wav")

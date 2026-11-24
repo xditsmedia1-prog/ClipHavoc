@@ -511,18 +511,25 @@ def download_youtube_audio(
     output_dir: str = r"c:\gta clip\output\candidates",
     cookies_path: str = r"c:\gta clip\cookies.txt",
     target_filename: Optional[str] = None,
-    force_fresh: bool = False
+    force_fresh: bool = False,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None
 ) -> str:
     """
     Audio-first stream ingestion:
     Downloads audio-only first via yt-dlp -f bestaudio for fast Whisper transcription
-    and viral moment scoring.
+    and viral moment scoring. When start_sec and end_sec are provided, downloads only
+    that slice using --download-sections, saving massive bandwidth on long streams.
     """
     os.makedirs(output_dir, exist_ok=True)
     video_id = extract_youtube_id(url) or "audio_stream"
 
+    has_section = start_sec is not None and end_sec is not None
+
     if target_filename:
         out_base = os.path.join(output_dir, target_filename)
+    elif has_section:
+        out_base = os.path.join(output_dir, f"audio_{video_id}_{int(start_sec)}_{int(end_sec)}")
     else:
         out_base = os.path.join(output_dir, f"audio_{video_id}")
 
@@ -540,8 +547,12 @@ def download_youtube_audio(
         sys.executable, "-m", "yt_dlp",
         "-f", "bestaudio",
         "-o", out_pattern,
-        url
     ]
+    if has_section:
+        sec_start = max(0.0, float(start_sec) - 2.5)
+        sec_end = float(end_sec) + 2.5
+        cmd.extend(["--download-sections", f"*{sec_start:.2f}-{sec_end:.2f}", "--force-keyframes-at-cuts"])
+    cmd.append(url)
     if os.path.isfile(cookies_path):
         cmd.extend(["--cookies", cookies_path])
 
@@ -552,8 +563,12 @@ def download_youtube_audio(
             sys.executable, "-m", "yt_dlp",
             "-f", "ba/b",
             "-o", out_pattern,
-            url
         ]
+        if has_section:
+            sec_start = max(0.0, float(start_sec) - 2.5)
+            sec_end = float(end_sec) + 2.5
+            cmd_fallback.extend(["--download-sections", f"*{sec_start:.2f}-{sec_end:.2f}", "--force-keyframes-at-cuts"])
+        cmd_fallback.append(url)
         if os.path.isfile(cookies_path):
             cmd_fallback.extend(["--cookies", cookies_path])
         proc = subprocess.run(cmd_fallback, capture_output=True, text=True)

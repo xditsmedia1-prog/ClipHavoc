@@ -215,6 +215,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--tts-engine",
+        dest="tts_engine",
+        choices=["qwen3", "kokoro", "dry_run"],
+        default=None,
+        help="Voiceover TTS engine for faceless_guide / comparison_split (default: qwen3 if voice-ref provided, else kokoro).",
+    )
+
+    parser.add_argument(
+        "--voice-ref",
+        dest="voice_ref",
+        default=None,
+        help="Reference audio WAV file for Qwen3-TTS human voice cloning (default: assets/voices/narrator.wav).",
+    )
+
+    parser.add_argument(
+        "--voice-ref-text",
+        dest="voice_ref_text",
+        default=None,
+        help="Reference transcript text (or path to text file) matching --voice-ref audio.",
+    )
+
+    parser.add_argument(
+        "--qwen-model",
+        dest="qwen_model",
+        choices=["1.7b", "0.6b"],
+        default="1.7b",
+        help="Qwen3-TTS model size (1.7b or 0.6b, default: '1.7b').",
+    )
+
+    parser.add_argument(
         "--render",
         action="store_true",
         help="Trigger headless Remotion MP4 export after writing manifest.",
@@ -232,6 +262,17 @@ def main() -> int:
     words_to_avoid = parse_words_to_avoid(args.words_to_avoid)
     glossary_dict = load_glossary_file(args.glossary)
 
+    # Resolve default voice cloning reference assets if present
+    default_voice_ref = os.path.join(REPO_ROOT, "assets", "voices", "narrator.wav")
+    voice_ref = args.voice_ref or (default_voice_ref if os.path.isfile(default_voice_ref) else None)
+
+    default_voice_ref_text = os.path.join(REPO_ROOT, "assets", "voices", "narrator.txt")
+    voice_ref_text = args.voice_ref_text or (default_voice_ref_text if os.path.isfile(default_voice_ref_text) else None)
+
+    tts_engine = args.tts_engine
+    if not tts_engine:
+        tts_engine = "qwen3" if voice_ref else "kokoro"
+
     print("=" * 64)
     print(f" ClipHavoc CLI Runner: Mode = {mode.upper()}")
     print(f" Input: {args.input_source}")
@@ -240,6 +281,10 @@ def main() -> int:
         print(f" Words to avoid: {', '.join(words_to_avoid)}")
     if glossary_dict:
         print(f" Custom glossary terms: {len(glossary_dict)} loaded")
+    if mode in ("faceless_guide", "comparison_split"):
+        print(f" Voice engine: {tts_engine.upper()} (model: {args.qwen_model})")
+        if voice_ref:
+            print(f" Voice clone reference: {voice_ref}")
     print("=" * 64)
 
     try:
@@ -294,6 +339,10 @@ def main() -> int:
                 game_badge=args.game_badge or "GTA 6 GUIDE",
                 watermark=args.watermark,
                 glossary_dict=glossary_dict,
+                tts_engine=tts_engine,
+                voice_ref=voice_ref,
+                voice_ref_text=voice_ref_text,
+                qwen_model=args.qwen_model,
             )
 
         elif mode == "comparison_split":
@@ -318,6 +367,10 @@ def main() -> int:
                 watermark=args.watermark,
                 hook_text=args.hook_text,
                 words_to_avoid=words_to_avoid,
+                tts_engine=tts_engine,
+                voice_ref=voice_ref,
+                voice_ref_text=voice_ref_text,
+                qwen_model=args.qwen_model,
             )
 
         else:

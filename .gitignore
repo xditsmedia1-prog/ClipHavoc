@@ -7,6 +7,7 @@ cookies.txt
 
 # Python artifacts
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 *.so
@@ -62,6 +63,7 @@ _archive/
 # Keep essential starter sound assets in assets/
 !assets/sfx/**
 !assets/bgm/**
+assets/voices/*.wav
 
 # IDE & OS junk
 .DS_Store

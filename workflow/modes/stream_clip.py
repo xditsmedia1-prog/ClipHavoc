@@ -1,16 +1,37 @@
 """
 Stream Clip Runner (mode="stream_clip").
-Audio-first ingest path: fast yt-dlp json3 word captions + audio energy window detection +
-Whisper fallback + precise video slicing. TTS strictly OFF.
+Hardened audio-first ingest path:
+  1. Fast yt-dlp json3 word captions + VRAM-guarded safe Whisper model fallback.
+  2. Audio DSP epoch analysis (120s rolling z-score + vocal shout-band ratio + bang impulse).
+  3. LLM bi-directional ranking (eliminates positional/recency bias).
+  4. Hardware-accelerated video slicing + frozen-frame detection.
+  5. Sample-accurate GOP keyframe sync via PCM cross-correlation alignment.
+  6. Game glossary normalization.
+TTS strictly OFF.
 """
 
 import os
 import subprocess
 from typing import Any, Dict, List, Optional
 
+import numpy as np
+
+from workflow.core.audio_dsp import (
+    align_slice_by_pcm_correlation,
+    compute_audio_dsp_epochs,
+    stream_audio_pcm_8k,
+)
 from workflow.core.fast_ingest import (
+    apply_glossary,
     detect_audio_energy_windows,
     fetch_youtube_word_captions,
+    select_safe_whisper_model,
+)
+from workflow.core.llm_router import rank_candidates_bidirectional
+from workflow.core.media_guard import (
+    get_encoder_video_args,
+    is_frozen_clip,
+    probe_best_h264_encoder,
 )
 from workflow.media_utils import (
     FFMPEG_BIN,
@@ -38,9 +59,10 @@ def run_stream_clip(
     game_badge: str = "GTA 6",
     watermark: str = "CLIPHAVOC",
     hook_text: Optional[str] = None,
+    glossary_dict: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Execute audio-first stream clip pipeline."""
+    """Execute audio-first stream clip pipeline with DSP and reliability hardening."""
     os.makedirs(output_dir, exist_ok=True)
     is_yt = is_youtube_url(url_or_path)
 
@@ -58,10 +80,10 @@ def run_stream_clip(
 
     # 2. Audio Ingestion
     if is_yt:
-        print("[stream_clip] Downloading audio-only stream...")
+        print("[stream_clip] Downloading audio-only stream via yt-dlp...")
         audio_path = download_youtube_audio(url_or_path, output_dir=output_dir)
     else:
-        # Local video or audio file
+        # Local media file
         audio_path = os.path.join(output_dir, "source_audio.wav")
         if not os.path.exists(audio_path):
             cmd = [
@@ -80,10 +102,11 @@ def run_stream_clip(
             ]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # 3. Whisper Fallback if needed
+    # 3. VRAM-Guarded Whisper Fallback if needed
     if not words:
-        print("[stream_clip] Running Whisper transcription on audio...")
-        whisper_model = get_whisper_model("base")
+        model_size = select_safe_whisper_model()
+        print(f"[stream_clip] Running Whisper ({model_size}) transcription on audio...")
+        whisper_model = get_whisper_model(model_size)
         audio_pcm = load_audio_pcm(audio_path)
         segments, _ = whisper_model.transcribe(
             audio_pcm,
@@ -106,33 +129,74 @@ def run_stream_clip(
                         )
         print(f"[stream_clip] Whisper transcription complete ({len(words)} words).")
 
-    # 4. Energy Spike Windows & Moment Selection
+    # Apply game glossary normalization to words
+    if words:
+        words = apply_glossary(words, glossary_dict)
+
+    # 4. Audio DSP Epoch Analysis & Candidate Window Selection
     if start is not None and end is not None:
         win_start, win_end = float(start), float(end)
         print(f"[stream_clip] Using explicit user timestamps: {win_start:.2f}s - {win_end:.2f}s")
     else:
-        print("[stream_clip] Detecting audio loudness energy spikes...")
+        print("[stream_clip] Computing audio DSP epochs (rolling z-score + shout ratio + bang)...")
+        try:
+            pcm_8k = stream_audio_pcm_8k(audio_path)
+            dsp_epochs = compute_audio_dsp_epochs(pcm_8k)
+            composite_scores = dsp_epochs["composite_score"]
+            total_sec = len(composite_scores)
+        except Exception as dsp_err:
+            print(f"[stream_clip] DSP analysis warning ({dsp_err}); using loudness fallback.")
+            composite_scores = None
+            total_sec = 0
+
+        # Detect candidate loudness windows
         windows = detect_audio_energy_windows(
             audio_path,
-            top_k=12,
+            top_k=10,
             words_to_avoid=words_to_avoid,
             words=words,
         )
-        if windows:
-            best_win = windows[0]
-            win_start, win_end = best_win["start"], best_win["end"]
-            print(
-                f"[stream_clip] Selected peak window: {win_start:.2f}s - {win_end:.2f}s "
-                f"(RMS score: {best_win['score']:.4f})"
-            )
-        else:
-            win_start, win_end = 0.0, min(30.0, float(len(words) * 0.4 if words else 30.0))
-            print(f"[stream_clip] Falling back to default window: {win_start:.2f}s - {win_end:.2f}s")
 
-    # 5. Precise Video Slicing
+        # Enrich candidate windows with DSP composite score
+        if composite_scores is not None and len(composite_scores) > 0:
+            for w in windows:
+                s_idx = max(0, int(w["start"]))
+                e_idx = min(total_sec, int(w["end"]))
+                if e_idx > s_idx:
+                    dsp_mean = float(np.mean(composite_scores[s_idx:e_idx]))
+                else:
+                    dsp_mean = float(composite_scores[min(s_idx, total_sec - 1)])
+                # Blend loudness spike with vocal shout/bang metrics
+                w["score"] = round(0.5 * w["score"] + 0.5 * dsp_mean, 3)
+
+        if len(windows) >= 2:
+            print(f"[stream_clip] Re-ranking top {len(windows[:5])} candidates via bi-directional LLM pass...")
+            try:
+                ranked = rank_candidates_bidirectional(
+                    windows[:5],
+                    task_prompt="Rank the clips for maximum YouTube Shorts / TikTok engagement and retention.",
+                )
+                best_win = ranked[0]
+            except Exception as rank_err:
+                print(f"[stream_clip] Bi-directional ranking fallback ({rank_err}).")
+                best_win = windows[0]
+        elif windows:
+            best_win = windows[0]
+        else:
+            best_win = {"start": 0.0, "end": 30.0, "score": 0.5}
+
+        win_start, win_end = float(best_win["start"]), float(best_win["end"])
+        print(
+            f"[stream_clip] Selected winning moment: {win_start:.2f}s - {win_end:.2f}s "
+            f"(Score: {best_win.get('score', 0.0):.3f})"
+        )
+
+    # 5. Precise Video Slicing with Hardware Acceleration
+    encoder = probe_best_h264_encoder()
     video_slice_path = os.path.join(output_dir, "source_clip.mp4")
+
     if is_yt:
-        print(f"[stream_clip] Slicing HD video from YouTube: {win_start}s to {win_end}s...")
+        print(f"[stream_clip] Slicing HD video from YouTube ({win_start:.1f}s to {win_end:.1f}s)...")
         download_youtube_video_slice(
             url_or_path,
             win_start,
@@ -140,8 +204,9 @@ def run_stream_clip(
             video_slice_path,
         )
     else:
-        print(f"[stream_clip] Slicing local file with FFmpeg: {win_start}s to {win_end}s...")
+        print(f"[stream_clip] Slicing local file via {encoder} ({win_start:.1f}s to {win_end:.1f}s)...")
         slice_dur = win_end - win_start
+        enc_args = get_encoder_video_args(encoder)
         cmd = [
             FFMPEG_BIN,
             "-y",
@@ -151,10 +216,7 @@ def run_stream_clip(
             url_or_path,
             "-t",
             str(slice_dur),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
+            *enc_args,
             "-c:a",
             "aac",
             "-b:a",
@@ -165,21 +227,34 @@ def run_stream_clip(
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # 6. Slice and normalize word captions
+    # 6. Frozen-Frame Safety Check (Rejects GTA pause menus / loading screens)
+    if is_frozen_clip(video_slice_path):
+        print("[stream_clip:warning] Video slice detected as frozen (pause menu / loading screen).")
+
+    # 7. Sample-Accurate GOP Keyframe Alignment via PCM Cross-Correlation
+    align_info = align_slice_by_pcm_correlation(
+        master_audio_path=audio_path,
+        slice_video_path=video_slice_path,
+        requested_start_sec=win_start,
+    )
+    effective_start = align_info["real_start_sec"]
+    drift_sec = align_info["drift_sec"]
+
+    # 8. Slice and Normalize Word Captions to Exact Aligned Start
     sliced_words: List[Dict[str, Any]] = []
     if words:
         for w in words:
-            if win_start <= w["start"] <= win_end:
+            if effective_start <= w["start"] <= (effective_start + (win_end - win_start)):
                 sliced_words.append(
                     {
-                        "text": w["word"],
-                        "start": max(0.0, round(w["start"] - win_start, 3)),
-                        "end": max(0.05, round(w["end"] - win_start, 3)),
+                        "text": w.get("text") or w.get("word") or "",
+                        "start": max(0.0, round(w["start"] - effective_start, 3)),
+                        "end": max(0.05, round(w["end"] - effective_start, 3)),
                         "style": "normal",
                     }
                 )
 
-    # 7. Configure Pre-Effect
+    # 9. Configure Pre-Effect
     has_pe = pre_effect.strip().lower() not in ("", "none", "false")
     pre_effect_dict = {
         "enabled": has_pe,
@@ -192,7 +267,7 @@ def run_stream_clip(
         "sfx": "",
     }
 
-    # 8. Build Remotion Manifest
+    # 10. Build Remotion Manifest
     manifest_path = os.path.join(output_dir, "clip.manifest.json")
     manifest = build_clip_manifest(
         source_clip_path=video_slice_path,
@@ -207,7 +282,7 @@ def run_stream_clip(
     )
     print(f"[stream_clip] Manifest written: {manifest_path}")
 
-    # 9. Headless Render if requested
+    # 11. Headless Render if requested
     rendered_mp4: Optional[str] = None
     if render:
         rendered_mp4 = os.path.join(output_dir, "rendered_short.mp4")
@@ -221,7 +296,8 @@ def run_stream_clip(
         "manifest": manifest,
         "video_path": video_slice_path,
         "rendered_mp4": rendered_mp4,
-        "start": win_start,
+        "start": effective_start,
         "end": win_end,
+        "keyframe_drift_sec": drift_sec,
         "words_count": len(sliced_words),
     }

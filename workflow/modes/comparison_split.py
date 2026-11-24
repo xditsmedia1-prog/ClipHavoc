@@ -8,6 +8,11 @@ import os
 import subprocess
 from typing import Any, Dict, List, Optional
 
+from workflow.core.media_guard import (
+    get_encoder_video_args,
+    is_frozen_clip,
+    probe_best_h264_encoder,
+)
 from workflow.media_utils import (
     FFMPEG_BIN,
     download_youtube_video_slice,
@@ -24,12 +29,14 @@ def _slice_source(
     start_sec: float,
     end_sec: float,
     out_path: str,
+    encoder: str,
 ) -> str:
     """Slice a segment from YouTube or local media file."""
     if is_youtube_url(src):
         return download_youtube_video_slice(src, start_sec, end_sec, out_path)
 
     dur = end_sec - start_sec
+    enc_args = get_encoder_video_args(encoder)
     cmd = [
         FFMPEG_BIN,
         "-y",
@@ -39,10 +46,7 @@ def _slice_source(
         src,
         "-t",
         str(dur),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
+        *enc_args,
         "-c:a",
         "aac",
         "-b:a",
@@ -78,6 +82,7 @@ def run_comparison_split(
 ) -> Dict[str, Any]:
     """Execute locked 50/50 comparison split pipeline."""
     os.makedirs(output_dir, exist_ok=True)
+    encoder = probe_best_h264_encoder()
     actual_source_b = source_b if (source_b and source_b.strip()) else source_a
 
     # Resolve durations
@@ -88,12 +93,16 @@ def run_comparison_split(
     # 1. Slice Clip A (Top)
     clip_a_path = os.path.join(output_dir, "clip_a_top.mp4")
     print(f"[comparison_split] Slicing Top Clip A ({start_a:.1f}s - {eff_end_a:.1f}s)...")
-    _slice_source(source_a, start_a, eff_end_a, clip_a_path)
+    _slice_source(source_a, start_a, eff_end_a, clip_a_path, encoder)
+    if is_frozen_clip(clip_a_path):
+        print("[comparison_split:warning] Top Clip A is detected as frozen/static.")
 
     # 2. Slice Clip B (Bottom)
     clip_b_path = os.path.join(output_dir, "clip_b_bottom.mp4")
     print(f"[comparison_split] Slicing Bottom Clip B ({start_b:.1f}s - {eff_end_b:.1f}s)...")
-    _slice_source(actual_source_b, start_b, eff_end_b, clip_b_path)
+    _slice_source(actual_source_b, start_b, eff_end_b, clip_b_path, encoder)
+    if is_frozen_clip(clip_b_path):
+        print("[comparison_split:warning] Bottom Clip B is detected as frozen/static.")
 
     # 3. Configure Comparison Object
     valid_audio_sources = {"top", "bottom", "both", "tts"}

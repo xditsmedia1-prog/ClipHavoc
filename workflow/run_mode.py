@@ -42,6 +42,23 @@ def parse_words_to_avoid(raw: Optional[str]) -> Optional[List[str]]:
     return words if words else None
 
 
+def load_glossary_file(path: Optional[str]) -> Optional[dict]:
+    """Load JSON glossary file mapping misheard words/phrases to canonical terms."""
+    if not path:
+        return None
+    if not os.path.isfile(path):
+        print(f"[run_mode:warning] Glossary file not found: {path}", file=sys.stderr)
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+    except Exception as exc:
+        print(f"[run_mode:warning] Failed to load glossary JSON ({exc})", file=sys.stderr)
+    return None
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the clean CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -191,6 +208,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--glossary",
+        dest="glossary",
+        default=None,
+        help="Path to JSON file containing word mappings to normalize misheard names.",
+    )
+
+    parser.add_argument(
         "--render",
         action="store_true",
         help="Trigger headless Remotion MP4 export after writing manifest.",
@@ -206,6 +230,7 @@ def main() -> int:
     mode = args.mode
     out_dir = args.output_dir or os.path.join("output", mode)
     words_to_avoid = parse_words_to_avoid(args.words_to_avoid)
+    glossary_dict = load_glossary_file(args.glossary)
 
     print("=" * 64)
     print(f" ClipHavoc CLI Runner: Mode = {mode.upper()}")
@@ -213,6 +238,8 @@ def main() -> int:
     print(f" Output directory: {out_dir}")
     if words_to_avoid:
         print(f" Words to avoid: {', '.join(words_to_avoid)}")
+    if glossary_dict:
+        print(f" Custom glossary terms: {len(glossary_dict)} loaded")
     print("=" * 64)
 
     try:
@@ -231,6 +258,7 @@ def main() -> int:
                 game_badge=args.game_badge,
                 watermark=args.watermark,
                 hook_text=args.hook_text,
+                glossary_dict=glossary_dict,
             )
 
         elif mode == "npc_chaos":
@@ -248,6 +276,7 @@ def main() -> int:
                 game_badge=args.game_badge or "GTA 6 NPC",
                 watermark=args.watermark,
                 hook_text=args.hook_text,
+                glossary_dict=glossary_dict,
             )
 
         elif mode == "faceless_guide":
@@ -264,6 +293,7 @@ def main() -> int:
                 dry_run_tts=args.dry_run_tts,
                 game_badge=args.game_badge or "GTA 6 GUIDE",
                 watermark=args.watermark,
+                glossary_dict=glossary_dict,
             )
 
         elif mode == "comparison_split":

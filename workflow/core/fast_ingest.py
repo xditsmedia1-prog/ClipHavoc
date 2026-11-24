@@ -271,3 +271,142 @@ def detect_audio_energy_windows(
         }
         for s in selected
     ]
+
+
+DEFAULT_GTA_GLOSSARY: Dict[str, str] = {
+    "vice city": "Vice City",
+    "white city": "Vice City",
+    "vercetti": "Vercetti",
+    "leonida": "Leonida",
+    "leonardo": "Leonida",
+    "lucia": "Lucia",
+    "jason": "Jason",
+    "los santos": "Los Santos",
+    "san andreas": "San Andreas",
+    "gta": "GTA",
+    "gta 6": "GTA 6",
+    "gta vi": "GTA VI",
+}
+
+
+def select_safe_whisper_model() -> str:
+    """
+    Check free GPU VRAM via nvidia-smi before loading local faster-whisper.
+    Loads 'large-v3' only when >= 3.5 GB (3500 MB) VRAM is free.
+    Otherwise steps down cleanly to 'turbo' (if >= 1800 MB free) or 'base'
+    so an 8 GB GPU never runs out of memory (OOM).
+    """
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            lines = [l.strip() for l in res.stdout.strip().splitlines() if l.strip()]
+            free_mb_list = [float(l) for l in lines if l.replace(".", "", 1).isdigit()]
+            if free_mb_list:
+                max_free_mb = max(free_mb_list)
+                if max_free_mb >= 3500:
+                    print(f"[fast_ingest:vram_guard] Free VRAM {max_free_mb:.0f} MB >= 3.5 GB -> Loading Whisper 'large-v3'.")
+                    return "large-v3"
+                elif max_free_mb >= 1800:
+                    print(f"[fast_ingest:vram_guard] Free VRAM {max_free_mb:.0f} MB >= 1.8 GB -> Stepping down to Whisper 'turbo'.")
+                    return "turbo"
+                else:
+                    print(f"[fast_ingest:vram_guard] Free VRAM {max_free_mb:.0f} MB < 1.8 GB -> Stepping down to Whisper 'base'.")
+                    return "base"
+    except Exception as exc:
+        print(f"[fast_ingest:vram_guard] nvidia-smi probe unavailable ({exc}). Defaulting to 'base'.")
+
+    return "base"
+
+
+def apply_glossary(
+    words: List[Dict[str, Any]],
+    glossary_dict: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Replace misheard game/character names (e.g. 'Vice City', 'Vercetti', 'Leonida')
+    while preserving exact start/end word timestamps.
+
+    Supports both single-word terms and multi-word phrases.
+    Works with both 'word' and 'text' keys.
+    """
+    if not words:
+        return words
+
+    effective_glossary = dict(DEFAULT_GTA_GLOSSARY)
+    if glossary_dict:
+        effective_glossary.update(glossary_dict)
+
+    clean_glossary = {
+        k.strip().lower(): v.strip()
+        for k, v in effective_glossary.items()
+        if k.strip() and v.strip()
+    }
+    if not clean_glossary:
+        return words
+
+    phrase_entries = {k: v for k, v in clean_glossary.items() if " " in k}
+    single_entries = {k: v for k, v in clean_glossary.items() if " " not in k}
+
+    # 1. Multi-word phrase replacements
+    sorted_phrases = sorted(phrase_entries.items(), key=lambda x: len(x[0].split()), reverse=True)
+
+    i = 0
+    while i < len(words):
+        matched = False
+        for phrase, replacement in sorted_phrases:
+            phrase_tokens = phrase.split()
+            k = len(phrase_tokens)
+            if i + k <= len(words):
+                window_tokens = [
+                    re.sub(r"[^\w]", "", (words[i + j].get("word") or words[i + j].get("text") or "").strip().lower())
+                    for j in range(k)
+                ]
+                if window_tokens == phrase_tokens:
+                    span_start = words[i].get("start", 0.0)
+                    span_end = words[i + k - 1].get("end", span_start + 0.5)
+                    style = words[i].get("style", "normal")
+
+                    repl_tokens = replacement.split()
+                    n_repl = len(repl_tokens)
+                    dur = max(0.1, span_end - span_start)
+                    token_dur = dur / float(n_repl)
+
+                    new_items = []
+                    for idx, t in enumerate(repl_tokens):
+                        new_items.append({
+                            "word": t,
+                            "text": t,
+                            "start": round(span_start + (idx * token_dur), 3),
+                            "end": round(span_start + ((idx + 1) * token_dur), 3),
+                            "style": style,
+                        })
+
+                    words[i : i + k] = new_items
+                    i += n_repl
+                    matched = True
+                    break
+        if not matched:
+            i += 1
+
+    # 2. Single-word replacements
+    for w in words:
+        raw_val = w.get("word") or w.get("text") or ""
+        clean_key = re.sub(r"[^\w]", "", raw_val.strip().lower())
+        if clean_key in single_entries:
+            replacement = single_entries[clean_key]
+            leading_punc = re.match(r"^[^\w]+", raw_val)
+            trailing_punc = re.search(r"[^\w]+$", raw_val)
+            prefix = leading_punc.group(0) if leading_punc else ""
+            suffix = trailing_punc.group(0) if trailing_punc else ""
+            final_val = f"{prefix}{replacement}{suffix}"
+            if "word" in w:
+                w["word"] = final_val
+            if "text" in w:
+                w["text"] = final_val
+
+    return words

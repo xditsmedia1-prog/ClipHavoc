@@ -2,7 +2,8 @@
 Faceless Guide Runner (mode="faceless_guide").
 Pulls video metadata/chapters via yt-dlp, uses llm_router to generate a 4-beat
 (hook -> step_1 -> step_2 -> payoff) story plan, generates TTS voiceover per beat,
-slices matching HD gameplay sections, and outputs a full_game manifest.
+slices matching HD gameplay sections, runs frozen-frame rejection, applies glossary,
+and outputs a full_game manifest.
 """
 
 import json
@@ -11,7 +12,13 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
-from workflow.core.llm_router import complete, complete_json
+from workflow.core.fast_ingest import apply_glossary
+from workflow.core.llm_router import complete_json
+from workflow.core.media_guard import (
+    get_encoder_video_args,
+    is_frozen_clip,
+    probe_best_h264_encoder,
+)
 from workflow.core.tts_client import generate_voiceover
 from workflow.media_utils import (
     FFMPEG_BIN,
@@ -179,6 +186,44 @@ Return a JSON object with:
     ]
 
 
+def _slice_gameplay_beat(
+    url_or_path: str,
+    src_start: float,
+    needed_dur: float,
+    out_path: str,
+    encoder: str,
+) -> None:
+    """Slice a beat section from YouTube or local file."""
+    if is_youtube_url(url_or_path):
+        download_youtube_video_slice(
+            url_or_path,
+            src_start,
+            src_start + needed_dur,
+            out_path,
+        )
+    else:
+        enc_args = get_encoder_video_args(encoder)
+        cmd = [
+            FFMPEG_BIN,
+            "-y",
+            "-ss",
+            str(src_start),
+            "-i",
+            url_or_path,
+            "-t",
+            str(needed_dur),
+            *enc_args,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-avoid_negative_ts",
+            "make_zero",
+            out_path,
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def run_faceless_guide(
     url_or_path: str,
     output_dir: str = "output/faceless_guide",
@@ -190,20 +235,22 @@ def run_faceless_guide(
     dry_run_tts: bool = False,
     game_badge: str = "GTA 6 GUIDE",
     watermark: str = "CLIPHAVOC",
+    glossary_dict: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Execute Faceless Guide pipeline with LLM story beats, TTS, and video slicing."""
     os.makedirs(output_dir, exist_ok=True)
-    is_yt = is_youtube_url(url_or_path)
+    encoder = probe_best_h264_encoder()
 
     # 1. Fetch metadata
     meta = _fetch_metadata(url_or_path)
+    total_dur = meta.get("duration", 60.0)
     print(f"[faceless_guide] Title: {meta.get('title')}")
 
     # 2. Plan Story Beats
     raw_beats = _generate_story_plan(meta, topic=topic, words_to_avoid=words_to_avoid)
 
-    # 3. Generate TTS Voiceover per Beat
+    # 3. Generate TTS Voiceover per Beat & Slice Gameplay
     story_beats: List[Dict[str, Any]] = []
     for idx, beat in enumerate(raw_beats):
         b_id = beat.get("id", f"beat_{idx}")
@@ -218,43 +265,24 @@ def run_faceless_guide(
             force_dry_run=dry_run_tts,
         )
 
-        # 4. Slice matching HD gameplay range for this beat
+        # Apply glossary to beat caption words
+        if words:
+            words = apply_glossary(words, glossary_dict)
+
+        # 4. Slice matching HD gameplay range for this beat with frozen-frame rejection
         src_start = max(0.0, float(beat.get("sourceStart", idx * 5.0)))
         needed_dur = dur_sec + 0.6  # slight buffer so gameplay never cuts short
-        src_end = src_start + needed_dur
 
         beat_video_path = os.path.join(output_dir, f"{b_id}_video.mp4")
-        if is_yt:
-            print(f"[faceless_guide] Slicing video for {b_id} ({src_start:.1f}s - {src_end:.1f}s)...")
-            download_youtube_video_slice(
-                url_or_path,
-                src_start,
-                src_end,
-                beat_video_path,
-            )
-        else:
-            cmd = [
-                FFMPEG_BIN,
-                "-y",
-                "-ss",
-                str(src_start),
-                "-i",
-                url_or_path,
-                "-t",
-                str(needed_dur),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-avoid_negative_ts",
-                "make_zero",
-                beat_video_path,
-            ]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"[faceless_guide] Slicing video for {b_id} ({src_start:.1f}s - {src_start + needed_dur:.1f}s)...")
+        _slice_gameplay_beat(url_or_path, src_start, needed_dur, beat_video_path, encoder)
+
+        # Frozen-frame guard: if pause menu / loading screen is detected, skip ahead by 6s
+        if is_frozen_clip(beat_video_path):
+            alt_start = min(total_dur - needed_dur - 1.0, src_start + 6.0)
+            if alt_start > src_start and alt_start >= 0.0:
+                print(f"[faceless_guide:frozen_guard] {b_id} is frozen; retrying at {alt_start:.1f}s...")
+                _slice_gameplay_beat(url_or_path, alt_start, needed_dur, beat_video_path, encoder)
 
         story_beats.append(
             {

@@ -344,3 +344,121 @@ def complete_json(
         if match:
             return json.loads(match.group(1))
         raise
+
+
+def rank_candidates_bidirectional(
+    candidates: List[Dict[str, Any]],
+    task_prompt: str = "Rank moments by viral hook strength, pacing, and retention.",
+) -> List[Dict[str, Any]]:
+    """
+    Evaluate finalist clips in forward order, then reversed order, and average
+    their ranks to eliminate LLM positional and recency bias.
+
+    Returns the candidates list sorted by avg_rank ascending (best = rank 1.0).
+    """
+    if len(candidates) <= 1:
+        for idx, c in enumerate(candidates):
+            c["avg_rank"] = 1.0
+            c["forward_rank"] = 1
+            c["reverse_rank"] = 1
+        return candidates
+
+    # Ensure every candidate has an explicit identifier
+    enriched = []
+    for idx, c in enumerate(candidates):
+        item = dict(c)
+        if "id" not in item:
+            item["id"] = f"candidate_{idx + 1}"
+        enriched.append(item)
+
+    n = len(enriched)
+
+    def _format_candidate_summary(cand: Dict[str, Any]) -> str:
+        cid = cand.get("id")
+        start = cand.get("start", 0.0)
+        end = cand.get("end", 0.0)
+        dur = cand.get("duration", round(end - start, 1))
+        score = cand.get("score", cand.get("rms", 0.0))
+        bang = cand.get("bang", cand.get("bang_score", 0.0))
+        words_snippet = cand.get("text_snippet") or cand.get("transcript") or ""
+        if not words_snippet and "words" in cand:
+            words_snippet = " ".join(w.get("word") or w.get("text") or "" for w in cand["words"][:12])
+        return (
+            f"- [{cid}] {start:.1f}s to {end:.1f}s (dur: {dur:.1f}s) | "
+            f"Loudness Score: {score:.2f} | Bang Score: {bang:.2f} | Content: \"{words_snippet[:80]}\""
+        )
+
+    system_prompt = (
+        "You are an impartial elite short-form video editor. "
+        "Evaluate the candidate video moments and rank every candidate ID from best (rank 1) "
+        "to worst. Return strict JSON with a 'ranking' array of candidate IDs."
+    )
+
+    # 1. Forward Pass
+    fwd_summaries = "\n".join(_format_candidate_summary(c) for c in enriched)
+    fwd_prompt = f"""{task_prompt}
+
+Candidate Moments:
+{fwd_summaries}
+
+Rank all {n} candidate IDs from best (rank 1) to worst (rank {n}).
+Return JSON:
+{{
+  "ranking": ["candidate_X", "candidate_Y", ...]
+}}"""
+
+    fwd_ranks: Dict[str, int] = {}
+    try:
+        fwd_res = complete_json(fwd_prompt, system_prompt=system_prompt, task="fast_json")
+        ranking = fwd_res.get("ranking") if isinstance(fwd_res, dict) else None
+        if isinstance(ranking, list):
+            for rank_idx, cid in enumerate(ranking):
+                clean_cid = str(cid).strip()
+                if clean_cid not in fwd_ranks:
+                    fwd_ranks[clean_cid] = rank_idx + 1
+    except Exception as exc:
+        print(f"[llm_router:rank_bidirectional] Forward pass failed ({exc}); using fallback.")
+
+    # 2. Reversed Pass (presents items in reverse order to cancel positional bias)
+    rev_summaries = "\n".join(_format_candidate_summary(c) for c in reversed(enriched))
+    rev_prompt = f"""{task_prompt}
+
+Candidate Moments:
+{rev_summaries}
+
+Rank all {n} candidate IDs from best (rank 1) to worst (rank {n}).
+Return JSON:
+{{
+  "ranking": ["candidate_X", "candidate_Y", ...]
+}}"""
+
+    rev_ranks: Dict[str, int] = {}
+    try:
+        rev_res = complete_json(rev_prompt, system_prompt=system_prompt, task="fast_json")
+        ranking = rev_res.get("ranking") if isinstance(rev_res, dict) else None
+        if isinstance(ranking, list):
+            for rank_idx, cid in enumerate(ranking):
+                clean_cid = str(cid).strip()
+                if clean_cid not in rev_ranks:
+                    rev_ranks[clean_cid] = rank_idx + 1
+    except Exception as exc:
+        print(f"[llm_router:rank_bidirectional] Reverse pass failed ({exc}); using fallback.")
+
+    # 3. Compute Bi-directional Averages
+    for idx, c in enumerate(enriched):
+        cid = c["id"]
+        # Fallback rank defaults to initial score ordering if unranked
+        r_fwd = fwd_ranks.get(cid, idx + 1)
+        r_rev = rev_ranks.get(cid, idx + 1)
+        c["forward_rank"] = r_fwd
+        c["reverse_rank"] = r_rev
+        c["avg_rank"] = round((r_fwd + r_rev) / 2.0, 2)
+
+    # Sort ascending by average rank (lower rank number = better)
+    enriched.sort(key=lambda x: (x["avg_rank"], -float(x.get("score", 0.0))))
+
+    print(
+        f"[llm_router:rank_bidirectional] Bi-directional ranking complete for {n} candidates. "
+        f"Top pick: {enriched[0]['id']} (avg_rank: {enriched[0]['avg_rank']})"
+    )
+    return enriched

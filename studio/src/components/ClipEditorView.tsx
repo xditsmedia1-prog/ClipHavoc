@@ -9,6 +9,7 @@ import {
   Rocket,
   Save,
   Scissors,
+  Send,
   Sparkles,
 } from 'lucide-react';
 import {
@@ -42,6 +43,7 @@ interface ClipEditorViewProps {
   onSelectClip: (clipId: string) => void;
   onReexportQueued: (job: JobRecord) => void;
   onCreatorsUpdated: () => void;
+  onSendToPublish?: (clipId: string) => void;
 }
 
 const PACING_OPTIONS: Array<{ id: PacingModeId; label: string; desc: string }> = [
@@ -73,6 +75,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
   onSelectClip,
   onReexportQueued,
   onCreatorsUpdated,
+  onSendToPublish,
 }) => {
   const [loading, setLoading] = useState(false);
   const [manifest, setManifest] = useState<ClipManifest | null>(null);
@@ -435,15 +438,27 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
             {loading && <Loader2 className="w-4 h-4 animate-spin text-amber-400" />}
           </div>
 
-          <button
-            type="button"
-            onClick={handleReexport}
-            disabled={reexporting || cooldownActive || !manifest}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black font-bold text-sm shadow-lg shadow-amber-500/20 transition"
-          >
-            {reexporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
-            <span>{isDraft ? 'Export Final MP4' : 'Re-export Clip'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            {!isDraft && validSummary && onSendToPublish && (
+              <button
+                type="button"
+                onClick={() => onSendToPublish(validSummary.id)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 font-semibold text-xs transition"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Send to Publish
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleReexport}
+              disabled={reexporting || cooldownActive || !manifest}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black font-bold text-sm shadow-lg shadow-amber-500/20 transition"
+            >
+              {reexporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
+              <span>{isDraft ? 'Export Final MP4' : 'Re-export Clip'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Live Re-export Progress Banner */}

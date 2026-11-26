@@ -76,6 +76,17 @@ from workflow.core.live_radar import (
     load_watchlist,
     update_watchlist,
 )
+from workflow.core.publisher import (
+    PUBLISH_PLATFORMS,
+    PublishQueue,
+    build_youtube_oauth_url,
+    exchange_youtube_oauth_code,
+    get_accounts_overview,
+    save_platform_config,
+    test_instagram_connection,
+    test_webhook_connection,
+    test_youtube_connection,
+)
 from workflow.core.media_guard import probe_best_h264_encoder
 from workflow.core.tts_client import DEFAULT_VOICE_REF, DEFAULT_VOICE_REF_TEXT, resolve_qwen_python
 from workflow.media_utils import FFMPEG_BIN
@@ -853,6 +864,35 @@ class SettingsUpdatePayload(BaseModel):
     DIRECTOR_MODEL: Optional[str] = None
 
 
+class PlatformConfigPayload(BaseModel):
+    GOOGLE_CLIENT_ID: Optional[str] = None
+    GOOGLE_CLIENT_SECRET: Optional[str] = None
+    refresh_token: Optional[str] = None
+    IG_USER_ID: Optional[str] = None
+    IG_ACCESS_TOKEN: Optional[str] = None
+    webhook_url: Optional[str] = None
+    webhook_token: Optional[str] = None
+    send_mode: Optional[str] = None
+    clear_token: Optional[bool] = False
+
+
+class PublishQueueRequest(BaseModel):
+    clip_id: str
+    platforms: List[str]
+    title: Optional[str] = None
+    caption: Optional[str] = ""
+    tags: Optional[List[str]] = None
+    hashtags: Optional[List[str]] = None
+    visibility: str = "private"
+    include_shorts_tag: bool = True
+    mode: str = "now"  # "now" | "schedule" | "draft"
+    scheduled_at: Optional[Any] = None  # float epoch or ISO datetime string
+    publish_at_iso: Optional[str] = None
+    minutes_between_posts: int = 30
+    daily_post_limit: int = 5
+    dry_run: bool = False
+
+
 # ---------------------------------------------------------------------------
 # App Factory (Supports Live Server & Isolated Tests Cleanly)
 # ---------------------------------------------------------------------------
@@ -863,8 +903,10 @@ def create_app(
     repo_root: str = _REPO_ROOT,
     reexport_handler: Optional[Callable] = None,
     pipeline_runner_fn: Optional[Callable] = None,
+    publish_upload_handler: Optional[Callable] = None,
 ) -> FastAPI:
     queue_ref: Dict[str, Optional[JobQueue]] = {"q": None}
+    publish_ref: Dict[str, Optional[PublishQueue]] = {"pq": None}
 
     def get_queue() -> JobQueue:
         if queue_ref["q"] is None:
@@ -879,10 +921,26 @@ def create_app(
             queue_ref["q"] = jq
         return queue_ref["q"]
 
+    def get_publish_queue() -> PublishQueue:
+        if publish_ref["pq"] is None:
+            pq = PublishQueue(
+                db_path=db_path or DEFAULT_JOBS_DB_PATH,
+                repo_root=repo_root,
+                start_scheduler=start_workers,
+                poll_interval_sec=30.0,
+                upload_handler=publish_upload_handler,
+            )
+            publish_ref["pq"] = pq
+        return publish_ref["pq"]
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         get_queue()
+        get_publish_queue()
         yield
+        if publish_ref["pq"] is not None:
+            publish_ref["pq"].shutdown(wait=False)
+            publish_ref["pq"] = None
         if queue_ref["q"] is not None:
             queue_ref["q"].shutdown(wait=False)
             queue_ref["q"] = None
@@ -893,6 +951,7 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.get_queue = get_queue
+    application.state.get_publish_queue = get_publish_queue
 
     application.add_middleware(
         CORSMiddleware,
@@ -1562,6 +1621,231 @@ def create_app(
             _write_env_updates(_env_path(repo_root), env_updates)
 
         return api_get_settings()
+
+    # -----------------------------------------------------------------------
+    # 4B. Multi-Platform Upload & Scheduling Portal API
+    # -----------------------------------------------------------------------
+    def _parse_schedule_epoch(raw_val: Any) -> Optional[float]:
+        if raw_val is None or raw_val == "":
+            return None
+        if isinstance(raw_val, (int, float)):
+            return float(raw_val)
+        s = str(raw_val).strip()
+        try:
+            return float(s)
+        except ValueError:
+            pass
+        try:
+            from datetime import datetime as _dt
+
+            s_iso = s.replace("Z", "+00:00")
+            return _dt.fromisoformat(s_iso).timestamp()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid scheduled_at timestamp: {raw_val}") from exc
+
+    @application.get("/api/publish/accounts")
+    def api_publish_accounts(request: Request):
+        base = str(request.base_url).rstrip("/")
+        return {
+            "accounts": get_accounts_overview(repo_root=repo_root),
+            "oauth_callback_url": f"{base}/api/publish/youtube/callback",
+        }
+
+    @application.post("/api/publish/accounts/{platform}/config")
+    def api_publish_save_config(platform: str, payload: PlatformConfigPayload, request: Request):
+        plat = platform.strip().lower()
+        if plat not in PUBLISH_PLATFORMS:
+            raise HTTPException(status_code=400, detail=f"Unsupported platform: {platform}")
+        try:
+            accounts = save_platform_config(
+                plat,
+                payload.model_dump(exclude_none=True),
+                repo_root=repo_root,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        base = str(request.base_url).rstrip("/")
+        return {
+            "status": "ok",
+            "accounts": accounts,
+            "oauth_callback_url": f"{base}/api/publish/youtube/callback",
+        }
+
+    @application.post("/api/publish/accounts/{platform}/test")
+    def api_publish_test_connection(platform: str):
+        plat = platform.strip().lower()
+        try:
+            if plat == "youtube":
+                return test_youtube_connection(repo_root=repo_root)
+            if plat == "instagram":
+                return test_instagram_connection(repo_root=repo_root)
+            if plat == "webhook":
+                return test_webhook_connection(repo_root=repo_root)
+            raise HTTPException(status_code=400, detail=f"Unsupported platform: {platform}")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": False,
+                    "platform": plat,
+                    "account_name": "",
+                    "message": str(exc),
+                },
+            )
+
+    @application.post("/api/publish/youtube/oauth-url")
+    def api_publish_youtube_oauth_url(request: Request):
+        base = str(request.base_url).rstrip("/")
+        redirect_uri = f"{base}/api/publish/youtube/callback"
+        try:
+            return build_youtube_oauth_url(redirect_uri=redirect_uri, repo_root=repo_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @application.get("/api/publish/youtube/callback", include_in_schema=False)
+    def api_publish_youtube_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None):
+        if error:
+            html = (
+                "<html><body style='background:#09090B;color:#FCA5A5;font-family:sans-serif;padding:40px;'>"
+                f"<h2>YouTube OAuth Failed</h2><p>{error}</p></body></html>"
+            )
+            return Response(content=html, media_type="text/html", status_code=400)
+        if not code:
+            raise HTTPException(status_code=400, detail="Missing authorization code")
+
+        base = str(request.base_url).rstrip("/")
+        redirect_uri = f"{base}/api/publish/youtube/callback"
+        try:
+            exchange_youtube_oauth_code(code=code, redirect_uri=redirect_uri, repo_root=repo_root)
+            msg = "YouTube Shorts OAuth token saved locally to output/tmp/tokens/youtube.json."
+            try:
+                chk = test_youtube_connection(repo_root=repo_root)
+                msg = chk.get("message", msg)
+            except Exception:
+                pass
+            html = (
+                "<html><body style='background:#09090B;color:#E4E4E7;font-family:sans-serif;padding:40px;'>"
+                "<h2 style='color:#34D399;'>YouTube Connected</h2>"
+                f"<p>{msg}</p>"
+                "<p>You can close this window and click Refresh in ClipHavoc Studio.</p>"
+                "<script>if(window.opener){window.opener.postMessage({type:'cliphavoc_yt_connected'},'*');}</script>"
+                "</body></html>"
+            )
+            return Response(content=html, media_type="text/html")
+        except Exception as exc:
+            html = (
+                "<html><body style='background:#09090B;color:#FCA5A5;font-family:sans-serif;padding:40px;'>"
+                f"<h2>Token Exchange Error</h2><pre>{exc}</pre></body></html>"
+            )
+            return Response(content=html, media_type="text/html", status_code=500)
+
+    @application.get("/api/publish/queue")
+    def api_publish_list_queue(limit: int = Query(default=100, ge=1, le=500)):
+        pq = get_publish_queue()
+        jobs = pq.list_jobs(limit=limit)
+        stats = pq.get_platform_stats()
+        scheduled_count = sum(1 for j in jobs if j["status"] in ("scheduled", "uploading"))
+        return {
+            "jobs": jobs,
+            "scheduled_count": scheduled_count,
+            "counts": stats["counts"],
+            "published_24h": stats["published_24h"],
+        }
+
+    @application.post("/api/publish/queue")
+    def api_publish_enqueue(payload: PublishQueueRequest):
+        cid = _clean_id(payload.clip_id)
+        if not cid:
+            raise HTTPException(status_code=400, detail="clip_id is required")
+
+        shorts_dir = _shorts_dir(repo_root)
+        mp4_path = os.path.join(shorts_dir, f"{cid}.mp4")
+        if not os.path.isfile(mp4_path):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Exported MP4 not found for '{cid}'. Export the clip in Clip Editor first.",
+            )
+
+        manifest_path = os.path.join(shorts_dir, f"{cid}.manifest.json")
+        manifest: Dict[str, Any] = {}
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+            except Exception:
+                manifest = {}
+
+        if not payload.platforms:
+            raise HTTPException(status_code=400, detail="Select at least one target platform")
+
+        for plat in payload.platforms:
+            if plat.strip().lower() not in PUBLISH_PLATFORMS:
+                raise HTTPException(status_code=400, detail=f"Unsupported platform: {plat}")
+
+        default_title = (
+            payload.title
+            or (manifest.get("hookCard") or {}).get("text")
+            or manifest.get("title")
+            or cid
+        )
+        default_tags = payload.tags if payload.tags is not None else (
+            ["Gaming", manifest.get("gameBadge") or "Shorts"]
+        )
+        default_hashtags = payload.hashtags if payload.hashtags is not None else [
+            "Gaming",
+            re.sub(r"[^a-zA-Z0-9]", "", str(manifest.get("gameBadge") or "Gameplay")),
+            "Shorts",
+        ]
+
+        mode = (payload.mode or "now").strip().lower()
+        status_to_use = "draft" if mode == "draft" else "scheduled"
+        sched_epoch = _parse_schedule_epoch(payload.scheduled_at) if mode == "schedule" else None
+
+        pq = get_publish_queue()
+        created: List[Dict[str, Any]] = []
+        for plat in payload.platforms:
+            job = pq.enqueue(
+                clip_id=cid,
+                video_path=mp4_path,
+                platform=plat,
+                title=str(default_title),
+                caption=str(payload.caption or ""),
+                tags=[str(t) for t in default_tags if str(t).strip()],
+                hashtags=[str(h) for h in default_hashtags if str(h).strip()],
+                visibility=payload.visibility,
+                include_shorts_tag=payload.include_shorts_tag,
+                status=status_to_use,
+                scheduled_at=sched_epoch,
+                publish_at_iso=payload.publish_at_iso,
+                minutes_between_posts=payload.minutes_between_posts,
+                daily_post_limit=payload.daily_post_limit,
+                dry_run=payload.dry_run,
+            )
+            created.append(job)
+
+        if mode == "now":
+            # Process immediate dry-run / urgent jobs promptly without blocking response
+            pq.trigger_tick()
+
+        return {"status": "ok", "jobs": created, "count": len(created)}
+
+    @application.post("/api/publish/queue/{pub_id}/cancel")
+    def api_publish_cancel(pub_id: str):
+        pq = get_publish_queue()
+        job = pq.cancel_job(pub_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Publish job '{pub_id}' not found")
+        return {"status": "ok", "job": job}
+
+    @application.post("/api/publish/queue/{pub_id}/retry")
+    def api_publish_retry(pub_id: str):
+        pq = get_publish_queue()
+        job = pq.retry_job(pub_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Publish job '{pub_id}' not found")
+        return {"status": "ok", "job": job}
 
     # -----------------------------------------------------------------------
     # 5. File Upload & HTTP Range Media Serving

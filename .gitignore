@@ -49,6 +49,7 @@ yarn-error.log*
 
 # Media and Output directories (Video files are large & binary)
 output/
+output/tmp/tokens/
 _archive/
 *.mp4
 *.mkv

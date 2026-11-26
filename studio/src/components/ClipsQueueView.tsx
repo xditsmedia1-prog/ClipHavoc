@@ -13,6 +13,7 @@ import {
   RefreshCw,
   RotateCcw,
   Scissors,
+  Send,
   Terminal,
   X,
   XCircle,
@@ -25,6 +26,7 @@ interface ClipsQueueViewProps {
   onCancelJob: (jobId: string) => void;
   onRetryJob: (jobId: string) => void;
   onEditClip: (clipId: string) => void;
+  onSendToPublish: (clipId: string) => void;
   onRefresh: () => void;
 }
 
@@ -53,6 +55,7 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
   onCancelJob,
   onRetryJob,
   onEditClip,
+  onSendToPublish,
   onRefresh,
 }) => {
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
@@ -396,6 +399,17 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
                         className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-200"
                       >
                         <ImageIcon className="w-4 h-4" />
+                      </button>
+                    )}
+                    {clip.has_mp4 && clip.video_url && (
+                      <button
+                        type="button"
+                        onClick={() => onSendToPublish(clip.id)}
+                        title="Send to Publish Portal"
+                        className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 text-xs font-semibold transition"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        Send to Publish
                       </button>
                     )}
                     {clip.has_mp4 && clip.video_url && (

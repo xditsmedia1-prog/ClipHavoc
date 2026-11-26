@@ -9,6 +9,9 @@ import {
   JobRecord,
   LiveRadarResponse,
   PacingModeId,
+  PublishAccountsResponse,
+  PublishPlatformId,
+  PublishQueueResponse,
   StudioSettingsResponse,
   WatchlistData,
   Word,
@@ -265,5 +268,77 @@ export async function watchLiveVod(payload: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+}
+
+export async function getPublishAccounts(): Promise<PublishAccountsResponse> {
+  return jsonFetch<PublishAccountsResponse>(`${API_BASE}/publish/accounts`);
+}
+
+export async function savePublishAccountConfig(
+  platform: PublishPlatformId,
+  payload: Record<string, any>
+): Promise<PublishAccountsResponse & { status: string }> {
+  return jsonFetch(`${API_BASE}/publish/accounts/${encodeURIComponent(platform)}/config`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function testPublishAccount(
+  platform: PublishPlatformId
+): Promise<{ ok: boolean; platform: string; account_name: string; message: string }> {
+  return jsonFetch(`${API_BASE}/publish/accounts/${encodeURIComponent(platform)}/test`, {
+    method: 'POST',
+  });
+}
+
+export async function getYouTubeOAuthUrl(): Promise<{
+  auth_url: string;
+  redirect_uri: string;
+  state: string;
+}> {
+  return jsonFetch(`${API_BASE}/publish/youtube/oauth-url`, {
+    method: 'POST',
+  });
+}
+
+export async function getPublishQueue(limit = 100): Promise<PublishQueueResponse> {
+  return jsonFetch<PublishQueueResponse>(`${API_BASE}/publish/queue?limit=${limit}`);
+}
+
+export async function enqueuePublishJobs(payload: {
+  clip_id: string;
+  platforms: PublishPlatformId[];
+  title: string;
+  caption: string;
+  tags: string[];
+  hashtags: string[];
+  visibility: 'public' | 'unlisted' | 'private';
+  include_shorts_tag: boolean;
+  mode: 'now' | 'schedule' | 'draft';
+  scheduled_at?: string | number | null;
+  publish_at_iso?: string | null;
+  minutes_between_posts: number;
+  daily_post_limit: number;
+  dry_run: boolean;
+}): Promise<{ status: string; jobs: PublishQueueResponse['jobs']; count: number }> {
+  return jsonFetch(`${API_BASE}/publish/queue`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function cancelPublishJob(pubId: string): Promise<{ status: string; job: any }> {
+  return jsonFetch(`${API_BASE}/publish/queue/${encodeURIComponent(pubId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export async function retryPublishJob(pubId: string): Promise<{ status: string; job: any }> {
+  return jsonFetch(`${API_BASE}/publish/queue/${encodeURIComponent(pubId)}/retry`, {
+    method: 'POST',
   });
 }

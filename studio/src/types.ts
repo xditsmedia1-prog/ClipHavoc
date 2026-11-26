@@ -1,4 +1,4 @@
-export type StudioView = 'create' | 'queue' | 'editor' | 'live';
+export type StudioView = 'create' | 'queue' | 'editor' | 'live' | 'publish';
 
 export type ModeId = 'stream_clip' | 'npc_chaos' | 'faceless_guide' | 'comparison_split';
 
@@ -316,4 +316,56 @@ export interface LiveRadarResponse {
     status: string;
     job_id?: string | null;
   }>;
+}
+
+export type PublishPlatformId = 'youtube' | 'instagram' | 'webhook';
+
+export type PublishStatusId = 'draft' | 'scheduled' | 'uploading' | 'published' | 'failed' | 'canceled';
+
+export interface PublishAccountInfo {
+  platform: PublishPlatformId;
+  label: string;
+  configured: boolean;
+  connected: boolean;
+  channel_title?: string;
+  username?: string;
+  send_mode?: string;
+  fields: Record<string, any>;
+}
+
+export interface PublishAccountsResponse {
+  accounts: Record<PublishPlatformId, PublishAccountInfo>;
+  oauth_callback_url: string;
+}
+
+export interface PublishJobRecord {
+  id: string;
+  clip_id: string;
+  video_path: string;
+  platform: PublishPlatformId;
+  status: PublishStatusId;
+  title: string;
+  caption: string;
+  tags: string[];
+  hashtags: string[];
+  visibility: 'public' | 'unlisted' | 'private';
+  include_shorts_tag: boolean;
+  scheduled_at?: number | null;
+  publish_at_iso?: string | null;
+  minutes_between_posts: number;
+  daily_post_limit: number;
+  dry_run: boolean;
+  published_url: string;
+  remote_id: string;
+  error?: string | null;
+  created_at: number;
+  updated_at: number;
+  published_at?: number | null;
+}
+
+export interface PublishQueueResponse {
+  jobs: PublishJobRecord[];
+  scheduled_count: number;
+  counts: Record<string, number>;
+  published_24h: Record<string, number>;
 }

@@ -3,6 +3,7 @@ import {
   cancelJob,
   createJob,
   getHealth,
+  getPublishQueue,
   getSettings,
   listClips,
   listCreators,
@@ -14,6 +15,7 @@ import { ClipEditorView } from './components/ClipEditorView';
 import { ClipsQueueView } from './components/ClipsQueueView';
 import { CreateClipsView } from './components/CreateClipsView';
 import { LiveStreamsView } from './components/LiveStreamsView';
+import { PublishPortalView } from './components/PublishPortalView';
 import { SettingsModal } from './components/SettingsModal';
 import { SidebarNav } from './components/SidebarNav';
 import { TopHealthStrip } from './components/TopHealthStrip';
@@ -38,6 +40,8 @@ export const App: React.FC = () => {
   const [creators, setCreators] = useState<Record<string, CreatorProfile>>({});
   const [settings, setSettings] = useState<StudioSettingsResponse | null>(null);
   const [liveCount, setLiveCount] = useState<number>(0);
+  const [scheduledPublishCount, setScheduledPublishCount] = useState<number>(0);
+  const [publishClipId, setPublishClipId] = useState<string>('');
 
   const [selectedClipId, setSelectedClipId] = useState<string>('');
   const [prefillInput, setPrefillInput] = useState<{ url: string; streamer?: string; ts: number } | null>(null);
@@ -60,16 +64,18 @@ export const App: React.FC = () => {
 
   const refreshData = useCallback(async () => {
     try {
-      const [jobsRes, clipsRes, creatorsRes, settingsRes] = await Promise.all([
+      const [jobsRes, clipsRes, creatorsRes, settingsRes, pubRes] = await Promise.all([
         listJobs(50),
         listClips(),
         listCreators(),
         getSettings(),
+        getPublishQueue(50).catch(() => ({ scheduled_count: 0 })),
       ]);
       setJobs(jobsRes.jobs || []);
       setClips(clipsRes);
       setCreators(creatorsRes);
       setSettings(settingsRes);
+      setScheduledPublishCount(pubRes.scheduled_count || 0);
       if (clipsRes.length > 0 && (!selectedClipId || !clipsRes.some((c) => c.id === selectedClipId))) {
         setSelectedClipId(clipsRes[0].id);
       }
@@ -171,6 +177,11 @@ export const App: React.FC = () => {
     setActiveView('create');
   };
 
+  const handleSendToPublish = (clipId: string) => {
+    setPublishClipId(clipId);
+    setActiveView('publish');
+  };
+
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
   const runningJob = activeJobs.find((j) => j.status === 'running');
   const selectedClip = clips.find((c) => c.id === selectedClipId);
@@ -191,6 +202,7 @@ export const App: React.FC = () => {
           runningJobStage={runningJob ? `${runningJob.mode}: ${runningJob.stage}` : undefined}
           activeClipTitle={selectedClip?.title}
           liveStreamCount={liveCount}
+          scheduledPublishCount={scheduledPublishCount}
           onOpenSettings={() => setIsSettingsOpen(true)}
         />
 
@@ -213,6 +225,7 @@ export const App: React.FC = () => {
               onCancelJob={handleCancelJob}
               onRetryJob={handleRetryJob}
               onEditClip={handleOpenClipEditor}
+              onSendToPublish={handleSendToPublish}
               onRefresh={refreshData}
             />
           )}
@@ -228,6 +241,7 @@ export const App: React.FC = () => {
               onSelectClip={setSelectedClipId}
               onReexportQueued={handleReexportQueued}
               onCreatorsUpdated={() => listCreators().then(setCreators).catch(() => {})}
+              onSendToPublish={handleSendToPublish}
             />
           )}
 
@@ -236,6 +250,14 @@ export const App: React.FC = () => {
               onSendToCreateClips={handleSendStreamToCreate}
               onLiveCountChange={setLiveCount}
               onWatcherQueued={refreshData}
+            />
+          )}
+
+          {activeView === 'publish' && (
+            <PublishPortalView
+              clips={clips}
+              initialClipId={publishClipId}
+              onScheduledCountChange={setScheduledPublishCount}
             />
           )}
         </main>

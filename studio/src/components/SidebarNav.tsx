@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clapperboard, Cpu, Film, Radio, Scissors, Settings } from 'lucide-react';
+import { Clapperboard, Cpu, Film, Radio, Scissors, Send, Settings } from 'lucide-react';
 import { StudioView } from '../types';
 
 interface SidebarNavProps {
@@ -9,6 +9,7 @@ interface SidebarNavProps {
   runningJobStage?: string;
   activeClipTitle?: string;
   liveStreamCount?: number;
+  scheduledPublishCount?: number;
   onOpenSettings: () => void;
 }
 
@@ -19,6 +20,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   runningJobStage,
   activeClipTitle,
   liveStreamCount = 0,
+  scheduledPublishCount = 0,
   onOpenSettings,
 }) => {
   const navItems: Array<{
@@ -53,6 +55,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       icon: <Radio className="w-4 h-4" />,
       badge: liveStreamCount > 0 ? liveStreamCount : undefined,
       liveDot: liveStreamCount > 0,
+    },
+    {
+      id: 'publish',
+      label: 'Publish',
+      icon: <Send className="w-4 h-4" />,
+      badge: scheduledPublishCount > 0 ? scheduledPublishCount : undefined,
+      accent: scheduledPublishCount > 0,
     },
   ];
 

@@ -1,12 +1,14 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   Download,
   FileEdit,
   Film,
+  HardDrive,
   Image as ImageIcon,
   Loader2,
   Play,
@@ -14,11 +16,14 @@ import {
   RotateCcw,
   Scissors,
   Send,
+  Sparkles,
   Terminal,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
-import { ClipSummary, JobRecord } from '../types';
+import { bulkDeleteClips, getStorageSummary, purgeOrphanTemp } from '../api';
+import { ClipSummary, JobRecord, StorageSummary } from '../types';
 
 interface ClipsQueueViewProps {
   jobs: JobRecord[];
@@ -27,6 +32,7 @@ interface ClipsQueueViewProps {
   onRetryJob: (jobId: string) => void;
   onEditClip: (clipId: string) => void;
   onSendToPublish: (clipId: string) => void;
+  onStorageChanged?: () => void;
   onRefresh: () => void;
 }
 
@@ -56,18 +62,52 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
   onRetryJob,
   onEditClip,
   onSendToPublish,
+  onStorageChanged,
   onRefresh,
 }) => {
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({});
   const [statusFilter, setStatusFilter] = useState<'all' | 'draft' | 'exported'>('all');
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+  const [storage, setStorage] = useState<StorageSummary | null>(null);
+  const [purgingOrphans, setPurgingOrphans] = useState(false);
+  const [deletingBulk, setDeletingBulk] = useState(false);
+  const [confirmBulkOpen, setConfirmBulkOpen] = useState(false);
+  const [storageToast, setStorageToast] = useState<string | null>(null);
+  const [storageErr, setStorageErr] = useState<string | null>(null);
   const [previewModal, setPreviewModal] = useState<{
+    clipId?: string;
     title: string;
     videoUrl?: string | null;
     sheetUrl?: string | null;
   } | null>(null);
 
+  const loadStorage = useCallback(async () => {
+    try {
+      const s = await getStorageSummary();
+      setStorage(s);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    loadStorage();
+  }, [loadStorage, clips.length]);
+
+  // Prune selection if clip list shrinks
+  useEffect(() => {
+    const valid = new Set(clips.map((c) => c.id));
+    setSelectedClipIds((prev) => prev.filter((id) => valid.has(id)));
+  }, [clips]);
+
   const toggleLog = (id: string) => {
     setExpandedLogs((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const toggleSelect = (clipId: string) => {
+    setSelectedClipIds((prev) =>
+      prev.includes(clipId) ? prev.filter((id) => id !== clipId) : [...prev, clipId]
+    );
   };
 
   const filteredClips = clips.filter((c) => {
@@ -75,27 +115,138 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
     return c.status === statusFilter;
   });
 
+  const selectedClips = useMemo(
+    () => clips.filter((c) => selectedClipIds.includes(c.id)),
+    [clips, selectedClipIds]
+  );
+
+  const selectedApproxMb = useMemo(() => {
+    return selectedClips.reduce(
+      (acc, c) => acc + Number(c.disk_mb || 0) + Number(c.unreferenced_raw_mb || 0),
+      0
+    );
+  }, [selectedClips]);
+
+  const handlePurgeOrphans = async () => {
+    setPurgingOrphans(true);
+    setStorageErr(null);
+    setStorageToast(null);
+    try {
+      const res = await purgeOrphanTemp();
+      setStorageToast(
+        `Cleaned ${res.deleted_items} orphan temp item(s) (${res.deleted_file_count} files, freed ${res.freed_mb.toFixed(
+          1
+        )} MB).`
+      );
+      await loadStorage();
+      onRefresh();
+      if (onStorageChanged) onStorageChanged();
+    } catch (err: any) {
+      setStorageErr(err?.message || 'Failed purging orphan temp');
+    } finally {
+      setPurgingOrphans(false);
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (selectedClipIds.length === 0) return;
+    // Unmount active preview modal before file removal to avoid Windows file locks
+    if (previewModal?.clipId && selectedClipIds.includes(previewModal.clipId)) {
+      setPreviewModal(null);
+    }
+    setDeletingBulk(true);
+    setStorageErr(null);
+    setStorageToast(null);
+    try {
+      const res = await bulkDeleteClips(selectedClipIds, true);
+      setConfirmBulkOpen(false);
+      setSelectedClipIds([]);
+      const msgParts = [
+        `Deleted ${res.deleted_clips.length} clip(s) (${res.deleted_file_count} files, freed ${res.freed_mb.toFixed(
+          1
+        )} MB).`,
+      ];
+      if (res.skipped_active.length > 0) {
+        msgParts.push(`Skipped active: ${res.skipped_active.join(', ')}.`);
+      }
+      setStorageToast(msgParts.join(' '));
+      if (res.errors.length > 0) {
+        setStorageErr(res.errors.join(' | '));
+      }
+      await loadStorage();
+      onRefresh();
+      if (onStorageChanged) onStorageChanged();
+    } catch (err: any) {
+      setStorageErr(err?.message || 'Bulk delete failed');
+    } finally {
+      setDeletingBulk(false);
+    }
+  };
+
   const draftCount = clips.filter((c) => c.status === 'draft').length;
   const exportedCount = clips.filter((c) => c.status === 'exported').length;
 
   return (
-    <div className="h-full overflow-y-auto p-6 space-y-6">
-      <div className="flex items-center justify-between">
+    <div className="h-full overflow-y-auto p-6 pb-24 space-y-6 relative">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-white">My Clips & Live Queue</h1>
           <p className="text-xs text-zinc-400 mt-0.5">
             Draft manifests and exported 1080×1920 shorts (`output/shorts/`).
+            {storage && (
+              <span className="ml-2 font-mono text-zinc-300">
+                Shorts: {storage.shorts_mb.toFixed(1)} MB • Temp: {storage.tmp_mb.toFixed(1)} MB • F: Free {storage.f_free_gb.toFixed(1)} GB
+              </span>
+            )}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-200"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handlePurgeOrphans}
+            disabled={purgingOrphans}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-xs font-semibold text-amber-200 disabled:opacity-50"
+          >
+            {purgingOrphans ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5" />
+            )}
+            Clean Orphan Temp ({storage ? `${storage.orphan_mb.toFixed(1)} MB` : '...'})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onRefresh();
+              loadStorage();
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-200"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {storageToast && (
+        <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <HardDrive className="w-4 h-4 shrink-0" />
+            {storageToast}
+          </span>
+          <button type="button" onClick={() => setStorageToast(null)} className="text-emerald-300 hover:text-white">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+      {storageErr && (
+        <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-xs text-red-200 flex items-center justify-between gap-2">
+          <span>{storageErr}</span>
+          <button type="button" onClick={() => setStorageErr(null)} className="text-red-300 hover:text-white">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Live Job Queue Section */}
       <section className="space-y-3">
@@ -259,8 +410,37 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
       {/* Finished & Draft Clips Grid */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Clips ({filteredClips.length})
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              Clips ({filteredClips.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedClipIds(filteredClips.map((c) => c.id))}
+              disabled={filteredClips.length === 0}
+              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-zinc-300 disabled:opacity-40"
+            >
+              Select All
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedClipIds(clips.filter((c) => c.status === 'draft').map((c) => c.id))
+              }
+              disabled={draftCount === 0}
+              className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-zinc-300 disabled:opacity-40"
+            >
+              Select Drafts
+            </button>
+            {selectedClipIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedClipIds([])}
+                className="px-2 py-0.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-zinc-400"
+              >
+                Clear ({selectedClipIds.length})
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-1.5 text-xs">
             {(
@@ -294,6 +474,7 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {filteredClips.map((clip) => {
               const isDraft = clip.status === 'draft';
+              const isSelected = selectedClipIds.includes(clip.id);
               // Zero-404 guard: show review sheet if has_sheet, else source preview frame if has_source_frame
               const thumbUrl = clip.has_sheet && clip.sheet_url
                 ? clip.sheet_url
@@ -304,7 +485,11 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
               return (
                 <div
                   key={clip.id}
-                  className="rounded-2xl bg-dark-surface border border-white/10 overflow-hidden flex flex-col justify-between hover:border-white/25 transition"
+                  className={`rounded-2xl bg-dark-surface border overflow-hidden flex flex-col justify-between transition ${
+                    isSelected
+                      ? 'border-amber-500/80 ring-2 ring-amber-500/30'
+                      : 'border-white/10 hover:border-white/25'
+                  }`}
                 >
                   <div>
                     {/* Thumbnail Header */}
@@ -318,7 +503,18 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
                       ) : (
                         <Film className="w-10 h-10 text-zinc-700" />
                       )}
-                      <div className="absolute top-2 left-2 flex gap-1.5">
+                      <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                        <label
+                          className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-black/80 border border-white/25 cursor-pointer hover:border-amber-400"
+                          title="Select clip for bulk action"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelect(clip.id)}
+                            className="accent-amber-500 w-3.5 h-3.5 cursor-pointer"
+                          />
+                        </label>
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] font-bold border uppercase flex items-center gap-1 ${
                             isDraft
@@ -331,6 +527,11 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
                         </span>
                         <span className="px-2 py-0.5 rounded bg-black/80 text-[10px] font-mono text-zinc-200 border border-white/10">
                           {clip.layout_preset}
+                        </span>
+                      </div>
+                      <div className="absolute top-2 right-2">
+                        <span className="px-2 py-0.5 rounded bg-black/85 text-[10px] font-mono text-sky-300 border border-sky-500/30">
+                          {(clip.disk_mb ?? 0).toFixed(1)} MB
                         </span>
                       </div>
                       <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-black/80 text-[10px] font-mono text-white">
@@ -376,6 +577,7 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
                         type="button"
                         onClick={() =>
                           setPreviewModal({
+                            clipId: clip.id,
                             title: clip.title,
                             videoUrl: clip.video_url,
                           })
@@ -391,6 +593,7 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
                         type="button"
                         onClick={() =>
                           setPreviewModal({
+                            clipId: clip.id,
                             title: `${clip.title} (Review Sheet)`,
                             sheetUrl: clip.sheet_url,
                           })
@@ -429,6 +632,92 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* Sticky Multi-Select Bulk Action Bar */}
+      {selectedClipIds.length > 0 && (
+        <div className="sticky bottom-3 z-30 mx-auto max-w-3xl p-3.5 rounded-2xl bg-[#131319]/95 backdrop-blur-md border border-amber-500/50 shadow-2xl flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs">
+            <CheckSquare className="w-4 h-4 text-amber-400" />
+            <span className="font-bold text-white">
+              {selectedClipIds.length} clip{selectedClipIds.length > 1 ? 's' : ''} selected
+            </span>
+            <span className="text-zinc-400 font-mono">· ~{selectedApproxMb.toFixed(1)} MB</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedClipIds([])}
+              className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-300"
+            >
+              Cancel Selection
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmBulkOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-red-500 hover:bg-red-400 text-white font-bold text-xs shadow-lg shadow-red-500/20"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Delete Selected (All Files & Temp)
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Delete Confirmation Modal */}
+      {confirmBulkOpen && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-[#111115] border border-red-500/40 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-bold text-red-200">
+                <Trash2 className="w-4 h-4 text-red-400" />
+                <span>Permanently Delete {selectedClipIds.length} Selected Clip(s)?</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmBulkOpen(false)}
+                className="p-1 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-xs text-zinc-300 space-y-2">
+              <p>
+                Estimated reclaimable space: <strong className="text-amber-300">~{selectedApproxMb.toFixed(1)} MB</strong>.
+              </p>
+              <p className="text-zinc-400">
+                For each selected clip, this deletes final MP4s, `.manifest.json`, `_metadata.json`, `_sheet.jpg`, cached `output/tmp/` frames & slices, `remotion/public/job/` files, and any raw VOD / uploaded video no longer referenced by other clips. Currently active jobs are automatically skipped.
+              </p>
+              <div className="max-h-32 overflow-y-auto p-2.5 rounded-xl bg-black/60 border border-white/10 font-mono text-[11px] text-zinc-300 space-y-0.5">
+                {selectedClips.map((c) => (
+                  <div key={c.id} className="flex justify-between">
+                    <span className="truncate">{c.id}</span>
+                    <span className="text-zinc-400 ml-2">{(c.disk_mb ?? 0).toFixed(1)} MB</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmBulkOpen(false)}
+                disabled={deletingBulk}
+                className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmBulkDelete}
+                disabled={deletingBulk}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-500 hover:bg-red-400 text-white font-bold text-xs disabled:opacity-50"
+              >
+                {deletingBulk && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Delete All Files & Temp
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Lightweight Native MP4 / Sheet Preview Modal */}
       {previewModal && (

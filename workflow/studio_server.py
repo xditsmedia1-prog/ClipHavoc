@@ -87,6 +87,13 @@ from workflow.core.publisher import (
     test_webhook_connection,
     test_youtube_connection,
 )
+from workflow.core.storage_cleaner import (
+    _all_manifests_refs,
+    delete_clips,
+    get_storage_summary,
+    inspect_clip_footprint,
+    purge_orphan_temp,
+)
 from workflow.core.media_guard import probe_best_h264_encoder
 from workflow.core.tts_client import DEFAULT_VOICE_REF, DEFAULT_VOICE_REF_TEXT, resolve_qwen_python
 from workflow.media_utils import FFMPEG_BIN
@@ -893,6 +900,11 @@ class PublishQueueRequest(BaseModel):
     dry_run: bool = False
 
 
+class BulkDeleteClipsPayload(BaseModel):
+    clip_ids: List[str]
+    delete_unreferenced_raw: bool = True
+
+
 # ---------------------------------------------------------------------------
 # App Factory (Supports Live Server & Isolated Tests Cleanly)
 # ---------------------------------------------------------------------------
@@ -1098,7 +1110,35 @@ def create_app(
     # -----------------------------------------------------------------------
     # 3. Clips Scanning, Detail, Source Frame & Fast Re-Export
     # -----------------------------------------------------------------------
-    def _build_clip_summary(stem: str, manifest_path: str) -> Optional[Dict[str, Any]]:
+    def _collect_active_ids() -> tuple:
+        active_job_ids: set = set()
+        active_clip_ids: set = set()
+        try:
+            jq = get_queue()
+            for j in jq.list_jobs(limit=100):
+                if j.get("status") in ("queued", "running"):
+                    active_job_ids.add(str(j["id"]))
+                    if j.get("clip_id"):
+                        active_clip_ids.add(str(j["clip_id"]))
+                    for cid in (j.get("result") or {}).get("clip_ids") or []:
+                        if cid:
+                            active_clip_ids.add(str(cid))
+        except Exception:
+            pass
+        try:
+            pq = get_publish_queue()
+            for pj in pq.list_jobs(limit=100):
+                if pj.get("status") == "uploading" and pj.get("clip_id"):
+                    active_clip_ids.add(str(pj["clip_id"]))
+        except Exception:
+            pass
+        return active_job_ids, active_clip_ids
+
+    def _build_clip_summary(
+        stem: str,
+        manifest_path: str,
+        all_refs: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
         try:
             with open(manifest_path, "r", encoding="utf-8") as mf:
                 data = json.load(mf)
@@ -1143,6 +1183,8 @@ def create_app(
         raw_status = str(data.get("status") or "").lower()
         clip_status = raw_status if raw_status in ("draft", "exported") else ("exported" if has_mp4 else "draft")
 
+        fp = inspect_clip_footprint(stem, repo_root=repo_root, _all_refs=all_refs)
+
         return {
             "id": stem,
             "clip_id": stem,
@@ -1168,6 +1210,10 @@ def create_app(
             "has_source_frame": has_source_frame,
             "has_transcript": has_transcript,
             "has_cached_source": bool(cached_src),
+            "disk_bytes": fp["own_bytes"],
+            "disk_mb": fp["own_mb"],
+            "raw_shared": fp["shared_with_other_clips"],
+            "unreferenced_raw_mb": fp["unreferenced_raw_mb"],
             "audio_qa": meta.get("audio_qa") if isinstance(meta, dict) else None,
             "game_badge": data.get("gameBadge", ""),
             "modified_at": iso_time,
@@ -1177,16 +1223,44 @@ def create_app(
     @application.get("/api/clips")
     def api_list_clips():
         shorts_dir = _shorts_dir(repo_root)
+        all_refs = _all_manifests_refs(repo_root)
         clips: List[Dict[str, Any]] = []
         for fn in os.listdir(shorts_dir):
             if not fn.endswith(".manifest.json"):
                 continue
             stem = fn[:-14]
-            summary = _build_clip_summary(stem, os.path.join(shorts_dir, fn))
+            summary = _build_clip_summary(stem, os.path.join(shorts_dir, fn), all_refs=all_refs)
             if summary:
                 clips.append(summary)
         clips.sort(key=lambda c: c["modified_timestamp"], reverse=True)
         return {"ok": True, "clips": clips}
+
+    @application.get("/api/storage/summary")
+    def api_storage_summary():
+        active_jobs, active_clips = _collect_active_ids()
+        return {"ok": True, **get_storage_summary(active_jobs, active_clips, repo_root=repo_root)}
+
+    @application.post("/api/storage/purge-orphans")
+    def api_storage_purge_orphans():
+        active_jobs, active_clips = _collect_active_ids()
+        res = purge_orphan_temp(active_jobs, active_clips, repo_root=repo_root)
+        _HEALTH_CACHE["ts"] = 0.0
+        return {"ok": True, **res}
+
+    @application.post("/api/clips/bulk-delete")
+    def api_clips_bulk_delete(payload: BulkDeleteClipsPayload):
+        clean_ids = [_clean_id(c) for c in (payload.clip_ids or []) if _clean_id(c)]
+        if not clean_ids:
+            raise HTTPException(status_code=400, detail="Provide at least one clip_id")
+        _, active_clips = _collect_active_ids()
+        res = delete_clips(
+            clip_ids=clean_ids,
+            delete_unreferenced_raw=payload.delete_unreferenced_raw,
+            active_clip_ids=active_clips,
+            repo_root=repo_root,
+        )
+        _HEALTH_CACHE["ts"] = 0.0
+        return {"ok": True, **res}
 
     @application.get("/api/projects")
     def api_list_projects_compat():

@@ -135,6 +135,10 @@ export interface ClipSummary {
   has_source_frame: boolean;
   has_transcript: boolean;
   has_cached_source: boolean;
+  disk_bytes?: number;
+  disk_mb?: number;
+  raw_shared?: boolean;
+  unreferenced_raw_mb?: number;
   audio_qa: AudioQA | null;
   game_badge: string;
   modified_at: string;
@@ -368,4 +372,36 @@ export interface PublishQueueResponse {
   scheduled_count: number;
   counts: Record<string, number>;
   published_24h: Record<string, number>;
+}
+
+export interface StorageSummary {
+  ok: boolean;
+  shorts_bytes: number;
+  shorts_mb: number;
+  tmp_bytes: number;
+  tmp_mb: number;
+  orphan_bytes: number;
+  orphan_mb: number;
+  orphan_count: number;
+  f_free_bytes: number;
+  f_free_gb: number;
+}
+
+export interface BulkDeleteResponse {
+  ok: boolean;
+  deleted_clips: string[];
+  skipped_active: string[];
+  deleted_file_count: number;
+  freed_bytes: number;
+  freed_mb: number;
+  errors: string[];
+}
+
+export interface PurgeOrphansResponse {
+  ok: boolean;
+  deleted_items: number;
+  deleted_file_count: number;
+  freed_bytes: number;
+  freed_mb: number;
+  errors: string[];
 }

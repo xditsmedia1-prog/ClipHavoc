@@ -12,6 +12,9 @@ import {
   PublishAccountsResponse,
   PublishPlatformId,
   PublishQueueResponse,
+  BulkDeleteResponse,
+  PurgeOrphansResponse,
+  StorageSummary,
   StudioSettingsResponse,
   WatchlistData,
   Word,
@@ -339,6 +342,30 @@ export async function cancelPublishJob(pubId: string): Promise<{ status: string;
 
 export async function retryPublishJob(pubId: string): Promise<{ status: string; job: any }> {
   return jsonFetch(`${API_BASE}/publish/queue/${encodeURIComponent(pubId)}/retry`, {
+    method: 'POST',
+  });
+}
+
+export async function getStorageSummary(): Promise<StorageSummary> {
+  return jsonFetch<StorageSummary>(`${API_BASE}/storage/summary`);
+}
+
+export async function bulkDeleteClips(
+  clipIds: string[],
+  deleteUnreferencedRaw = true
+): Promise<BulkDeleteResponse> {
+  return jsonFetch<BulkDeleteResponse>(`${API_BASE}/clips/bulk-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      clip_ids: clipIds,
+      delete_unreferenced_raw: deleteUnreferencedRaw,
+    }),
+  });
+}
+
+export async function purgeOrphanTemp(): Promise<PurgeOrphansResponse> {
+  return jsonFetch<PurgeOrphansResponse>(`${API_BASE}/storage/purge-orphans`, {
     method: 'POST',
   });
 }

@@ -182,6 +182,19 @@ export const App: React.FC = () => {
     setActiveView('publish');
   };
 
+  const handleClipDeleted = (deletedId: string) => {
+    setClips((prev) => {
+      const next = prev.filter((c) => c.id !== deletedId);
+      setSelectedClipId((cur) => (cur === deletedId ? (next[0]?.id || '') : cur));
+      return next;
+    });
+    if (publishClipId === deletedId) {
+      setPublishClipId('');
+    }
+    refreshHealth(true);
+    refreshData();
+  };
+
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
   const runningJob = activeJobs.find((j) => j.status === 'running');
   const selectedClip = clips.find((c) => c.id === selectedClipId);
@@ -226,6 +239,10 @@ export const App: React.FC = () => {
               onRetryJob={handleRetryJob}
               onEditClip={handleOpenClipEditor}
               onSendToPublish={handleSendToPublish}
+              onStorageChanged={() => {
+                refreshHealth(true);
+                refreshData();
+              }}
               onRefresh={refreshData}
             />
           )}
@@ -242,6 +259,7 @@ export const App: React.FC = () => {
               onReexportQueued={handleReexportQueued}
               onCreatorsUpdated={() => listCreators().then(setCreators).catch(() => {})}
               onSendToPublish={handleSendToPublish}
+              onClipDeleted={handleClipDeleted}
             />
           )}
 

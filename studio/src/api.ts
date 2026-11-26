@@ -1,12 +1,16 @@
 import {
   ClipDetail,
+  ClipManifest,
   ClipSummary,
   CreateJobPayload,
   CreatorProfile,
   CropBox,
   HealthSnapshot,
   JobRecord,
+  LiveRadarResponse,
+  PacingModeId,
   StudioSettingsResponse,
+  WatchlistData,
   Word,
 } from './types';
 
@@ -80,31 +84,69 @@ export async function listClips(): Promise<ClipSummary[]> {
   return data.clips || [];
 }
 
-export async function getClip(clipId: string): Promise<ClipDetail> {
-  return jsonFetch<ClipDetail>(`${API_BASE}/clips/${encodeURIComponent(clipId)}`);
+export async function getClip(clipId: string, signal?: AbortSignal): Promise<ClipDetail> {
+  const clean = (clipId || '').trim();
+  if (!clean) {
+    return {
+      ok: true,
+      available: false,
+      clip_id: '',
+      manifest: null,
+      summary: null,
+      glossary: {},
+    };
+  }
+  return jsonFetch<ClipDetail>(`${API_BASE}/clips/${encodeURIComponent(clean)}`, { signal });
 }
 
 export function getClipFrameUrl(clipId: string, t = 1.0): string {
-  return `${API_BASE}/clips/${encodeURIComponent(clipId)}/frame?t=${t}`;
+  const clean = (clipId || '').trim();
+  if (!clean) return '';
+  return `${API_BASE}/clips/${encodeURIComponent(clean)}/frame?t=${t}`;
+}
+
+export interface ClipEditPayload {
+  facecamCrop?: CropBox | null;
+  gameplayCrop?: CropBox | null;
+  faceSizePercent?: number;
+  facePosition?: 'top' | 'bottom';
+  layoutPreset?: string;
+  captionStyle?: string;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  pacingMode?: PacingModeId;
+  playbackSpeed?: number;
+  words?: Word[];
+  applyGlossary?: boolean;
+  saveCreatorLayout?: boolean;
+  creatorName?: string;
+  reviewSheet?: boolean;
+}
+
+export async function patchClipDraft(
+  clipId: string,
+  payload: ClipEditPayload,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; available: boolean; clip_id: string; manifest: ClipManifest | null }> {
+  const clean = (clipId || '').trim();
+  if (!clean) {
+    return { ok: true, available: false, clip_id: '', manifest: null };
+  }
+  return jsonFetch(`${API_BASE}/clips/${encodeURIComponent(clean)}/draft`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
 }
 
 export async function reexportClip(
   clipId: string,
-  payload: {
-    facecamCrop?: CropBox | null;
-    gameplayCrop?: CropBox | null;
-    faceSizePercent?: number;
-    facePosition?: 'top' | 'bottom';
-    layoutPreset?: string;
-    captionStyle?: string;
-    words?: Word[];
-    applyGlossary?: boolean;
-    saveCreatorLayout?: boolean;
-    creatorName?: string;
-    reviewSheet?: boolean;
-  }
-): Promise<{ status: string; clip_id: string; job_id: string; job: JobRecord }> {
-  return jsonFetch(`${API_BASE}/clips/${encodeURIComponent(clipId)}/reexport`, {
+  payload: ClipEditPayload
+): Promise<{ status: string; coalesced?: boolean; clip_id: string; job_id: string; job: JobRecord }> {
+  const clean = (clipId || '').trim();
+  if (!clean) throw new Error('clip_id is required');
+  return jsonFetch(`${API_BASE}/clips/${encodeURIComponent(clean)}/reexport`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -175,4 +217,53 @@ export async function uploadMedia(
     throw new Error(`Upload failed (${res.status})`);
   }
   return await res.json();
+}
+
+export async function getLiveStreams(params: {
+  game?: string;
+  q?: string;
+  force?: boolean;
+}): Promise<LiveRadarResponse> {
+  const qs = new URLSearchParams();
+  if (params.game) qs.set('game', params.game);
+  if (params.q) qs.set('q', params.q);
+  if (params.force) qs.set('force', 'true');
+  return jsonFetch<LiveRadarResponse>(`${API_BASE}/live?${qs.toString()}`);
+}
+
+export async function getWatchlist(): Promise<WatchlistData> {
+  const data = await jsonFetch<{ watchlist: WatchlistData }>(`${API_BASE}/live/watchlist`);
+  return data.watchlist;
+}
+
+export async function updateWatchlist(payload: {
+  action: 'add_game' | 'remove_game' | 'add_query' | 'remove_query' | 'add_channel' | 'remove_channel';
+  value?: string;
+  name?: string;
+  handle?: string;
+  game?: string;
+}): Promise<WatchlistData> {
+  const data = await jsonFetch<{ watchlist: WatchlistData }>(`${API_BASE}/live/watchlist`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return data.watchlist;
+}
+
+export async function watchLiveVod(payload: {
+  url: string;
+  mode_action?: 'auto_clip_on_end' | 'capture_recent';
+  duration_sec?: number;
+  streamer?: string;
+  preset?: string;
+  caption_style?: string;
+  clip_count?: number;
+  prepare_only?: boolean;
+}): Promise<any> {
+  return jsonFetch(`${API_BASE}/live/watch-vod`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
 }

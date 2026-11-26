@@ -1,12 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Layers,
   Link2,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
   Play,
+  Scissors,
   Sparkles,
   Upload,
 } from 'lucide-react';
@@ -35,8 +37,11 @@ interface CreateClipsViewProps {
   settings: StudioSettingsResponse | null;
   showSafeZones: boolean;
   onToggleSafeZones: () => void;
+  prefillInput?: { url: string; streamer?: string; ts: number } | null;
   onSubmitJob: (payload: CreateJobPayload) => Promise<void>;
 }
+
+const CLIP_COUNT_PRESETS = [1, 3, 5, 8];
 
 const LayoutThumbIcon: React.FC<{ layout: LayoutPresetId; active: boolean }> = ({ layout, active }) => {
   const stroke = active ? 'border-amber-400' : 'border-zinc-500';
@@ -78,6 +83,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   settings,
   showSafeZones,
   onToggleSafeZones,
+  prefillInput,
   onSubmitJob,
 }) => {
   const [mode, setMode] = useState<ModeId>('stream_clip');
@@ -89,6 +95,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   const [topic, setTopic] = useState<string>('');
   const [streamer, setStreamer] = useState<string>('');
   const [hookText, setHookText] = useState<string>('');
+
+  // Draft-first & multi-clip count controls
+  const [clipCount, setClipCount] = useState<number>(3);
+  const [prepareOnly, setPrepareOnly] = useState<boolean>(true);
 
   const [quality, setQuality] = useState<QualityPresetId>('balanced');
   const [features, setFeatures] = useState<CreateFeatureFlags>({
@@ -121,6 +131,13 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   const [isUploading, setIsUploading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (prefillInput?.url) {
+      setInputSource(prefillInput.url);
+      if (prefillInput.streamer) setStreamer(prefillInput.streamer);
+    }
+  }, [prefillInput]);
 
   const creatorNames = Object.keys(creators);
 
@@ -170,6 +187,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
     setErrorMsg(null);
     setIsSubmitting(true);
     try {
+      const safeCount = Math.max(1, Math.min(15, Math.round(clipCount || 3)));
       await onSubmitJob({
         mode,
         input_source: inputSource.trim(),
@@ -177,6 +195,8 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         caption_style: captionStyle,
         quality_preset: quality,
         features,
+        prepare_only: prepareOnly,
+        clip_count: safeCount,
         streamer: streamer.trim() || undefined,
         hook_text: hookText.trim() || undefined,
         start: startSec ? Number(startSec) : undefined,
@@ -194,8 +214,8 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         tts_engine: mode === 'faceless_guide' || mode === 'comparison_split' ? ttsEngine : undefined,
         voice_ref: voiceRef.trim() || undefined,
         qwen_model: qwenModel,
-        render: true,
-        review_sheet: true,
+        render: !prepareOnly,
+        review_sheet: !prepareOnly,
       });
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to enqueue job');
@@ -207,12 +227,12 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
       {/* Main Form Workspace */}
-      <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6 space-y-6">
+      <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6 space-y-5">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <h1 className="text-xl font-bold text-white">Create Viral Short</h1>
+            <h1 className="text-xl font-bold text-white">Create Viral Shorts</h1>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Non-blocking SQLite worker queue with live Canvas 2D instant preview.
+              Draft-first pipeline prepares editable Hinglish clips before spending GPU/Remotion time.
             </p>
           </div>
           {isRailCollapsed && (
@@ -372,6 +392,72 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
               </div>
             </div>
           )}
+        </div>
+
+        {/* Clip Count Pill Selector + Draft-First Review Toggle */}
+        <div className="p-4 rounded-2xl bg-dark-surface border border-white/10 grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              <Layers className="w-3.5 h-3.5 text-amber-400" />
+              <span>Clip Count Filter (1–15)</span>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              {CLIP_COUNT_PRESETS.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => setClipCount(n)}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border transition ${
+                    clipCount === n
+                      ? 'bg-amber-500 text-black border-amber-400'
+                      : 'bg-dark-control text-zinc-300 border-white/10 hover:border-white/25'
+                  }`}
+                >
+                  {n} {n === 1 ? 'Clip' : 'Clips'}
+                </button>
+              ))}
+              <div className="flex items-center gap-1.5 ml-1">
+                <span className="text-[11px] text-zinc-400">Custom:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={15}
+                  value={clipCount}
+                  onChange={(e) => setClipCount(Math.max(1, Math.min(15, Number(e.target.value) || 1)))}
+                  className="w-16 px-2.5 py-1.5 rounded-xl bg-dark-control border border-white/10 text-xs font-mono text-white text-center"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-dark-control border border-white/10">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                <Scissors className="w-3.5 h-3.5 text-amber-400" />
+                <span>Review in Clip Editor before final export</span>
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-snug">
+                {prepareOnly
+                  ? 'Prepares fast draft clips (crop, Hinglish captions & Canvas preview) — skip Remotion MP4 until approved.'
+                  : 'Directly renders finished 1080×1920 Remotion MP4s right after analysis.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={prepareOnly}
+              onClick={() => setPrepareOnly((v) => !v)}
+              className={`w-12 h-6 rounded-full p-0.5 transition shrink-0 ${
+                prepareOnly ? 'bg-amber-500' : 'bg-zinc-700'
+              }`}
+            >
+              <div
+                className={`w-5 h-5 rounded-full bg-black transition-transform ${
+                  prepareOnly ? 'translate-x-6' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
         </div>
 
         {/* Fast / Balanced / Best Quality Presets + Clickable Feature Tiles */}
@@ -591,7 +677,13 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
             className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-black font-bold text-sm shadow-lg shadow-amber-500/20 transition"
           >
             {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-black" />}
-            <span>{isSubmitting ? 'Queueing Job...' : 'Queue & Generate Short'}</span>
+            <span>
+              {isSubmitting
+                ? 'Queueing...'
+                : prepareOnly
+                ? `Prepare ${clipCount} Draft${clipCount > 1 ? 's' : ''} for Editor`
+                : `Queue & Render ${clipCount} Short${clipCount > 1 ? 's' : ''}`}
+            </span>
           </button>
         </div>
       </form>

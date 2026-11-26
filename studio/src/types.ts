@@ -1,4 +1,4 @@
-export type StudioView = 'create' | 'queue' | 'editor';
+export type StudioView = 'create' | 'queue' | 'editor' | 'live';
 
 export type ModeId = 'stream_clip' | 'npc_chaos' | 'faceless_guide' | 'comparison_split';
 
@@ -7,6 +7,8 @@ export type QualityPresetId = 'fast' | 'balanced' | 'best';
 export type CaptionStyleId = 'viral_pop' | 'gaming_hype' | 'glow_pill' | 'reach_zero_logo';
 
 export type LayoutPresetId = 'split_50_50' | 'split_30_70' | 'full_game' | 'blurred';
+
+export type PacingModeId = 'raw' | 'normal' | 'tight';
 
 export interface CropBox {
   x: number;
@@ -95,6 +97,7 @@ export interface JobRecord {
   last_log: string;
   error?: string | null;
   done: boolean;
+  coalesced?: boolean;
   output_video?: string | null;
   sheet_url?: string | null;
   clip_id?: string | null;
@@ -110,6 +113,7 @@ export interface JobRecord {
 export interface ClipSummary {
   id: string;
   clip_id: string;
+  status: 'draft' | 'exported';
   title: string;
   mode: ModeId | string;
   duration: number;
@@ -117,12 +121,19 @@ export interface ClipSummary {
   caption_style: string;
   layout_preset: string;
   face_size_percent: number;
+  trim_start_sec: number;
+  trim_end_sec: number;
+  pacing_mode: PacingModeId;
+  playback_speed: number;
   words_count: number;
   video_url: string | null;
   sheet_url: string | null;
-  source_frame_url: string | null;
+  source_frame_url: string;
+  has_mp4: boolean;
   has_video: boolean;
   has_sheet: boolean;
+  has_source_frame: boolean;
+  has_transcript: boolean;
   has_cached_source: boolean;
   audio_qa: AudioQA | null;
   game_badge: string;
@@ -131,11 +142,18 @@ export interface ClipSummary {
 }
 
 export interface ClipManifest {
+  status?: 'draft' | 'exported';
   videoSrc?: string;
   topVideoSrc?: string;
   bottomVideoSrc?: string;
+  sourceClipPath?: string;
+  sourceFramePath?: string;
   durationSec: number;
   fps?: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  pacingMode?: PacingModeId;
+  playbackSpeed?: number;
   gameBadge?: string;
   watermark?: string;
   facecamCrop?: CropBox | null;
@@ -174,9 +192,11 @@ export interface ClipManifest {
 }
 
 export interface ClipDetail {
+  ok: boolean;
+  available: boolean;
   clip_id: string;
-  manifest: ClipManifest;
-  summary: ClipSummary;
+  manifest: ClipManifest | null;
+  summary: ClipSummary | null;
   glossary: Record<string, string>;
 }
 
@@ -207,6 +227,8 @@ export interface CreateJobPayload {
   caption_style: CaptionStyleId;
   quality_preset: QualityPresetId;
   features: CreateFeatureFlags;
+  prepare_only?: boolean;
+  clip_count?: number;
   streamer?: string;
   hook_text?: string;
   start?: number;
@@ -258,4 +280,40 @@ export interface StudioSettingsResponse {
     d_cache: string;
     disk: HealthSnapshot['disk'];
   };
+}
+
+export interface LiveStreamItem {
+  video_id: string;
+  title: string;
+  channel: string;
+  game_tag: string;
+  viewers: number;
+  thumbnail: string;
+  url: string;
+  started_at: string;
+  is_live: boolean;
+}
+
+export interface WatchlistData {
+  games: string[];
+  custom_queries: string[];
+  channels: Array<{ name: string; handle: string; game: string }>;
+}
+
+export interface LiveRadarResponse {
+  ok: boolean;
+  streams: LiveStreamItem[];
+  last_updated: number;
+  cache_hit: boolean;
+  cache_age_sec: number;
+  source: string;
+  games: string[];
+  custom_queries: string[];
+  watchers?: Array<{
+    watch_id: string;
+    url: string;
+    streamer: string;
+    status: string;
+    job_id?: string | null;
+  }>;
 }

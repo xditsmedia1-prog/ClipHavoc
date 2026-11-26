@@ -48,7 +48,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 import dotenv
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -56,6 +56,7 @@ from pydantic import BaseModel
 
 from workflow.audio_master import master_and_remux
 from workflow.audio_qa import measure_audio_qa
+from workflow.core.fast_ingest import probe_youtube_metadata
 from workflow.core.hinglish_captions import (
     DEFAULT_GLOSSARY_PATH,
     add_permanent_glossary_entry,
@@ -69,12 +70,20 @@ from workflow.core.job_queue import (
     LANE_REEXPORT,
     JobQueue,
 )
+from workflow.core.live_radar import (
+    capture_live_recent_segment,
+    fetch_live_streams,
+    load_watchlist,
+    update_watchlist,
+)
 from workflow.core.media_guard import probe_best_h264_encoder
 from workflow.core.tts_client import DEFAULT_VOICE_REF, DEFAULT_VOICE_REF_TEXT, resolve_qwen_python
 from workflow.media_utils import FFMPEG_BIN
 from workflow.remotion_bridge import (
     REMOTION_DIR,
     REMOTION_JOB_DIR,
+    extract_preview_frame,
+    prepare_paced_clip_source,
     preprocess_intermediate_panes,
     render_still_review_sheet,
     render_with_remotion,
@@ -167,10 +176,13 @@ def _norm_crop(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
 
 
 def _find_cached_source_clip(clip_id: str, manifest: Optional[Dict[str, Any]] = None, repo_root: str = _REPO_ROOT) -> Optional[str]:
-    candidates: List[str] = [
+    candidates: List[str] = []
+    if manifest and manifest.get("sourceClipPath"):
+        candidates.append(str(manifest["sourceClipPath"]))
+    candidates.extend([
         os.path.join(_tmp_dir(repo_root), clip_id, "source_clip.mp4"),
         os.path.join(repo_root, "remotion", "public", "job", f"{clip_id}_source.mp4"),
-    ]
+    ])
     if manifest and manifest.get("videoSrc"):
         rel = str(manifest["videoSrc"]).lstrip("/\\")
         candidates.append(os.path.join(repo_root, "remotion", "public", rel))
@@ -178,6 +190,34 @@ def _find_cached_source_clip(clip_id: str, manifest: Optional[Dict[str, Any]] = 
         if cand and os.path.isfile(cand):
             return cand
     return None
+
+
+def _get_or_create_placeholder_png(repo_root: str = _REPO_ROOT) -> str:
+    """Create and return a clean 1280x720 dark slate PNG placeholder (never HTTP 404)."""
+    import struct
+    import zlib
+
+    out_path = os.path.join(_tmp_dir(repo_root), "_placeholder_16x9.png")
+    if os.path.isfile(out_path) and os.path.getsize(out_path) > 100:
+        return out_path
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    w, h = 640, 360
+    raw_row = b"\x00" + (b"\x14\x16\x1e" * w)
+    raw_img = raw_row * h
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw_img, level=6))
+        + chunk(b"IEND", b"")
+    )
+    with open(out_path, "wb") as f:
+        f.write(png_bytes)
+    return out_path
 
 
 def _mask_secret(val: str) -> str:
@@ -525,6 +565,16 @@ def _apply_reexport_edits_to_manifest(
     if payload.get("preEffect") is not None and isinstance(payload["preEffect"], dict):
         manifest["preEffect"] = payload["preEffect"]
 
+    # Pacing & Trim fields (non-destructive)
+    if payload.get("trimStartSec") is not None:
+        manifest["trimStartSec"] = round(max(0.0, float(payload["trimStartSec"])), 2)
+    if payload.get("trimEndSec") is not None:
+        manifest["trimEndSec"] = round(max(0.5, float(payload["trimEndSec"])), 2)
+    if payload.get("pacingMode") in ("raw", "normal", "tight"):
+        manifest["pacingMode"] = payload["pacingMode"]
+    if payload.get("playbackSpeed") is not None:
+        manifest["playbackSpeed"] = round(max(1.0, min(1.25, float(payload["playbackSpeed"]))), 2)
+
     # 3. Transcript words update (exact timestamp lock + sanitize + glossary)
     if isinstance(payload.get("words"), list):
         perm_glossary = load_permanent_glossary() if payload.get("applyGlossary", True) else {}
@@ -574,24 +624,63 @@ def _execute_reexport_job(
     manifest_path = os.path.join(shorts_dir, f"{clip_id}.manifest.json")
 
     cached_src = _find_cached_source_clip(clip_id, manifest, repo_root=repo_root)
+    if not cached_src:
+        raise FileNotFoundError(f"Cached source video missing for '{clip_id}'")
     sync_assets_to_remotion()
 
+    # Non-destructive pacing / trim / speed transform for Remotion render
+    paced_dest = os.path.join(tmp_clip_dir, f"{clip_id}_paced_export.mp4")
+    render_src_path, paced_words, paced_dur = prepare_paced_clip_source(
+        source_clip_path=cached_src,
+        raw_words=manifest.get("words", []),
+        dest_video_path=paced_dest,
+        trim_start_sec=float(manifest.get("trimStartSec") or 0.0),
+        trim_end_sec=manifest.get("trimEndSec"),
+        pacing_mode=str(manifest.get("pacingMode") or "normal"),
+        playback_speed=float(manifest.get("playbackSpeed") or 1.0),
+    )
+
+    render_manifest = json.loads(json.dumps(manifest))
+    target_video_name = f"{clip_id}_source.mp4"
+    dest_remotion_src = os.path.join(REMOTION_JOB_DIR, target_video_name)
+    os.makedirs(REMOTION_JOB_DIR, exist_ok=True)
+    if os.path.abspath(render_src_path) != os.path.abspath(dest_remotion_src):
+        shutil.copy2(render_src_path, dest_remotion_src)
+    render_manifest["videoSrc"] = f"job/{target_video_name}"
+    render_manifest["words"] = paced_words
+    render_manifest["durationSec"] = paced_dur
+    render_manifest["layoutRanges"] = [
+        {
+            "start": 0.0,
+            "end": paced_dur,
+            "layout": render_manifest.get("layoutPreset") or "split_50_50",
+            "content": [0.0, 1.0],
+        }
+    ]
+
     # Re-slice intermediate facecam/gameplay panes when layout is split
-    eff_layout = manifest.get("layoutPreset") or manifest.get("styleConfig", {}).get("layout", {}).get("name") or "split_50_50"
-    if cached_src and eff_layout in ("split_50_50", "split_30_70", "split_42_58") and manifest.get("facecamCrop"):
-        progress_cb(stage="Remotion", progress=0.20, log_line=f"[reexport] Re-slicing 1080p panes from cached source...")
+    eff_layout = render_manifest.get("layoutPreset") or render_manifest.get("styleConfig", {}).get("layout", {}).get("name") or "split_50_50"
+    if eff_layout in ("split_50_50", "split_30_70", "split_42_58") and render_manifest.get("facecamCrop"):
+        progress_cb(stage="Remotion", progress=0.22, log_line="[reexport] Slicing 1080p split panes from cached source...")
         top_src, bot_src = preprocess_intermediate_panes(
-            source_clip_path=cached_src,
-            facecam_crop=manifest.get("facecamCrop"),
+            source_clip_path=render_src_path,
+            facecam_crop=render_manifest.get("facecamCrop"),
             dest_dir=REMOTION_JOB_DIR,
             job_stem=clip_id,
             layout_preset=eff_layout,
-            face_size_percent=int(manifest.get("faceSizePercent") or (30 if eff_layout == "split_30_70" else 50)),
-            gameplay_crop=manifest.get("gameplayCrop"),
+            face_size_percent=int(render_manifest.get("faceSizePercent") or (30 if eff_layout == "split_30_70" else 50)),
+            gameplay_crop=render_manifest.get("gameplayCrop"),
         )
+        render_manifest["topVideoSrc"] = top_src
+        render_manifest["bottomVideoSrc"] = bot_src
         manifest["topVideoSrc"] = top_src
         manifest["bottomVideoSrc"] = bot_src
-        _atomic_write_json(manifest_path, manifest)
+    else:
+        render_manifest["topVideoSrc"] = ""
+        render_manifest["bottomVideoSrc"] = ""
+
+    render_props_path = os.path.join(tmp_clip_dir, f"{clip_id}_render_props.json")
+    _atomic_write_json(render_props_path, render_manifest)
 
     if is_cancelled_cb():
         return {"cancelled": True}
@@ -599,8 +688,8 @@ def _execute_reexport_job(
     raw_mp4 = os.path.join(tmp_clip_dir, f"{clip_id}_remotion_raw.mp4")
     final_mp4 = os.path.join(shorts_dir, f"{clip_id}.mp4")
 
-    progress_cb(stage="Remotion", progress=0.35, log_line=f"[reexport] Starting Remotion re-render for {clip_id} (cached media, 0 Whisper/yt-dlp)...")
-    render_with_remotion(manifest_path, raw_mp4)
+    progress_cb(stage="Remotion", progress=0.35, log_line=f"[reexport] Rendering {clip_id} via Remotion (0 Whisper/yt-dlp)...")
+    render_with_remotion(render_props_path, raw_mp4)
 
     if is_cancelled_cb():
         return {"cancelled": True}
@@ -609,11 +698,14 @@ def _execute_reexport_job(
     master_and_remux(raw_mp4, final_mp4, target_lufs=-14.0)
     qa_result = measure_audio_qa(final_mp4, is_master=True)
 
+    manifest["status"] = "exported"
+    _atomic_write_json(manifest_path, manifest)
+
     sheet_url = None
     if payload.get("reviewSheet"):
-        progress_cb(stage="Remotion", progress=0.95, log_line="[reexport] Rendering updated 5-panel review sheet...")
+        progress_cb(stage="Remotion", progress=0.95, log_line="[reexport] Rendering 5-panel review sheet...")
         sheet_jpg = os.path.join(shorts_dir, f"{clip_id}_sheet.jpg")
-        render_still_review_sheet(manifest_path, sheet_jpg, show_safe_zones=False)
+        render_still_review_sheet(render_props_path, sheet_jpg, show_safe_zones=False)
         sheet_url = f"/api/media/shorts/{clip_id}_sheet.jpg?mtime={int(time.time())}"
 
     meta_path = os.path.join(shorts_dir, f"{clip_id}_metadata.json")
@@ -624,6 +716,7 @@ def _execute_reexport_job(
             "manifest_used": f"output/shorts/{clip_id}.manifest.json",
             "preset_used": manifest.get("styleConfig", {}).get("name", "viral_pop"),
             "audio_qa": qa_result,
+            "status": "exported",
             "reexported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         },
     )
@@ -637,6 +730,7 @@ def _execute_reexport_job(
     ts = int(time.time())
     return {
         "clip_id": clip_id,
+        "status": "exported",
         "video_url": f"/api/media/shorts/{clip_id}.mp4?mtime={ts}",
         "sheet_url": sheet_url,
         "audio_qa": qa_result,
@@ -680,6 +774,8 @@ class CreateJobPayload(BaseModel):
     pre_effect: Optional[str] = None
     bgm: Optional[str] = None
     no_sfx: Optional[bool] = False
+    prepare_only: bool = True
+    clip_count: int = 3
     render: bool = True
     review_sheet: bool = True
     output_name: Optional[str] = None
@@ -711,11 +807,34 @@ class ReexportPayload(BaseModel):
     textStyle: Optional[Dict[str, Any]] = None
     hookCard: Optional[Dict[str, Any]] = None
     preEffect: Optional[Dict[str, Any]] = None
+    trimStartSec: Optional[float] = None
+    trimEndSec: Optional[float] = None
+    pacingMode: Optional[str] = None
+    playbackSpeed: Optional[float] = None
     words: Optional[List[Dict[str, Any]]] = None
     applyGlossary: bool = True
     saveCreatorLayout: bool = False
     creatorName: Optional[str] = None
     reviewSheet: bool = False
+
+
+class WatchlistUpdatePayload(BaseModel):
+    action: str
+    value: Optional[str] = None
+    name: Optional[str] = None
+    handle: Optional[str] = None
+    game: Optional[str] = None
+
+
+class WatchVodPayload(BaseModel):
+    url: str
+    mode_action: str = "auto_clip_on_end"  # "auto_clip_on_end" | "capture_recent"
+    duration_sec: float = 40.0
+    streamer: Optional[str] = None
+    preset: str = "split_50_50"
+    caption_style: str = "viral_pop"
+    clip_count: int = 3
+    prepare_only: bool = True
 
 
 class SettingsUpdatePayload(BaseModel):
@@ -789,8 +908,12 @@ def create_app(
     )
 
     # -----------------------------------------------------------------------
-    # 1. Health Endpoint
+    # 0. Zero-404 Favicon & Health
     # -----------------------------------------------------------------------
+    @application.get("/favicon.ico", include_in_schema=False)
+    def api_favicon_no_content():
+        return Response(status_code=204)
+
     @application.get("/api/health")
     def api_health(refresh: bool = Query(default=False)):
         return compute_health_snapshot(repo_root=repo_root, refresh=refresh)
@@ -834,6 +957,9 @@ def create_app(
                 raw["voice_ref_text"] = cand_vrt
         if not raw.get("qwen_model"):
             raw["qwen_model"] = settings.get("default_qwen_model", "1.7b")
+
+        raw["clip_count"] = max(1, min(15, int(raw.get("clip_count") or 3)))
+        raw["prepare_only"] = bool(raw.get("prepare_only", True))
 
         job = jq.enqueue(action="create", payload=raw, lane=LANE_PIPELINE, mode=raw["mode"])
         return {"status": "queued", "job_id": job["id"], "job": job}
@@ -949,10 +1075,19 @@ def create_app(
         style_cfg = data.get("styleConfig") or {}
         caption_style = style_cfg.get("caption_style") or style_cfg.get("name") or "viral_pop"
         layout_preset = data.get("layoutPreset") or style_cfg.get("layout", {}).get("name") or "split_50_50"
+        has_mp4 = os.path.isfile(video_file)
+        has_sheet = os.path.isfile(sheet_file)
+        frame_candidate = str(data.get("sourceFramePath") or os.path.join(_tmp_dir(repo_root), stem, "editor_frame.jpg"))
+        has_source_frame = os.path.isfile(frame_candidate) or bool(cached_src) or has_mp4
+        words_list = data.get("words") or []
+        has_transcript = len(words_list) > 0
+        raw_status = str(data.get("status") or "").lower()
+        clip_status = raw_status if raw_status in ("draft", "exported") else ("exported" if has_mp4 else "draft")
 
         return {
             "id": stem,
             "clip_id": stem,
+            "status": clip_status,
             "title": hook_tag,
             "mode": data.get("mode") or "stream_clip",
             "duration": float(data.get("durationSec", 30.0)),
@@ -960,12 +1095,19 @@ def create_app(
             "caption_style": caption_style,
             "layout_preset": layout_preset,
             "face_size_percent": int(data.get("faceSizePercent") or (30 if layout_preset == "split_30_70" else 50)),
-            "words_count": len(data.get("words", [])),
-            "video_url": f"/api/media/shorts/{stem}.mp4?mtime={int(os.path.getmtime(video_file))}" if os.path.isfile(video_file) else None,
-            "sheet_url": f"/api/media/shorts/{stem}_sheet.jpg?mtime={int(os.path.getmtime(sheet_file))}" if os.path.isfile(sheet_file) else None,
-            "source_frame_url": f"/api/clips/{stem}/frame" if cached_src else None,
-            "has_video": os.path.isfile(video_file),
-            "has_sheet": os.path.isfile(sheet_file),
+            "trim_start_sec": float(data.get("trimStartSec") or 0.0),
+            "trim_end_sec": float(data.get("trimEndSec") or data.get("durationSec") or 30.0),
+            "pacing_mode": data.get("pacingMode") or "normal",
+            "playback_speed": float(data.get("playbackSpeed") or 1.0),
+            "words_count": len(words_list),
+            "video_url": f"/api/media/shorts/{stem}.mp4?mtime={int(os.path.getmtime(video_file))}" if has_mp4 else None,
+            "sheet_url": f"/api/media/shorts/{stem}_sheet.jpg?mtime={int(os.path.getmtime(sheet_file))}" if has_sheet else None,
+            "source_frame_url": f"/api/clips/{stem}/frame",
+            "has_mp4": has_mp4,
+            "has_video": has_mp4,
+            "has_sheet": has_sheet,
+            "has_source_frame": has_source_frame,
+            "has_transcript": has_transcript,
             "has_cached_source": bool(cached_src),
             "audio_qa": meta.get("audio_qa") if isinstance(meta, dict) else None,
             "game_badge": data.get("gameBadge", ""),
@@ -985,26 +1127,35 @@ def create_app(
             if summary:
                 clips.append(summary)
         clips.sort(key=lambda c: c["modified_timestamp"], reverse=True)
-        return {"clips": clips}
+        return {"ok": True, "clips": clips}
 
     @application.get("/api/projects")
     def api_list_projects_compat():
         data = api_list_clips()
-        return {"projects": data["clips"], "clips": data["clips"]}
+        return {"ok": True, "projects": data["clips"], "clips": data["clips"]}
 
     @application.get("/api/clips/{clip_id}")
     def api_get_clip(clip_id: str):
         cid = _clean_id(clip_id)
         shorts_dir = _shorts_dir(repo_root)
         manifest_path = os.path.join(shorts_dir, f"{cid}.manifest.json")
-        if not os.path.isfile(manifest_path):
-            raise HTTPException(status_code=404, detail=f"Clip '{cid}' not found")
+        if not cid or not os.path.isfile(manifest_path):
+            return {
+                "ok": True,
+                "available": False,
+                "clip_id": cid,
+                "manifest": None,
+                "summary": None,
+                "glossary": load_permanent_glossary(),
+            }
 
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = json.load(f)
 
         summary = _build_clip_summary(cid, manifest_path) or {}
         return {
+            "ok": True,
+            "available": True,
             "clip_id": cid,
             "manifest": manifest,
             "summary": summary,
@@ -1014,42 +1165,63 @@ def create_app(
     @application.get("/api/clips/{clip_id}/frame")
     def api_get_clip_frame(clip_id: str, t: float = Query(default=1.0, ge=0.0, le=300.0)):
         cid = _clean_id(clip_id)
-        manifest_path = os.path.join(_shorts_dir(repo_root), f"{cid}.manifest.json")
+        shorts_dir = _shorts_dir(repo_root)
+        manifest_path = os.path.join(shorts_dir, f"{cid}.manifest.json")
         manifest = None
-        if os.path.isfile(manifest_path):
+        if cid and os.path.isfile(manifest_path):
             with open(manifest_path, "r", encoding="utf-8") as f:
                 manifest = json.load(f)
 
+        out_dir = os.path.join(_tmp_dir(repo_root), cid or "_empty")
+        default_frame = os.path.join(out_dir, "editor_frame.jpg")
+        timed_frame = os.path.join(out_dir, f"editor_frame_{int(round(t * 10))}.jpg")
+
+        # 1. Exact timed frame cache, or default pre-extracted draft frame when t~1.0
+        if os.path.isfile(timed_frame):
+            return FileResponse(timed_frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        if abs(t - 1.0) <= 0.15 and os.path.isfile(default_frame):
+            return FileResponse(default_frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+        # 2. Cached source slice -> fallback exported MP4
         src = _find_cached_source_clip(cid, manifest, repo_root=repo_root)
         if not src:
-            raise HTTPException(status_code=404, detail=f"No cached source clip found for '{cid}'")
+            exp_mp4 = os.path.join(shorts_dir, f"{cid}.mp4")
+            if os.path.isfile(exp_mp4):
+                src = exp_mp4
 
-        out_dir = os.path.join(_tmp_dir(repo_root), cid)
-        os.makedirs(out_dir, exist_ok=True)
-        frame_jpg = os.path.join(out_dir, f"editor_frame_{int(round(t * 10))}.jpg")
-        if not os.path.isfile(frame_jpg):
-            cmd = [
-                FFMPEG_BIN, "-y", "-v", "error",
-                "-ss", f"{t:.2f}",
-                "-i", src,
-                "-frames:v", "1",
-                "-q:v", "2",
-                frame_jpg,
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            if res.returncode != 0 or not os.path.isfile(frame_jpg):
-                raise HTTPException(status_code=500, detail=f"Failed extracting frame: {res.stderr.strip()}")
+        if src:
+            extracted = extract_preview_frame(src, timed_frame, timestamp_sec=t)
+            if extracted and os.path.isfile(extracted):
+                return FileResponse(extracted, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-        return FileResponse(frame_jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        # 3. Clean 200 OK placeholder PNG fallback (zero 404 errors in Uvicorn logs)
+        placeholder = _get_or_create_placeholder_png(repo_root)
+        return FileResponse(
+            placeholder,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store", "X-ClipHavoc-Placeholder": "true"},
+        )
+
+    @application.patch("/api/clips/{clip_id}/draft")
+    def api_patch_clip_draft(clip_id: str, payload: ReexportPayload):
+        cid = _clean_id(clip_id)
+        manifest_path = os.path.join(_shorts_dir(repo_root), f"{cid}.manifest.json")
+        if not cid or not os.path.isfile(manifest_path):
+            return {"ok": True, "available": False, "clip_id": cid, "manifest": None}
+
+        raw = payload.model_dump(exclude_unset=True)
+        raw["clip_id"] = cid
+        updated = _apply_reexport_edits_to_manifest(cid, raw, repo_root=repo_root)
+        return {"ok": True, "available": True, "clip_id": cid, "manifest": updated}
 
     @application.post("/api/clips/{clip_id}/reexport")
     def api_reexport_clip(clip_id: str, payload: ReexportPayload):
         cid = _clean_id(clip_id)
         manifest_path = os.path.join(_shorts_dir(repo_root), f"{cid}.manifest.json")
         if not os.path.isfile(manifest_path):
-            raise HTTPException(status_code=404, detail=f"Clip '{cid}' not found")
+            return {"ok": False, "available": False, "clip_id": cid, "detail": f"Clip '{cid}' not found"}
 
-        raw = payload.model_dump()
+        raw = payload.model_dump(exclude_unset=True)
         raw["clip_id"] = cid
 
         if payload.saveCreatorLayout and payload.creatorName:
@@ -1063,17 +1235,140 @@ def create_app(
                 repo_root=repo_root,
             )
 
-        # Update manifest synchronously first so immediate inspection matches, then enqueue fast Remotion lane
         updated_manifest = _apply_reexport_edits_to_manifest(cid, raw, repo_root=repo_root)
         jq = get_queue()
         job = jq.enqueue(action="reexport", payload=raw, lane=LANE_REEXPORT, mode="reexport")
         return {
+            "ok": True,
             "status": "queued",
+            "coalesced": bool(job.get("coalesced")),
             "clip_id": cid,
             "job_id": job["id"],
             "job": job,
             "manifest": updated_manifest,
         }
+
+    # -----------------------------------------------------------------------
+    # 3B. Multi-Game Live Streams Hub & VOD Auto-Watcher
+    # -----------------------------------------------------------------------
+    watchlist_file = os.path.join(repo_root, "profiles", "watchlist.json")
+    radar_cache_file = os.path.join(_tmp_dir(repo_root), "live_radar_cache.json")
+    live_watchers: Dict[str, Dict[str, Any]] = {}
+    live_watchers_lock = threading.Lock()
+
+    @application.get("/api/live")
+    def api_list_live_streams(
+        game: str = Query(default=""),
+        q: str = Query(default=""),
+        force: bool = Query(default=False),
+    ):
+        data = fetch_live_streams(
+            game=game,
+            q=q,
+            force=force,
+            cache_path=radar_cache_file,
+            watchlist_path=watchlist_file,
+        )
+        with live_watchers_lock:
+            data["watchers"] = list(live_watchers.values())
+        return data
+
+    @application.get("/api/live/watchlist")
+    def api_get_live_watchlist():
+        return {"ok": True, "watchlist": load_watchlist(watchlist_file)}
+
+    @application.post("/api/live/watchlist")
+    def api_update_live_watchlist(payload: WatchlistUpdatePayload):
+        wl = update_watchlist(
+            action=payload.action,
+            value=payload.value,
+            name=payload.name,
+            handle=payload.handle,
+            game=payload.game,
+            path=watchlist_file,
+        )
+        return {"ok": True, "watchlist": wl}
+
+    @application.post("/api/live/watch-vod")
+    def api_watch_live_vod(payload: WatchVodPayload):
+        url = (payload.url or "").strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="Stream URL is required")
+
+        if payload.mode_action == "capture_recent":
+            captured_path = capture_live_recent_segment(
+                url=url,
+                duration_sec=payload.duration_sec,
+                output_dir=_candidates_dir(repo_root),
+            )
+            jq = get_queue()
+            job = jq.enqueue(
+                action="create",
+                payload={
+                    "mode": "stream_clip",
+                    "input_source": captured_path,
+                    "preset": payload.preset,
+                    "caption_style": payload.caption_style,
+                    "streamer": payload.streamer,
+                    "prepare_only": payload.prepare_only,
+                    "clip_count": 1,
+                },
+                lane=LANE_PIPELINE,
+                mode="stream_clip",
+            )
+            return {
+                "ok": True,
+                "action": "capture_recent",
+                "captured_path": captured_path,
+                "job_id": job["id"],
+                "job": job,
+            }
+
+        # Watch active stream and auto-queue Draft batch once stream ends -> VOD
+        watch_id = f"watch_{int(time.time())}"
+        watcher_info: Dict[str, Any] = {
+            "watch_id": watch_id,
+            "url": url,
+            "streamer": payload.streamer or "",
+            "status": "watching",
+            "created_at": time.time(),
+            "job_id": None,
+        }
+        with live_watchers_lock:
+            live_watchers[watch_id] = watcher_info
+
+        def _watch_until_end() -> None:
+            while True:
+                time.sleep(60.0)
+                try:
+                    meta = probe_youtube_metadata(url, reject_live=False, stall_timeout_sec=30.0)
+                    is_still_live = bool(meta.get("is_live")) or str(meta.get("live_status", "")).lower() == "is_live"
+                    if not is_still_live:
+                        jq = get_queue()
+                        queued = jq.enqueue(
+                            action="create",
+                            payload={
+                                "mode": "stream_clip",
+                                "input_source": url,
+                                "preset": payload.preset,
+                                "caption_style": payload.caption_style,
+                                "streamer": payload.streamer,
+                                "prepare_only": payload.prepare_only,
+                                "clip_count": max(1, min(15, payload.clip_count)),
+                            },
+                            lane=LANE_PIPELINE,
+                            mode="stream_clip",
+                        )
+                        with live_watchers_lock:
+                            watcher_info["status"] = "queued_vod"
+                            watcher_info["job_id"] = queued["id"]
+                        return
+                except Exception as exc:
+                    with live_watchers_lock:
+                        watcher_info["last_error"] = str(exc)
+
+        threading.Thread(target=_watch_until_end, daemon=True, name=watch_id).start()
+        return {"ok": True, "action": "auto_clip_on_end", "watcher": watcher_info}
 
     # -----------------------------------------------------------------------
     # 4. Creators Layout & Glossary & Presets & Settings

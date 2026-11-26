@@ -218,6 +218,13 @@ export const ClipManifestSchema = z.object({
     sfx: '',
   }),
   mode: ModeSchema.optional().default('stream_clip'),
+  status: z.enum(['draft', 'exported']).optional(),
+  sourceClipPath: z.string().optional(),
+  sourceFramePath: z.string().optional(),
+  trimStartSec: z.number().min(0).optional(),
+  trimEndSec: z.number().min(0).optional(),
+  pacingMode: z.enum(['raw', 'normal', 'tight']).optional(),
+  playbackSpeed: z.number().min(0.5).max(2.0).optional(),
   storyBeats: z.array(StoryBeatSchema).optional(),
   comparison: ComparisonConfigSchema.optional().nullable(),
 });

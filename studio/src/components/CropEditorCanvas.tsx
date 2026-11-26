@@ -173,7 +173,7 @@ export const CropEditorCanvas: React.FC<CropEditorCanvasProps> = ({
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-xs text-zinc-500">
-            No cached 16:9 source frame available — drag boxes to configure crop ratios
+            Select a clip to load its 16:9 preview frame
           </div>
         )}
 

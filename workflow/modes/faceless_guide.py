@@ -8,6 +8,7 @@ and outputs a full_game manifest.
 
 import json
 import os
+import re
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional
@@ -32,6 +33,7 @@ from workflow.media_utils import (
 )
 from workflow.remotion_bridge import (
     build_clip_manifest,
+    extract_preview_frame,
     render_with_remotion,
 )
 
@@ -316,8 +318,22 @@ def run_faceless_guide(
     }
 
     # 6. Build Remotion Manifest
-    manifest_path = os.path.join(output_dir, "clip.manifest.json")
+    eff_prepare_only = bool(kwargs.get("prepare_only", False))
+    eff_render = bool(render) and not eff_prepare_only
+    raw_name = str(kwargs.get("output_name") or "").strip()
+    clean_stem = re.sub(r"[^a-zA-Z0-9_\-]", "_", raw_name) if raw_name else ""
+    manifest_filename = f"{clean_stem}.manifest.json" if clean_stem else "clip.manifest.json"
+    manifest_stem = manifest_filename[:-14]
+    manifest_path = os.path.join(output_dir, manifest_filename)
     primary_src = story_beats[0]["sourceSrc"] if story_beats else ""
+    clip_tmp_dir = os.path.join(repo_root, "output", "tmp", manifest_stem)
+    frame_jpg = extract_preview_frame(
+        primary_src,
+        os.path.join(clip_tmp_dir, "editor_frame.jpg"),
+        timestamp_sec=0.5,
+    ) if primary_src else None
+    clip_status = "exported" if eff_render else "draft"
+
     manifest = build_clip_manifest(
         source_clip_path=primary_src,
         raw_words=[],
@@ -328,19 +344,27 @@ def run_faceless_guide(
         pre_effect=pre_effect_dict,
         mode="faceless_guide",
         story_beats=story_beats,
+        status=clip_status,
+        source_clip_path_meta=os.path.abspath(primary_src) if primary_src else None,
+        source_frame_path=frame_jpg,
+        skip_panes=eff_prepare_only,
     )
-    print(f"[faceless_guide] Manifest written with {len(story_beats)} story beats: {manifest_path}")
+    print(f"[faceless_guide] Manifest ({clip_status}) written with {len(story_beats)} story beats: {manifest_path}")
 
     # 7. Headless Render if requested
     rendered_mp4: Optional[str] = None
-    if render:
-        rendered_mp4 = os.path.join(output_dir, "rendered_short.mp4")
+    if eff_render:
+        mp4_filename = f"{manifest_stem}.mp4" if clean_stem else "rendered_short.mp4"
+        rendered_mp4 = os.path.join(output_dir, mp4_filename)
         print(f"[faceless_guide] Triggering headless Remotion render: {rendered_mp4}...")
         render_with_remotion(manifest_path, rendered_mp4)
         print(f"[faceless_guide] Render complete: {rendered_mp4}")
 
+    print(f"CLIPHAVOC_CLIPS_JSON:{json.dumps([manifest_stem])}")
     return {
         "mode": "faceless_guide",
+        "status": clip_status,
+        "clip_ids": [manifest_stem],
         "manifest_path": manifest_path,
         "manifest": manifest,
         "rendered_mp4": rendered_mp4,

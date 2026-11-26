@@ -376,6 +376,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--prepare-only",
+        dest="prepare_only",
+        action="store_true",
+        help="Draft-first mode: slice segments, extract preview frame, transcribe/Hinglish, save draft manifest(s), skip Remotion MP4 render.",
+    )
+
+    parser.add_argument(
+        "--count",
+        dest="count",
+        type=int,
+        default=3,
+        help="Maximum number of candidate clips to extract cleanly (default: 3).",
+    )
+
+    parser.add_argument(
         "--render",
         action="store_true",
         help="Trigger headless Remotion MP4 export after writing manifest.",
@@ -424,6 +439,10 @@ def main() -> int:
             print(f" Voice clone reference: {voice_ref}")
     print("=" * 64)
 
+    eff_prepare_only = bool(args.prepare_only)
+    eff_render = bool(args.render) and not eff_prepare_only
+    eff_count = 1 if (args.start is not None and args.end is not None) else max(1, min(15, int(args.count or 3)))
+
     try:
         if mode == "stream_clip":
             preset = args.preset or "split_50_50"
@@ -444,7 +463,7 @@ def main() -> int:
                 pre_effect=pre_effect,
                 start=args.start,
                 end=args.end,
-                render=args.render,
+                render=eff_render,
                 game_badge=args.game_badge,
                 watermark=args.watermark,
                 hook_text=args.hook_text,
@@ -452,7 +471,7 @@ def main() -> int:
                 style_name=args.style,
                 streamer_name=args.streamer,
                 output_name=args.output_name,
-                review_sheet=args.review_sheet,
+                review_sheet=args.review_sheet and not eff_prepare_only,
                 debug_safe_zones=args.debug_safe_zones,
                 bgm_path=args.bgm,
                 region=args.region,
@@ -468,6 +487,8 @@ def main() -> int:
                 use_heatmap=not args.no_heatmap,
                 game_aware=not args.no_game_aware,
                 quality=args.quality,
+                prepare_only=eff_prepare_only,
+                count=eff_count,
             )
 
         elif mode == "npc_chaos":
@@ -481,11 +502,14 @@ def main() -> int:
                 pre_effect=pre_effect,
                 start=args.start,
                 end=args.end,
-                render=args.render,
+                render=eff_render,
                 game_badge=args.game_badge or "GTA 6 NPC",
                 watermark=args.watermark,
                 hook_text=args.hook_text,
                 glossary_dict=glossary_dict,
+                prepare_only=eff_prepare_only,
+                output_name=args.output_name,
+                count=eff_count,
             )
 
         elif mode == "faceless_guide":
@@ -498,7 +522,7 @@ def main() -> int:
                 words_to_avoid=words_to_avoid,
                 preset=preset,
                 pre_effect=pre_effect,
-                render=args.render,
+                render=eff_render,
                 dry_run_tts=args.dry_run_tts,
                 game_badge=args.game_badge or "GTA 6 GUIDE",
                 watermark=args.watermark,
@@ -507,6 +531,8 @@ def main() -> int:
                 voice_ref=voice_ref,
                 voice_ref_text=voice_ref_text,
                 qwen_model=args.qwen_model,
+                prepare_only=eff_prepare_only,
+                output_name=args.output_name,
             )
 
         elif mode == "comparison_split":
@@ -526,7 +552,7 @@ def main() -> int:
                 audio_source=args.audio_source,
                 preset=preset,
                 pre_effect=pre_effect,
-                render=args.render,
+                render=eff_render,
                 game_badge=args.game_badge or "COMPARISON",
                 watermark=args.watermark,
                 hook_text=args.hook_text,
@@ -535,6 +561,8 @@ def main() -> int:
                 voice_ref=voice_ref,
                 voice_ref_text=voice_ref_text,
                 qwen_model=args.qwen_model,
+                prepare_only=eff_prepare_only,
+                output_name=args.output_name,
             )
 
         else:

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clapperboard, Cpu, Film, Scissors, Settings } from 'lucide-react';
+import { Clapperboard, Cpu, Film, Radio, Scissors, Settings } from 'lucide-react';
 import { StudioView } from '../types';
 
 interface SidebarNavProps {
@@ -8,6 +8,7 @@ interface SidebarNavProps {
   activeJobCount: number;
   runningJobStage?: string;
   activeClipTitle?: string;
+  liveStreamCount?: number;
   onOpenSettings: () => void;
 }
 
@@ -17,6 +18,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   activeJobCount,
   runningJobStage,
   activeClipTitle,
+  liveStreamCount = 0,
   onOpenSettings,
 }) => {
   const navItems: Array<{
@@ -25,6 +27,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     icon: React.ReactNode;
     badge?: string | number;
     accent?: boolean;
+    liveDot?: boolean;
   }> = [
     {
       id: 'create',
@@ -43,6 +46,13 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       label: 'Clip Editor',
       icon: <Scissors className="w-4 h-4" />,
       badge: activeClipTitle ? 'Ready' : undefined,
+    },
+    {
+      id: 'live',
+      label: 'Live Streams',
+      icon: <Radio className="w-4 h-4" />,
+      badge: liveStreamCount > 0 ? liveStreamCount : undefined,
+      liveDot: liveStreamCount > 0,
     },
   ];
 
@@ -71,12 +81,15 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               </span>
               {item.badge !== undefined && (
                 <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold font-mono ${
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold font-mono flex items-center gap-1 ${
                     item.accent
                       ? 'bg-amber-500 text-black animate-pulse'
+                      : item.liveDot
+                      ? 'bg-red-500/20 text-red-300 border border-red-500/40'
                       : 'bg-white/10 text-zinc-300'
                   }`}
                 >
+                  {item.liveDot && <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />}
                   {item.badge}
                 </span>
               )}

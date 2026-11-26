@@ -68,6 +68,13 @@ from .media_guard import (
     is_frozen_clip,
 )
 from .job_queue import JobQueue, LANE_PIPELINE, LANE_REEXPORT
+from .live_radar import (
+    BUILTIN_GAMES,
+    fetch_live_streams,
+    load_watchlist,
+    update_watchlist,
+    capture_live_recent_segment,
+)
 
 __all__ = [
     "complete",
@@ -120,4 +127,9 @@ __all__ = [
     "JobQueue",
     "LANE_PIPELINE",
     "LANE_REEXPORT",
+    "BUILTIN_GAMES",
+    "fetch_live_streams",
+    "load_watchlist",
+    "update_watchlist",
+    "capture_live_recent_segment",
 ]

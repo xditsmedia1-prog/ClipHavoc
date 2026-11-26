@@ -368,6 +368,157 @@ def preprocess_intermediate_panes(
     return f"job/{top_filename}", f"job/{bottom_filename}"
 
 
+def extract_preview_frame(
+    video_path: str,
+    output_jpg_path: str,
+    timestamp_sec: float = 1.0,
+) -> Optional[str]:
+    """Extract a crisp 16:9 JPEG preview frame cleanly into tmp workspace."""
+    if not video_path or not os.path.isfile(video_path):
+        return None
+    os.makedirs(os.path.dirname(os.path.abspath(output_jpg_path)), exist_ok=True)
+    probe = probe_media(video_path)
+    dur = float(probe.get("duration", 0.0) or 0.0)
+    seek_t = min(max(0.0, float(timestamp_sec)), max(0.0, dur - 0.1)) if dur > 0.2 else 0.0
+    cmd = [
+        FFMPEG_BIN, "-y", "-v", "error",
+        "-ss", f"{seek_t:.2f}",
+        "-i", video_path,
+        "-frames:v", "1",
+        "-q:v", "2",
+        output_jpg_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if res.returncode == 0 and os.path.isfile(output_jpg_path):
+        return output_jpg_path
+    return None
+
+
+def prepare_paced_clip_source(
+    source_clip_path: str,
+    raw_words: List[Dict[str, Any]],
+    dest_video_path: str,
+    trim_start_sec: float = 0.0,
+    trim_end_sec: Optional[float] = None,
+    pacing_mode: str = "normal",
+    playback_speed: float = 1.0,
+) -> tuple[str, List[Dict[str, Any]], float]:
+    """
+    Non-destructively apply trim In/Out, pacingMode (raw | normal | tight),
+    and playbackSpeed (1.0 - 1.25) to produce an export-ready clip source and
+    synchronized word timestamps without mutating the original draft clip.
+    """
+    from workflow.dead_air_cutter import adjust_words_for_cuts, detect_speech_gaps
+
+    probe = probe_media(source_clip_path)
+    orig_dur = float(probe.get("duration", 30.0) or 30.0)
+    t_in = max(0.0, min(orig_dur - 0.5, float(trim_start_sec or 0.0)))
+    t_out = orig_dur if (trim_end_sec is None or float(trim_end_sec) <= 0) else min(orig_dur, float(trim_end_sec))
+    if t_out <= t_in + 0.5:
+        t_in, t_out = 0.0, orig_dur
+
+    eff_mode = str(pacing_mode or "normal").lower()
+    if eff_mode not in ("raw", "normal", "tight"):
+        eff_mode = "normal"
+
+    eff_speed = max(1.0, min(1.25, float(playback_speed or 1.0)))
+
+    # Slice words inside [t_in, t_out] shifted cleanly to trimmed timeline
+    trimmed_words: List[Dict[str, Any]] = []
+    for w in (raw_words or []):
+        ws = float(w.get("start", 0.0))
+        we = float(w.get("end", ws + 0.25))
+        if we >= t_in and ws <= t_out:
+            item = dict(w)
+            item["start"] = round(max(0.0, ws - t_in), 3)
+            item["end"] = round(max(item["start"] + 0.05, min(t_out - t_in, we - t_in)), 3)
+            trimmed_words.append(item)
+
+    trim_dur = max(0.5, t_out - t_in)
+    needs_trim = t_in > 0.05 or t_out < (orig_dur - 0.05)
+    needs_speed = abs(eff_speed - 1.0) > 0.01
+
+    # Detect dead-air intervals for tight / normal pacing
+    cuts: List[tuple[float, float]] = []
+    if eff_mode == "tight" and trimmed_words:
+        cuts = detect_speech_gaps(trimmed_words, trim_dur, min_gap_sec=0.85, breath_buffer=0.18)
+    elif eff_mode == "normal" and trimmed_words:
+        cuts = detect_speech_gaps(trimmed_words, trim_dur, min_gap_sec=2.4, breath_buffer=0.30)
+
+    if not needs_trim and not cuts and not needs_speed:
+        return source_clip_path, trimmed_words, round(trim_dur, 2)
+
+    os.makedirs(os.path.dirname(os.path.abspath(dest_video_path)), exist_ok=True)
+    kept_segments: List[tuple[float, float]] = []
+    if cuts:
+        cur = t_in
+        for cs_rel, ce_rel in cuts:
+            cs_abs = t_in + cs_rel
+            ce_abs = t_in + ce_rel
+            if cs_abs > cur + 0.05:
+                kept_segments.append((cur, cs_abs))
+            cur = max(cur, ce_abs)
+        if t_out > cur + 0.05:
+            kept_segments.append((cur, t_out))
+    if not kept_segments:
+        kept_segments = [(t_in, t_out)]
+
+    filter_parts: List[str] = []
+    concat_inputs: List[str] = []
+    for idx, (s_t, e_t) in enumerate(kept_segments):
+        filter_parts.append(
+            f"[0:v]trim=start={s_t:.3f}:end={e_t:.3f},setpts=PTS-STARTPTS[v{idx}];"
+            f"[0:a]atrim=start={s_t:.3f}:end={e_t:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+        )
+        concat_inputs.append(f"[v{idx}][a{idx}]")
+
+    n_seg = len(kept_segments)
+    if n_seg > 1:
+        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[vc][ac]")
+        v_tag, a_tag = "[vc]", "[ac]"
+    else:
+        v_tag, a_tag = "[v0]", "[a0]"
+
+    if needs_speed:
+        filter_parts.append(
+            f"{v_tag}setpts=PTS/{eff_speed:.4f}[vout];"
+            f"{a_tag}atempo={eff_speed:.4f}[aout]"
+        )
+        map_v, map_a = "[vout]", "[aout]"
+    else:
+        map_v, map_a = v_tag, a_tag
+
+    filter_complex = ";".join(filter_parts)
+    cmd = [
+        FFMPEG_BIN, "-y", "-v", "error",
+        "-i", source_clip_path,
+        "-filter_complex", filter_complex,
+        "-map", map_v,
+        "-map", map_a,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        dest_video_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not os.path.isfile(dest_video_path):
+        print(f"[remotion:pacing:warning] FFmpeg pacing transform failed ({res.stderr.strip()[:200]}); using raw source.")
+        return source_clip_path, trimmed_words, round(trim_dur, 2)
+
+    paced_words = adjust_words_for_cuts(trimmed_words, cuts) if cuts else trimmed_words
+    if needs_speed:
+        scaled_words: List[Dict[str, Any]] = []
+        for w in paced_words:
+            nw = dict(w)
+            nw["start"] = round(float(nw.get("start", 0.0)) / eff_speed, 3)
+            nw["end"] = round(max(nw["start"] + 0.05, float(nw.get("end", 0.25)) / eff_speed), 3)
+            scaled_words.append(nw)
+        paced_words = scaled_words
+
+    out_probe = probe_media(dest_video_path)
+    out_dur = float(out_probe.get("duration", trim_dur / eff_speed) or (trim_dur / eff_speed))
+    return dest_video_path, paced_words, round(out_dur, 2)
+
+
 def build_clip_manifest(
     source_clip_path: str,
     raw_words: List[Dict[str, Any]],
@@ -398,6 +549,14 @@ def build_clip_manifest(
     face_position: str = "top",
     show_safe_zones: bool = False,
     gameplay_crop_override: Optional[Dict[str, float]] = None,
+    status: str = "exported",
+    trim_start_sec: Optional[float] = None,
+    trim_end_sec: Optional[float] = None,
+    pacing_mode: str = "normal",
+    playback_speed: float = 1.0,
+    source_clip_path_meta: Optional[str] = None,
+    source_frame_path: Optional[str] = None,
+    skip_panes: bool = False,
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -431,10 +590,11 @@ def build_clip_manifest(
     w_src = float(probe.get("width", 1920) or 1920)
     h_src = float(probe.get("height", 1080) or 1080)
 
-    # 1. Copy source video into remotion/public/job/{clean_stem}_source.mp4
+    # 1. Copy source video into remotion/public/job/{clean_stem}_source.mp4 (skipped on draft prepare-only)
     target_video_name = f"{clean_stem}_source.mp4"
     dest_video_path = os.path.join(REMOTION_JOB_DIR, target_video_name)
-    shutil.copy2(source_clip_path, dest_video_path)
+    if not skip_panes:
+        shutil.copy2(source_clip_path, dest_video_path)
 
     # 2. Setup BGM if present and not disabled
     rel_bgm_src = ""
@@ -496,17 +656,20 @@ def build_clip_manifest(
     else:
         eff_face_size_pct = 50
 
-    # Pre-render high-res intermediate panes matched to exact split proportions
-    top_video_src, bottom_video_src = preprocess_intermediate_panes(
-        source_clip_path=source_clip_path,
-        facecam_crop=facecam_crop,
-        dest_dir=REMOTION_JOB_DIR,
-        is_lacy=is_lacy,
-        job_stem=clean_stem,
-        layout_preset=eff_layout_preset,
-        face_size_percent=eff_face_size_pct,
-        gameplay_crop=gameplay_crop_override,
-    )
+    # Pre-render high-res intermediate panes matched to exact split proportions (skip for drafts)
+    if skip_panes:
+        top_video_src, bottom_video_src = "", ""
+    else:
+        top_video_src, bottom_video_src = preprocess_intermediate_panes(
+            source_clip_path=source_clip_path,
+            facecam_crop=facecam_crop,
+            dest_dir=REMOTION_JOB_DIR,
+            is_lacy=is_lacy,
+            job_stem=clean_stem,
+            layout_preset=eff_layout_preset,
+            face_size_percent=eff_face_size_pct,
+            gameplay_crop=gameplay_crop_override,
+        )
 
     # 4. Compute gameplayCrop percentages (center crop of 16:9 frame avoiding webcam)
     if gameplay_crop_override and isinstance(gameplay_crop_override, dict):
@@ -804,12 +967,25 @@ def build_clip_manifest(
             shutil.copy2(bottom_s, dest_b)
             processed_comparison["bottomSrc"] = f"job/{dest_b_name}"
 
+    eff_trim_in = round(max(0.0, float(trim_start_sec or 0.0)), 2)
+    eff_trim_out = round(float(trim_end_sec), 2) if (trim_end_sec is not None and float(trim_end_sec) > 0) else round(dur, 2)
+    eff_pacing = pacing_mode if pacing_mode in ("raw", "normal", "tight") else "normal"
+    eff_speed = round(max(1.0, min(1.25, float(playback_speed or 1.0))), 2)
+    eff_status = status if status in ("draft", "exported") else "exported"
+
     manifest = {
         "videoSrc": f"job/{target_video_name}",
         "topVideoSrc": top_video_src,
         "bottomVideoSrc": bottom_video_src,
         "durationSec": round(dur, 2),
         "fps": 60,
+        "status": eff_status,
+        "sourceClipPath": source_clip_path_meta or os.path.abspath(source_clip_path),
+        "sourceFramePath": source_frame_path or "",
+        "trimStartSec": eff_trim_in,
+        "trimEndSec": eff_trim_out,
+        "pacingMode": eff_pacing,
+        "playbackSpeed": eff_speed,
         "gameBadge": game_badge,
         "watermark": watermark,
         "facecamCrop": facecam_crop,

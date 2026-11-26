@@ -369,11 +369,18 @@ def build_run_mode_command(
     if payload.get("pre_effect"):
         cmd.extend(["--pre-effect", str(payload["pre_effect"])])
 
-    if payload.get("render", True):
-        cmd.append("--render")
+    clip_count = int(payload.get("clip_count") or payload.get("count") or 3)
+    clip_count = max(1, min(15, clip_count))
+    cmd.extend(["--count", str(clip_count)])
 
-    if payload.get("review_sheet", True):
-        cmd.append("--review-sheet")
+    prepare_only = bool(payload.get("prepare_only", False))
+    if prepare_only:
+        cmd.append("--prepare-only")
+    else:
+        if payload.get("render", True):
+            cmd.append("--render")
+        if payload.get("review_sheet", True):
+            cmd.append("--review-sheet")
 
     return cmd, output_dir, output_name
 
@@ -617,10 +624,50 @@ class JobQueue:
         eff_mode = mode or str(payload.get("mode") or ("reexport" if eff_lane == LANE_REEXPORT else "stream_clip"))
         now = _now()
         init_log = f"[queue] Queued {action} ({eff_mode}) on {eff_lane} lane"
+        target_clip_id = str(payload.get("clip_id") or "").strip() if eff_lane == LANE_REEXPORT else ""
 
         with self._db_lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                # Coalesce rapid queued re-export requests for the same clip_id in place
+                if target_clip_id:
+                    queued_rows = self._conn.execute(
+                        """
+                        SELECT * FROM jobs
+                        WHERE lane = ? AND status = 'queued'
+                        ORDER BY created_at DESC
+                        """,
+                        (LANE_REEXPORT,),
+                    ).fetchall()
+                    for qr in queued_rows:
+                        try:
+                            q_payload = json.loads(qr["payload_json"] or "{}")
+                        except Exception:
+                            q_payload = {}
+                        if str(q_payload.get("clip_id") or "").strip() == target_clip_id:
+                            tail = json.loads(qr["log_tail"] or "[]")
+                            coal_msg = f"[queue] Coalesced updated re-export settings for {target_clip_id}"
+                            tail = (tail + [coal_msg])[-_MAX_LOG_TAIL_LINES:]
+                            self._conn.execute(
+                                """
+                                UPDATE jobs
+                                SET payload_json = ?,
+                                    log_tail = ?,
+                                    last_log = ?,
+                                    updated_at = ?
+                                WHERE id = ? AND status = 'queued'
+                                """,
+                                (json.dumps(payload), json.dumps(tail), coal_msg, now, qr["id"]),
+                            )
+                            updated_row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (qr["id"],)).fetchone()
+                            self._conn.execute("COMMIT")
+                            job = self._row_to_dict(updated_row)
+                            assert job is not None
+                            job["coalesced"] = True
+                            self._notify_subscribers(job)
+                            self._wake_events[eff_lane].set()
+                            return job
+
                 self._conn.execute(
                     """
                     INSERT INTO jobs (
@@ -650,6 +697,7 @@ class JobQueue:
 
         job = self._row_to_dict(row)
         assert job is not None
+        job["coalesced"] = False
         self._notify_subscribers(job)
         self._wake_events[eff_lane].set()
         return job
@@ -1184,6 +1232,7 @@ class JobQueue:
         last_activity = time.monotonic()
         stall_abort_reason: Optional[str] = None
         collected_tail: List[str] = []
+        emitted_clip_ids: List[str] = []
 
         # Stall watchdog thread (especially if Ingesting hangs silently beyond 120s)
         watchdog_stop = threading.Event()
@@ -1212,6 +1261,13 @@ class JobQueue:
                     break
 
                 line = raw_line.rstrip("\r\n")
+                if line.startswith("CLIPHAVOC_CLIPS_JSON:"):
+                    try:
+                        parsed_ids = json.loads(line.split("CLIPHAVOC_CLIPS_JSON:", 1)[1].strip())
+                        if isinstance(parsed_ids, list):
+                            emitted_clip_ids = [str(x) for x in parsed_ids if str(x).strip()]
+                    except Exception:
+                        pass
                 if line.strip():
                     collected_tail = (collected_tail + [line.strip()])[-30:]
 
@@ -1248,15 +1304,18 @@ class JobQueue:
             err_tail = " | ".join(collected_tail[-5:]) if collected_tail else f"exit code {rc}"
             raise RuntimeError(f"Pipeline failed (exit {rc}): {err_tail}")
 
-        manifest_path = os.path.join(output_dir, f"{output_name}.manifest.json")
-        mp4_path = os.path.join(output_dir, f"{output_name}.mp4")
-        sheet_path = os.path.join(output_dir, f"{output_name}_sheet.jpg")
+        primary_id = emitted_clip_ids[0] if emitted_clip_ids else output_name
+        manifest_path = os.path.join(output_dir, f"{primary_id}.manifest.json")
+        mp4_path = os.path.join(output_dir, f"{primary_id}.mp4")
+        sheet_path = os.path.join(output_dir, f"{primary_id}_sheet.jpg")
 
         ts = int(time.time())
         result: Dict[str, Any] = {
-            "clip_id": output_name,
+            "clip_id": primary_id,
+            "clip_ids": emitted_clip_ids or [output_name],
+            "prepare_only": bool(payload.get("prepare_only", False)),
             "manifest_path": manifest_path if os.path.isfile(manifest_path) else None,
-            "video_url": f"/api/media/shorts/{output_name}.mp4?mtime={ts}" if os.path.isfile(mp4_path) else None,
-            "sheet_url": f"/api/media/shorts/{output_name}_sheet.jpg?mtime={ts}" if os.path.isfile(sheet_path) else None,
+            "video_url": f"/api/media/shorts/{primary_id}.mp4?mtime={ts}" if os.path.isfile(mp4_path) else None,
+            "sheet_url": f"/api/media/shorts/{primary_id}_sheet.jpg?mtime={ts}" if os.path.isfile(sheet_path) else None,
         }
         return result

@@ -13,6 +13,7 @@ import {
 import { ClipEditorView } from './components/ClipEditorView';
 import { ClipsQueueView } from './components/ClipsQueueView';
 import { CreateClipsView } from './components/CreateClipsView';
+import { LiveStreamsView } from './components/LiveStreamsView';
 import { SettingsModal } from './components/SettingsModal';
 import { SidebarNav } from './components/SidebarNav';
 import { TopHealthStrip } from './components/TopHealthStrip';
@@ -22,6 +23,7 @@ import {
   CreatorProfile,
   HealthSnapshot,
   JobRecord,
+  LiveStreamItem,
   StudioSettingsResponse,
   StudioView,
 } from './types';
@@ -35,8 +37,10 @@ export const App: React.FC = () => {
   const [clips, setClips] = useState<ClipSummary[]>([]);
   const [creators, setCreators] = useState<Record<string, CreatorProfile>>({});
   const [settings, setSettings] = useState<StudioSettingsResponse | null>(null);
+  const [liveCount, setLiveCount] = useState<number>(0);
 
   const [selectedClipId, setSelectedClipId] = useState<string>('');
+  const [prefillInput, setPrefillInput] = useState<{ url: string; streamer?: string; ts: number } | null>(null);
   const [showSafeZones, setShowSafeZones] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
 
@@ -66,7 +70,7 @@ export const App: React.FC = () => {
       setClips(clipsRes);
       setCreators(creatorsRes);
       setSettings(settingsRes);
-      if (!selectedClipId && clipsRes.length > 0) {
+      if (clipsRes.length > 0 && (!selectedClipId || !clipsRes.some((c) => c.id === selectedClipId))) {
         setSelectedClipId(clipsRes[0].id);
       }
     } catch (err) {
@@ -87,7 +91,15 @@ export const App: React.FC = () => {
           });
           if (updatedJob.done) {
             delete sseMapRef.current[jobId];
-            listClips().then(setClips).catch(() => {});
+            listClips()
+              .then((nextClips) => {
+                setClips(nextClips);
+                const newCid = updatedJob.result?.clip_ids?.[0] || updatedJob.clip_id;
+                if (newCid && nextClips.some((c) => c.id === newCid)) {
+                  setSelectedClipId(newCid);
+                }
+              })
+              .catch(() => {});
           }
         },
         () => {
@@ -154,6 +166,11 @@ export const App: React.FC = () => {
     attachJobSSE(job.id);
   };
 
+  const handleSendStreamToCreate = (stream: LiveStreamItem) => {
+    setPrefillInput({ url: stream.url, streamer: stream.channel, ts: Date.now() });
+    setActiveView('create');
+  };
+
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
   const runningJob = activeJobs.find((j) => j.status === 'running');
   const selectedClip = clips.find((c) => c.id === selectedClipId);
@@ -173,6 +190,7 @@ export const App: React.FC = () => {
           activeJobCount={activeJobs.length}
           runningJobStage={runningJob ? `${runningJob.mode}: ${runningJob.stage}` : undefined}
           activeClipTitle={selectedClip?.title}
+          liveStreamCount={liveCount}
           onOpenSettings={() => setIsSettingsOpen(true)}
         />
 
@@ -183,6 +201,7 @@ export const App: React.FC = () => {
               settings={settings}
               showSafeZones={showSafeZones}
               onToggleSafeZones={() => setShowSafeZones((s) => !s)}
+              prefillInput={prefillInput}
               onSubmitJob={handleSubmitJob}
             />
           )}
@@ -209,6 +228,14 @@ export const App: React.FC = () => {
               onSelectClip={setSelectedClipId}
               onReexportQueued={handleReexportQueued}
               onCreatorsUpdated={() => listCreators().then(setCreators).catch(() => {})}
+            />
+          )}
+
+          {activeView === 'live' && (
+            <LiveStreamsView
+              onSendToCreateClips={handleSendStreamToCreate}
+              onLiveCountChange={setLiveCount}
+              onWatcherQueued={refreshData}
             />
           )}
         </main>

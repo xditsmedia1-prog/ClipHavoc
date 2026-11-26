@@ -29,7 +29,7 @@ Launch the interactive local Studio frontend and FastAPI backend with a single c
 ## Architecture & Directory Overview
 
 ```
-c:\gta clip\
+F:\ClipHavoc\
 ├── start_studio.ps1                      # One-click launcher for FastAPI + Vite dev server
 │
 ├── studio/                               # Local Studio Web Application
@@ -53,12 +53,28 @@ c:\gta clip\
 │   ├── viral_pop.json                    # 1–2 word punch burst with spring scale dynamics
 │   ├── glow_pill.json                    # Glassmorphic rounded pill with ±1 context word dimming
 │   ├── minimal_bar.json                  # Clean dark pill bar with colored left accent border
-│   └── clean_authority.json              # Agency-style lower-chest subtitle bar
+│   ├── clean_authority.json              # Agency-style lower-chest subtitle bar
+│   └── gaming_hype.json                  # High-energy split gaming layout & scream typography
 │
 ├── workflow/                             # Pipeline orchestration engine
+│   ├── run_mode.py                       # Unified 4-mode CLI runner (stream_clip, npc_chaos, faceless_guide, comparison_split)
+│   ├── core/                             # Hardened Step 2 clean-room engine modules
+│   │   ├── hinglish_captions.py          # 5-layer Hinglish caption engine, cache-first transcripts, Whisper guard & snap_clean_end
+│   │   ├── facecam_detect.py             # 14-frame Sobel + YuNet/Haar/DNN + temporal-variance detector & borderless fallback
+│   │   ├── fast_ingest.py                # Hardened yt-dlp wrapper (deno/node JS runtimes, client retry ladder, 60s stall watchdog, live reject)
+│   │   ├── llm_router.py                 # Multi-provider router (Gemini SDK/REST -> Groq/OpenAI -> Ollama) + anti-hallucination hook gate
+│   │   ├── games.py                      # Title/keyword -> canonical game badge, hashtags, glossary, and LLM context hints
+│   │   ├── audio_dsp.py                  # 8kHz PCM epoch scoring (z-score, shout, bang, YouTube heatmap blend) & PCM keyframe sync
+│   │   ├── media_guard.py                # Hardware encoder probing (h264_nvenc / libx264) & frozen-frame detection
+│   │   └── tts_client.py                 # Voiceover TTS client (Qwen3-TTS / Kokoro / dry-run)
+│   ├── modes/                            # Segregated production pipelines (temp isolated in output/tmp/)
+│   │   ├── stream_clip.py                # Audio/caption-first broadcast clipping with 50/50 & 30/70 facecam splits
+│   │   ├── npc_chaos.py                  # No-commentary NPC dialogue & chaos bursts with cold-open pre-effects
+│   │   ├── faceless_guide.py             # 4-beat LLM-scripted gameplay guides with TTS narration
+│   │   └── comparison_split.py           # Locked 50/50 A/B comparison splits
 │   ├── studio_server.py                  # FastAPI server (projects, undo/redo, auto-switch, SSE jobs)
-│   ├── viral_short_pipeline.py           # Master CLI orchestrator (--input, --restyle, --stills, --preset)
-│   ├── remotion_bridge.py                # Manifest builder, FFmpeg pre-filtering, and Remotion CLI bridge
+│   ├── viral_short_pipeline.py           # Legacy/batch CLI orchestrator (--input, --restyle, --stills, --preset)
+│   ├── remotion_bridge.py                # Manifest builder, pane pre-renderer (50/50 & 30/70), and Remotion CLI bridge
 │   ├── style_registry.py                 # Preset loading, override validation, and AI prompt restyling
 │   ├── layout_ranges.py                  # Dynamic layout ranges sidecar & aspect-ratio fit guards
 │   ├── dead_air_cutter.py                # Speech-gap dead-air cutter with 4ms micro-fades & loud-pause protection
@@ -68,11 +84,11 @@ c:\gta clip\
 ├── remotion/                             # Remotion 4.0 React rendering composition
 │   ├── src/
 │   │   ├── Root.tsx                      # Composition registry (ClipHavocShort & ReviewSheet)
-│   │   ├── ClipHavocShort.tsx            # Main 9:16 vertical composition (dual-pane, full-bleed blur, cam/game)
-│   │   ├── ReviewSheet.tsx               # 5-panel contact sheet composition with dashed safe-zone overlays
+│   │   ├── ClipHavocShort.tsx            # Main 9:16 vertical composition (split_50_50, split_30_70, full_game, blurred_pillarbox)
+│   │   ├── ReviewSheet.tsx               # 5-panel contact sheet composition (debug safe-zone guides OFF by default)
 │   │   ├── theme.ts                      # Universal SAFE margins (288px top, 672px bottom, 192px right rail)
 │   │   ├── fonts.ts                      # Singleton font loader with delayRender/continueRender safety
-│   │   ├── types.ts                      # Zod manifest schemas (Word, LayoutRange, HookCard, Backdrop, etc.)
+│   │   ├── types.ts                      # Zod manifest schemas (facecamCrop {x,y,w,h}, faceSizePercent, Word, HookCard, etc.)
 │   │   └── styles/captions/              # Modular caption plugins (zero CSS @keyframes / transitions)
 │   │       ├── ReachDefault.tsx          # Exact baseline yellow-pop kinetic captions
 │   │       ├── ViralPop.tsx              # Single/dual-word punch burst
@@ -85,6 +101,9 @@ c:\gta clip\
 │
 ├── profiles/
 │   └── creators.json                     # Roster of creator webcam/gameplay coordinates & safe-zone offsets
+│
+├── tests/
+│   └── test_step2_core.py                # Unit tests for Hinglish captions, 6 AI validators, snap_clean_end, facecam & ingest guards
 │
 └── assets/
     ├── sfx/                              # Acoustic SFX library (whoosh, impacts, risers, comedy)
@@ -120,13 +139,25 @@ c:\gta clip\
 - Every pipeline execution emits a persistent `<output_stem>.manifest.json` containing the transcription, cuts, SFX timings, and layout ranges.
 - Running `--restyle <manifest.json> --preset <preset>` skips the entire YouTube download, Whisper transcription, and dead-air cutting stages, re-rendering with new fonts, colors, and layouts in seconds.
 
-### 5. Safe-Zone Contact Review Sheets (`--stills`)
-- Passing `--stills` renders a 5-panel contact sheet (`<output_stem>_sheet.jpg`) showing key moments (`HOOK`, `EARLY SETUP`, `MID-CLIP CONFLICT`, `CLIMAX REACTION`, `OUTRO / LATE`).
-- Overlays universal platform UI exclusion zones:
+### 5. Safe-Zone Contact Review Sheets (`--review-sheet` / `--stills`)
+- Passing `--review-sheet` (or `--stills`) renders a 5-panel contact sheet (`<output_stem>_sheet.jpg`) showing key moments (`HOOK`, `EARLY SETUP`, `MID-CLIP CONFLICT`, `CLIMAX REACTION`, `OUTRO / LATE`).
+- Debug safe-zone guides (`SAFE BOUNDS`, `TOP SYSTEM SAFE`, `RIGHT ACTION RAIL`) are **OFF by default** in final MP4 renders and review sheets; pass `--debug-safe-zones` to overlay them on review sheets:
   - **Cyan Box ($792 \times 960$):** Primary safe content zone.
   - **Red Top Zone ($288\text{px}$):** Header search and platform icons.
   - **Red Bottom Zone ($672\text{px}$):** Captions, username, description, sound titles.
   - **Yellow Right Rail ($192\text{px}$):** Like, comment, share, bookmark, and sound-disc buttons.
+
+### 6. 5-Layer Hinglish Caption Engine & Hardened Ingestion (`workflow/core/`)
+- **Cache-First Transcription (`hinglish_captions.py`):** Per-video word-level `transcript.json` is cached in `output/tmp/<video_id>/transcript.json` so restyling/re-cropping never re-runs Whisper. Required `faster-whisper` snapshot files and CUDA DLL readiness are verified prior to loading.
+- **5-Stage Hinglish Pipeline:**
+  1. Devanagari script gate (`\u0900-\u097F`) leaving pure Latin/English tokens untouched and splitting precomposed nuktas (`U+0958`–`U+095F`).
+  2. Deterministic Hinglish transliterator (`KEEP_HINDI` protection, English gaming loanwords with `-वाले/-ों/-ें` suffix stripping, spoken chat dictionary, R-to-L Hindi schwa deletion).
+  3. Glossary normalization (`apply_glossary`) with locked word timings.
+  4. Short-clip AI spelling repair via `llm_router` guarded by 6 Python validators (1-to-1 timestamp lock, Devanagari rejection, semantic English rewrite rejection, blanket Title Case undo, echoed index prefix stripping, skipped-word alignment & fallback).
+  5. Hard sanitizer (`|`, `[Music]`, `[Applause]`, `>>` stripped) + `trim_leading_dead_air` + `snap_clean_end` (never cuts on `aur`/`matlab`/`toh`/`lekin`/`ki`/`and`/`but`/`so`).
+- **Resilient Ingestion & Highlight Scoring (`fast_ingest.py`, `audio_dsp.py`, `games.py`):** Auto-detects `deno`/`node` JS runtimes, runs `cookies.txt` / `--cookies-from-browser` -> `default` -> `tv,web_safari` -> `ios` -> `mweb` on 403/429/bot checks, enforces a 60s stalled-download timeout, rejects active live streams cleanly, and blends YouTube `Most Replayed` heatmaps into audio DSP scoring.
+- **Smarter Facecam Detection & Dynamic Remotion Geometry (`facecam_detect.py`):** Checks `profiles/creators.json` first, otherwise samples 14 frames (`320x180` Sobel + `640x360` YuNet/Haar/DNN), rejects static logos/blank frames (`std < 0.35`), supports borderless corner-face fallback and `0.6%` border inset, and falls back safely to `full_game` when `found=False`. `ClipHavocShort.tsx` wires `facecamCrop` (`{x,y,w,h}`) + `faceSizePercent` (`50` for `split_50_50`, `30` for `split_30_70`) edge-to-edge with dynamic `hookY`/`captionY` collision avoidance.
+- **Temp Isolation:** Raw 16:9 slices, temp audio, and `transcript.json` live strictly in `output/tmp/<job_id>/`; only final MP4s, `.manifest.json`, and `_sheet.jpg` review sheets are written to `output/shorts/`.
 
 ---
 
@@ -176,7 +207,22 @@ npm run dev
 
 ---
 
-### Running the CLI Master Pipeline
+### Running the 4-Mode CLI Runner (`workflow/run_mode.py`)
+
+```powershell
+# Stream clip in 50/50 split with viral_pop captions, zero BGM/SFX, and review sheet
+F:\ClipHavoc\.venv\Scripts\python.exe workflow/run_mode.py --mode stream_clip -i "https://youtu.be/..." --output-dir output/shorts --output-name my_short --style viral_pop --preset split_50_50 --bgm none --no-sfx --render --review-sheet
+
+# 30/70 creator split (auto-looks up creator crop & region from profiles/creators.json)
+F:\ClipHavoc\.venv\Scripts\python.exe workflow/run_mode.py --mode stream_clip -i "source.mp4" --output-dir output/shorts --output-name reel_2 --style gaming_hype --preset split_30_70 --streamer Mythpat --render --review-sheet
+
+# Run Step 2 unit tests
+F:\ClipHavoc\.venv\Scripts\python.exe -m unittest tests/test_step2_core.py -v
+```
+
+---
+
+### Running the Legacy / Batch CLI Master Pipeline
 
 #### 1. Generate a Viral Short from a Stream or Video
 ```bash

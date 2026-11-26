@@ -31,6 +31,9 @@ from .fast_ingest import (
     DEFAULT_GTA_GLOSSARY,
 )
 from .hinglish_captions import (
+    DEFAULT_GLOSSARY_PATH,
+    load_permanent_glossary,
+    add_permanent_glossary_entry,
     verify_whisper_model_cache,
     resolve_cached_whisper_model,
     transcribe_with_cache,
@@ -64,6 +67,7 @@ from .media_guard import (
     get_encoder_video_args,
     is_frozen_clip,
 )
+from .job_queue import JobQueue, LANE_PIPELINE, LANE_REEXPORT
 
 __all__ = [
     "complete",
@@ -82,6 +86,9 @@ __all__ = [
     "select_safe_whisper_model",
     "apply_glossary",
     "DEFAULT_GTA_GLOSSARY",
+    "DEFAULT_GLOSSARY_PATH",
+    "load_permanent_glossary",
+    "add_permanent_glossary_entry",
     "verify_whisper_model_cache",
     "resolve_cached_whisper_model",
     "transcribe_with_cache",
@@ -110,4 +117,7 @@ __all__ = [
     "probe_best_h264_encoder",
     "get_encoder_video_args",
     "is_frozen_clip",
+    "JobQueue",
+    "LANE_PIPELINE",
+    "LANE_REEXPORT",
 ]

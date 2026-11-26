@@ -1,21 +1,30 @@
-import { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop, TextStyle, PreEffect } from '@remotion-src/types';
-import { LayoutPresetId, LayoutPreset } from '@remotion-src/presets/layoutPresets';
+export type StudioView = 'create' | 'queue' | 'editor';
 
-export interface ProjectSummary {
-  id: string;
-  title: string;
-  streamer: string;
-  duration: number;
-  fps: number;
-  preset: string;
-  words_count: number;
-  sheet_url: string | null;
-  video_url: string | null;
-  has_sheet: boolean;
-  has_video: boolean;
-  audio_qa: AudioQA | null;
-  modified_at: string;
-  modified_timestamp: number;
+export type ModeId = 'stream_clip' | 'npc_chaos' | 'faceless_guide' | 'comparison_split';
+
+export type QualityPresetId = 'fast' | 'balanced' | 'best';
+
+export type CaptionStyleId = 'viral_pop' | 'gaming_hype' | 'glow_pill' | 'reach_zero_logo';
+
+export type LayoutPresetId = 'split_50_50' | 'split_30_70' | 'full_game' | 'blurred';
+
+export interface CropBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  xPct?: number;
+  yPct?: number;
+  wPct?: number;
+  hPct?: number;
+}
+
+export interface Word {
+  text: string;
+  word?: string;
+  start: number;
+  end: number;
+  style?: 'normal' | 'scream' | 'profanity';
 }
 
 export interface AudioQA {
@@ -28,28 +37,225 @@ export interface AudioQA {
   qa_line: string;
 }
 
-export interface PresetItem {
-  id: string;
-  name: string;
-  caption_style: string;
-  description: string;
-  config: StyleConfig;
+export interface HealthSnapshot {
+  ok: boolean;
+  ffmpeg: { ok: boolean; path: string; version: string };
+  h264_nvenc: { ok: boolean; encoder: string };
+  remotion_node: {
+    ok: boolean;
+    node_path: string;
+    npx_path: string;
+    node_version: string;
+    remotion_ready: boolean;
+  };
+  qwen3_tts: {
+    ok: boolean;
+    python_path: string;
+    python_exists: boolean;
+    d_cache_exists: boolean;
+    cuda_available: boolean;
+    voice_ref_exists: boolean;
+    voice_ref_path: string;
+  };
+  llm: {
+    ok: boolean;
+    provider: string;
+    model: string;
+    configured: {
+      gemini: boolean;
+      groq: boolean;
+      ollama: boolean;
+    };
+  };
+  disk: Record<
+    string,
+    {
+      exists: boolean;
+      free_gb: number;
+      total_gb: number;
+      free_bytes: number;
+    }
+  >;
+  timestamp: number;
 }
 
-export interface JobEvent {
+export interface JobRecord {
+  id: string;
   job_id: string;
+  lane: 'pipeline' | 'reexport';
   action: string;
-  stage: 'ingest' | 'transcribe' | 'direct' | 'cut' | 'render' | 'master';
+  mode: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+  stage: string;
   progress: number;
   frame: number;
   total_frames: number;
   eta: string;
-  log: string;
-  done: boolean;
+  log_tail: string[];
+  last_log: string;
   error?: string | null;
-  qa_result?: AudioQA | null;
+  done: boolean;
   output_video?: string | null;
   sheet_url?: string | null;
+  clip_id?: string | null;
+  qa_result?: AudioQA | null;
+  payload?: Record<string, any>;
+  result?: Record<string, any>;
+  created_at: number;
+  started_at?: number | null;
+  updated_at: number;
+  finished_at?: number | null;
 }
 
-export type { ClipManifest, Word, StyleConfig, LayoutRange, Crop, HookCard, Backdrop, TextStyle, PreEffect, LayoutPresetId, LayoutPreset };
+export interface ClipSummary {
+  id: string;
+  clip_id: string;
+  title: string;
+  mode: ModeId | string;
+  duration: number;
+  fps: number;
+  caption_style: string;
+  layout_preset: string;
+  face_size_percent: number;
+  words_count: number;
+  video_url: string | null;
+  sheet_url: string | null;
+  source_frame_url: string | null;
+  has_video: boolean;
+  has_sheet: boolean;
+  has_cached_source: boolean;
+  audio_qa: AudioQA | null;
+  game_badge: string;
+  modified_at: string;
+  modified_timestamp: number;
+}
+
+export interface ClipManifest {
+  videoSrc?: string;
+  topVideoSrc?: string;
+  bottomVideoSrc?: string;
+  durationSec: number;
+  fps?: number;
+  gameBadge?: string;
+  watermark?: string;
+  facecamCrop?: CropBox | null;
+  faceSizePercent?: number;
+  facePosition?: 'top' | 'bottom';
+  gameplayCrop?: CropBox;
+  words: Word[];
+  layoutPreset?: string;
+  mode?: ModeId | string;
+  textStyle?: {
+    baseColor?: string;
+    highlightColor?: string;
+    effect?: 'normal' | 'shiny';
+  };
+  hookCard?: {
+    enabled: boolean;
+    text: string;
+    durationSec?: number;
+  } | null;
+  preEffect?: {
+    enabled: boolean;
+    preset: string;
+    hookText?: string;
+  };
+  comparison?: {
+    topLabel?: string;
+    bottomLabel?: string;
+  } | null;
+  styleConfig?: {
+    name?: string;
+    caption_style?: string;
+    layout?: { name?: string };
+    typography?: Record<string, any>;
+    branding?: Record<string, any>;
+  };
+}
+
+export interface ClipDetail {
+  clip_id: string;
+  manifest: ClipManifest;
+  summary: ClipSummary;
+  glossary: Record<string, string>;
+}
+
+export interface CreatorProfile {
+  name: string;
+  handle?: string;
+  region?: string;
+  spoken_language?: string;
+  facecam_crop?: CropBox;
+  gameplay_crop?: CropBox;
+  faceSizePercent?: number;
+  facePosition?: 'top' | 'bottom';
+  default_layout?: string;
+}
+
+export interface CreateFeatureFlags {
+  hinglish_captions: boolean;
+  ai_spelling_fix: boolean;
+  clean_endings: boolean;
+  game_aware: boolean;
+  most_replayed: boolean;
+}
+
+export interface CreateJobPayload {
+  mode: ModeId;
+  input_source: string;
+  preset: LayoutPresetId;
+  caption_style: CaptionStyleId;
+  quality_preset: QualityPresetId;
+  features: CreateFeatureFlags;
+  streamer?: string;
+  hook_text?: string;
+  start?: number;
+  end?: number;
+  window_sec?: number;
+  clip_b?: string;
+  start_b?: number;
+  end_b?: number;
+  label_a?: string;
+  label_b?: string;
+  audio_source?: 'top' | 'bottom' | 'both' | 'tts';
+  topic?: string;
+  words_to_avoid?: string;
+  cookies_from_browser?: string;
+  tts_engine?: string;
+  voice_ref?: string;
+  voice_ref_text?: string;
+  qwen_model?: string;
+  bgm?: string;
+  no_sfx?: boolean;
+  render?: boolean;
+  review_sheet?: boolean;
+}
+
+export interface StudioSettingsResponse {
+  settings: {
+    default_cookie_browser: string;
+    words_to_avoid: string;
+    default_tts_engine: string;
+    default_voice_ref: string;
+    default_voice_ref_text: string;
+    default_qwen_model: string;
+    default_llm_provider: string;
+  };
+  env: {
+    GEMINI_API_KEY: { set: boolean; masked: string };
+    GROQ_API_KEY: { set: boolean; masked: string };
+    OLLAMA_BASE_URL: string;
+    OLLAMA_MODEL: string;
+    GROQ_MODEL: string;
+    DIRECTOR_MODEL: string;
+  };
+  voices: string[];
+  storage: {
+    repo_root: string;
+    output_shorts: string;
+    output_tmp: string;
+    qwen_python: string;
+    d_cache: string;
+    disk: HealthSnapshot['disk'];
+  };
+}

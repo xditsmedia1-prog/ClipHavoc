@@ -1638,3 +1638,53 @@ def process_hinglish_captions(
                 item["text"] = item["text"].upper()
 
     return stage_e
+
+
+# ---------------------------------------------------------------------------
+# Permanent User Glossary Store (profiles/glossary.json)
+# ---------------------------------------------------------------------------
+
+DEFAULT_GLOSSARY_PATH = os.path.join(_REPO_ROOT, "profiles", "glossary.json")
+
+
+def load_permanent_glossary(path: Optional[str] = None) -> Dict[str, str]:
+    """Load permanent custom Hinglish glossary corrections from profiles/glossary.json."""
+    target = path or DEFAULT_GLOSSARY_PATH
+    if not os.path.isfile(target):
+        return {}
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw_map = data.get("glossary", data) if isinstance(data, dict) else {}
+        if not isinstance(raw_map, dict):
+            return {}
+        return {
+            str(k).strip(): str(v).strip()
+            for k, v in raw_map.items()
+            if str(k).strip() and str(v).strip()
+        }
+    except Exception:
+        return {}
+
+
+def add_permanent_glossary_entry(
+    wrong: str,
+    right: str,
+    path: Optional[str] = None,
+) -> Dict[str, str]:
+    """Append or update a `{wrong: right}` entry cleanly in profiles/glossary.json."""
+    w_clean = str(wrong or "").strip()
+    r_clean = str(right or "").strip()
+    if not w_clean or not r_clean:
+        raise ValueError("Both 'wrong' and 'right' non-empty strings are required.")
+
+    target = path or DEFAULT_GLOSSARY_PATH
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    current = load_permanent_glossary(target)
+    current[w_clean.lower()] = r_clean
+
+    tmp_path = f"{target}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump({"glossary": current}, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, target)
+    return current

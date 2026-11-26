@@ -244,6 +244,7 @@ def preprocess_intermediate_panes(
     job_stem: str = "default",
     layout_preset: str = "split_50_50",
     face_size_percent: int = 50,
+    gameplay_crop: Optional[Dict[str, float]] = None,
 ) -> tuple[str, str]:
     """
     Pre-processes cropped top facecam and bottom gameplay panes via FFmpeg into clean
@@ -291,7 +292,24 @@ def preprocess_intermediate_panes(
         "eq=contrast=1.08:saturation=1.12"
     )
 
-    if is_lacy:
+    if gameplay_crop and isinstance(gameplay_crop, dict):
+        gx = max(0.0, min(0.9, float(gameplay_crop.get("x", gameplay_crop.get("xPct", 0.1)))))
+        gy = max(0.0, min(0.9, float(gameplay_crop.get("y", gameplay_crop.get("yPct", 0.0)))))
+        gw = max(0.1, min(1.0 - gx, float(gameplay_crop.get("w", gameplay_crop.get("wPct", 0.6)))))
+        gh = max(0.1, min(1.0 - gy, float(gameplay_crop.get("h", gameplay_crop.get("hPct", 1.0)))))
+        g_px_x = max(0, min(int(w_src) - 16, int(round(gx * w_src))))
+        g_px_y = max(0, min(int(h_src) - 16, int(round(gy * h_src))))
+        g_px_w = max(16, min(int(w_src) - g_px_x, int(round(gw * w_src))))
+        g_px_h = max(16, min(int(h_src) - g_px_y, int(round(gh * h_src))))
+        gp_filter = (
+            f"crop={g_px_w}:{g_px_h}:{g_px_x}:{g_px_y},"
+            f"scale=1080:{game_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop=1080:{game_h}:(iw-1080)/2:(ih-{game_h})/2,"
+            "setsar=1,"
+            "cas=strength=0.45,"
+            "eq=contrast=1.10:saturation=1.18"
+        )
+    elif is_lacy:
         gp_filter = (
             "crop=960:730:510:200,"
             f"scale=1080:{game_h}:force_original_aspect_ratio=increase:flags=lanczos,"
@@ -379,6 +397,7 @@ def build_clip_manifest(
     face_size_percent: Optional[int] = None,
     face_position: str = "top",
     show_safe_zones: bool = False,
+    gameplay_crop_override: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -486,10 +505,17 @@ def build_clip_manifest(
         job_stem=clean_stem,
         layout_preset=eff_layout_preset,
         face_size_percent=eff_face_size_pct,
+        gameplay_crop=gameplay_crop_override,
     )
 
     # 4. Compute gameplayCrop percentages (center crop of 16:9 frame avoiding webcam)
-    if facecam_crop and float(facecam_crop.get("x", facecam_crop.get("xPct", 0.0))) >= 0.5:
+    if gameplay_crop_override and isinstance(gameplay_crop_override, dict):
+        gx = round(float(gameplay_crop_override.get("x", gameplay_crop_override.get("xPct", 0.1))), 4)
+        gy = round(float(gameplay_crop_override.get("y", gameplay_crop_override.get("yPct", 0.0))), 4)
+        gw = round(float(gameplay_crop_override.get("w", gameplay_crop_override.get("wPct", 0.56))), 4)
+        gh = round(float(gameplay_crop_override.get("h", gameplay_crop_override.get("hPct", 1.0))), 4)
+        gameplay_crop = {"x": gx, "y": gy, "w": gw, "h": gh, "xPct": gx, "yPct": gy, "wPct": gw, "hPct": gh}
+    elif facecam_crop and float(facecam_crop.get("x", facecam_crop.get("xPct", 0.0))) >= 0.5:
         gameplay_crop = {"x": 0.08, "y": 0.0, "w": 0.56, "h": 1.0, "xPct": 0.08, "yPct": 0.0, "wPct": 0.56, "hPct": 1.0}
     else:
         gameplay_crop = {"x": 0.22, "y": 0.0, "w": 0.56, "h": 1.0, "xPct": 0.22, "yPct": 0.0, "wPct": 0.56, "hPct": 1.0}

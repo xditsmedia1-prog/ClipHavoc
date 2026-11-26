@@ -160,15 +160,25 @@ def run_stream_clip(
                 raise
             print(f"[stream_clip:warning] Metadata probe warning ({meta_err}); continuing...")
 
-    game_ctx = detect_game_context(
-        title=title_hint,
-        description=yt_meta.get("description", ""),
-        fallback_game=game_badge,
-    )
-    eff_game_badge = game_badge if kwargs.get("explicit_game_badge") else game_ctx.badge
+    game_aware = kwargs.get("game_aware", True)
+    use_heatmap = kwargs.get("use_heatmap", True)
+    clean_end = kwargs.get("clean_end", True)
 
-    # Merge game glossary + user glossary
-    merged_glossary: Dict[str, str] = dict(game_ctx.glossary)
+    if game_aware:
+        game_ctx = detect_game_context(
+            title=title_hint,
+            description=yt_meta.get("description", ""),
+            fallback_game=game_badge,
+        )
+        eff_game_badge = game_badge if kwargs.get("explicit_game_badge") else game_ctx.badge
+        merged_glossary: Dict[str, str] = dict(game_ctx.glossary)
+        llm_game_hint = game_ctx.llm_hint
+    else:
+        game_ctx = None
+        eff_game_badge = game_badge
+        merged_glossary = {}
+        llm_game_hint = ""
+
     if glossary_dict:
         merged_glossary.update(glossary_dict)
 
@@ -234,7 +244,10 @@ def run_stream_clip(
         print("[stream_clip] Computing audio DSP epochs (rolling z-score + shout + bang + heatmap)...")
         try:
             pcm_8k = stream_audio_pcm_8k(audio_path)
-            dsp_epochs = compute_audio_dsp_epochs(pcm_8k, heatmap_data=heatmap_data)
+            dsp_epochs = compute_audio_dsp_epochs(
+                pcm_8k,
+                heatmap_data=heatmap_data if use_heatmap else None,
+            )
             composite_scores = dsp_epochs["composite_score"]
             total_sec = len(composite_scores)
         except Exception as dsp_err:
@@ -261,7 +274,7 @@ def run_stream_clip(
                 )
                 w["score"] = round(0.5 * w["score"] + 0.5 * dsp_mean, 3)
 
-        if heatmap_data and windows:
+        if use_heatmap and heatmap_data and windows:
             windows = blend_heatmap_into_windows(windows, heatmap_data, weight=0.25)
 
         if len(windows) >= 2 and not no_ai:
@@ -281,7 +294,7 @@ def run_stream_clip(
             best_win = {"start": 0.0, "end": min(35.0, source_total_dur or 35.0), "score": 0.5}
 
         win_start, win_end = float(best_win["start"]), float(best_win["end"])
-        if words:
+        if words and clean_end:
             snapped_end = snap_clean_end(words, win_end, max_extend=8.0)
             if source_total_dur > 0:
                 snapped_end = min(source_total_dur, snapped_end)
@@ -367,7 +380,7 @@ def run_stream_clip(
         sliced_words = process_hinglish_captions(
             sliced_words,
             glossary_dict=merged_glossary,
-            game_hint=game_ctx.llm_hint,
+            game_hint=llm_game_hint,
             use_ai_repair=(eff_region == "in" and not no_ai),
             uppercase=True,
         )
@@ -402,7 +415,7 @@ def run_stream_clip(
     # 10. Verified Hook Gate (only when hook requested or creator hook_mode != off)
     effective_hook = hook_text
     if not effective_hook and creator_profile.get("hook_mode", "auto") != "off" and sliced_words:
-        hook_res = generate_verified_hook(sliced_words, game_hint=game_ctx.llm_hint, no_ai=no_ai)
+        hook_res = generate_verified_hook(sliced_words, game_hint=llm_game_hint, no_ai=no_ai)
         effective_hook = hook_res.get("hook")
         hl_set = {h.lower() for h in hook_res.get("highlight_words", [])}
         for sw in sliced_words:
@@ -484,5 +497,5 @@ def run_stream_clip(
         "end": win_end,
         "keyframe_drift_sec": drift_sec,
         "words_count": len(sliced_words),
-        "game_context": game_ctx.to_dict(),
+        "game_context": game_ctx.to_dict() if game_ctx else {},
     }

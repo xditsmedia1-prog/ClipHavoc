@@ -26,6 +26,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from workflow.core.hinglish_captions import load_permanent_glossary
 from workflow.modes.stream_clip import run_stream_clip
 from workflow.modes.npc_chaos import run_npc_chaos
 from workflow.modes.faceless_guide import run_faceless_guide
@@ -53,7 +54,8 @@ def load_glossary_file(path: Optional[str]) -> Optional[dict]:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items()}
+                raw_map = data.get("glossary", data) if "glossary" in data and isinstance(data["glossary"], dict) else data
+                return {str(k): str(v) for k, v in raw_map.items()}
     except Exception as exc:
         print(f"[run_mode:warning] Failed to load glossary JSON ({exc})", file=sys.stderr)
     return None
@@ -345,6 +347,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--quality",
+        dest="quality",
+        choices=["fast", "balanced", "best"],
+        default="balanced",
+        help="Speed/quality preset (fast, balanced, best).",
+    )
+
+    parser.add_argument(
+        "--no-clean-end",
+        dest="no_clean_end",
+        action="store_true",
+        help="Disable snap_clean_end sentence-boundary extension.",
+    )
+
+    parser.add_argument(
+        "--no-heatmap",
+        dest="no_heatmap",
+        action="store_true",
+        help="Disable YouTube Most Replayed heatmap blending.",
+    )
+
+    parser.add_argument(
+        "--no-game-aware",
+        dest="no_game_aware",
+        action="store_true",
+        help="Disable automatic game keyword context detection.",
+    )
+
+    parser.add_argument(
         "--render",
         action="store_true",
         help="Trigger headless Remotion MP4 export after writing manifest.",
@@ -360,7 +391,13 @@ def main() -> int:
     mode = args.mode
     out_dir = args.output_dir or os.path.join("output", mode)
     words_to_avoid = parse_words_to_avoid(args.words_to_avoid)
-    glossary_dict = load_glossary_file(args.glossary)
+    perm_glossary = load_permanent_glossary()
+    file_glossary = load_glossary_file(args.glossary)
+    glossary_dict = dict(perm_glossary)
+    if file_glossary:
+        glossary_dict.update(file_glossary)
+    if not glossary_dict:
+        glossary_dict = None
 
     # Resolve default voice cloning reference assets if present
     default_voice_ref = os.path.join(REPO_ROOT, "assets", "voices", "narrator.wav")
@@ -427,6 +464,10 @@ def main() -> int:
                 window_sec=args.window_sec,
                 facecam_box=parsed_facecam,
                 explicit_game_badge=("--game-badge" in sys.argv),
+                clean_end=not args.no_clean_end,
+                use_heatmap=not args.no_heatmap,
+                game_aware=not args.no_game_aware,
+                quality=args.quality,
             )
 
         elif mode == "npc_chaos":

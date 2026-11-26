@@ -1,1009 +1,1417 @@
 """
 workflow/studio_server.py
 
-Local Studio API backend for ClipHavoc Studio:
-- FastAPI + Uvicorn on http://127.0.0.1:8787
-- Scans and loads output/shorts/*.manifest.json projects with companion metadata
-- Live manifest updates with style_registry.validate_overrides() and in-memory undo/redo
-- Natural language style prompt parser via Gemini / heuristic fallback
-- Real-time SSE job runner for stills, exports, and full pipeline analysis (6 stages)
-- HTTP Range-enabled media streaming for seamless scrubbing in browsers
+Clean-Room FastAPI + Uvicorn Backend for ClipHavoc Studio:
+  - Runs cleanly on http://127.0.0.1:8787
+  - Backed by SQLite JobQueue (output/tmp/jobs.sqlite3) with atomic BEGIN IMMEDIATE
+    job claiming, strictly 1 heavy render worker, independent cached re-export lane,
+    startup interrupted-job recovery, and non-blocking Cancel / Retry + SSE stream.
+  - Endpoints:
+      GET  /api/health
+      GET  /api/jobs
+      POST /api/jobs
+      POST /api/jobs/{job_id}/cancel
+      POST /api/jobs/{job_id}/retry
+      GET  /api/jobs/{job_id}/events
+      GET  /api/clips
+      GET  /api/clips/{clip_id}
+      GET  /api/clips/{clip_id}/frame
+      POST /api/clips/{clip_id}/reexport
+      GET  /api/creators
+      POST /api/creators/{name}/layout
+      GET  /api/glossary
+      POST /api/glossary/add
+      GET  /api/presets
+      GET  /api/settings
+      POST /api/settings
+      POST /api/upload
+      GET  /api/media/{folder}/{filepath:path}
+  - Serves built studio/dist frontend when present without blocking /api routes.
 """
 
-import os
-import sys
-import json
-import time
-import math
-import uuid
-import queue
-import shutil
 import asyncio
-import threading
+import json
+import os
+import queue
+import re
+import shutil
 import subprocess
-from pathlib import Path
-from typing import Dict, Any, Optional, List, Union
+import sys
+import threading
+import time
+import urllib.request
+from contextlib import asynccontextmanager
+from typing import Any, Callable, Dict, List, Optional
 
-# Ensure repo root is on sys.path
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from fastapi import FastAPI, HTTPException, Request, Response, BackgroundTasks, UploadFile, File, Form
+import dotenv
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from workflow.style_registry import (
-    load_preset,
-    validate_overrides,
-    apply_overrides_to_preset,
-    apply_style_prompt_ai,
-)
-from workflow.remotion_bridge import (
-    render_with_remotion,
-    render_still_review_sheet,
-)
 from workflow.audio_master import master_and_remux
 from workflow.audio_qa import measure_audio_qa
-
-app = FastAPI(title="ClipHavoc Studio Server", version="1.0.0")
-
-# Enable CORS for Vite dev server (5173) and local access
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8787",
-        "http://127.0.0.1:8787",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+from workflow.core.hinglish_captions import (
+    DEFAULT_GLOSSARY_PATH,
+    add_permanent_glossary_entry,
+    apply_glossary,
+    load_permanent_glossary,
+    sanitize_caption_text,
 )
+from workflow.core.job_queue import (
+    DEFAULT_JOBS_DB_PATH,
+    LANE_PIPELINE,
+    LANE_REEXPORT,
+    JobQueue,
+)
+from workflow.core.media_guard import probe_best_h264_encoder
+from workflow.core.tts_client import DEFAULT_VOICE_REF, DEFAULT_VOICE_REF_TEXT, resolve_qwen_python
+from workflow.media_utils import FFMPEG_BIN
+from workflow.remotion_bridge import (
+    REMOTION_DIR,
+    REMOTION_JOB_DIR,
+    preprocess_intermediate_panes,
+    render_still_review_sheet,
+    render_with_remotion,
+    sync_assets_to_remotion,
+)
+from workflow.style_registry import load_preset
+
 
 # ---------------------------------------------------------------------------
-# In-Memory Project History (Undo / Redo Stacks)
+# Paths & Helper Utilities
 # ---------------------------------------------------------------------------
-_project_undo_stacks: Dict[str, List[Dict[str, Any]]] = {}
-_project_redo_stacks: Dict[str, List[Dict[str, Any]]] = {}
-_MAX_HISTORY = 30
 
-# ---------------------------------------------------------------------------
-# Active Background Jobs and SSE Streams
-# ---------------------------------------------------------------------------
-class JobState:
-    def __init__(self, job_id: str, action: str):
-        self.job_id = job_id
-        self.action = action
-        self.stage = "ingest"
-        self.progress = 0.0
-        self.frame = 0
-        self.total_frames = 0
-        self.eta = ""
-        self.log = "Job initialized"
-        self.done = False
-        self.error: Optional[str] = None
-        self.qa_result: Optional[Dict[str, Any]] = None
-        self.output_video: Optional[str] = None
-        self.sheet_url: Optional[str] = None
-        self.event_queue: queue.Queue = queue.Queue()
-
-    def emit(self, event_dict: Dict[str, Any]):
-        for k, v in event_dict.items():
-            setattr(self, k, v)
-        payload = {
-            "job_id": self.job_id,
-            "action": self.action,
-            "stage": self.stage,
-            "progress": round(self.progress, 3),
-            "frame": self.frame,
-            "total_frames": self.total_frames,
-            "eta": self.eta,
-            "log": self.log,
-            "done": self.done,
-            "error": self.error,
-            "qa_result": self.qa_result,
-            "output_video": self.output_video,
-            "sheet_url": self.sheet_url,
-        }
-        self.event_queue.put(payload)
-
-_active_jobs: Dict[str, JobState] = {}
-
-# ---------------------------------------------------------------------------
-# Helper Utilities
-# ---------------------------------------------------------------------------
-def get_shorts_dir() -> str:
-    path = os.path.join(_REPO_ROOT, "output", "shorts")
+def _shorts_dir(repo_root: str = _REPO_ROOT) -> str:
+    path = os.path.join(repo_root, "output", "shorts")
     os.makedirs(path, exist_ok=True)
     return path
 
-def get_candidates_dir() -> str:
-    path = os.path.join(_REPO_ROOT, "output", "candidates")
+
+def _tmp_dir(repo_root: str = _REPO_ROOT) -> str:
+    path = os.path.join(repo_root, "output", "tmp")
     os.makedirs(path, exist_ok=True)
     return path
 
-def get_presets_dir() -> str:
-    path = os.path.join(_REPO_ROOT, "presets")
+
+def _candidates_dir(repo_root: str = _REPO_ROOT) -> str:
+    path = os.path.join(repo_root, "output", "candidates")
     os.makedirs(path, exist_ok=True)
     return path
 
-def clean_project_id(pid: str) -> str:
-    p = os.path.basename(pid)
-    if p.endswith(".manifest.json"):
-        return p[:-14]
-    if p.endswith(".manifest"):
-        return p[:-9]
-    if p.endswith(".json"):
-        return p[:-5]
-    return p
 
-def load_project_manifest(project_id: str) -> Dict[str, Any]:
-    pid = clean_project_id(project_id)
-    manifest_path = os.path.join(get_shorts_dir(), f"{pid}.manifest.json")
-    if not os.path.isfile(manifest_path):
-        raise HTTPException(status_code=404, detail=f"Manifest not found for project '{pid}'")
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if "preEffect" not in data:
-        data["preEffect"] = {
-            "enabled": False,
-            "preset": "none",
-            "durationSec": 1.5,
-            "sourceOffsetSec": 0,
-            "zoomFrom": 1.05,
-            "zoomTo": 1.24,
-            "hookText": "",
-            "sfx": ""
-        }
-    return data
+def _voices_dir(repo_root: str = _REPO_ROOT) -> str:
+    path = os.path.join(repo_root, "assets", "voices")
+    os.makedirs(path, exist_ok=True)
+    return path
 
-def save_project_manifest(project_id: str, manifest_data: Dict[str, Any]):
-    pid = clean_project_id(project_id)
-    manifest_path = os.path.join(get_shorts_dir(), f"{pid}.manifest.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest_data, f, indent=2)
 
-def load_project_metadata(project_id: str) -> Optional[Dict[str, Any]]:
-    pid = clean_project_id(project_id)
-    meta_path = os.path.join(get_shorts_dir(), f"{pid}_metadata.json")
-    if os.path.isfile(meta_path):
-        try:
-            with open(meta_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
+def _creators_path(repo_root: str = _REPO_ROOT) -> str:
+    return os.path.join(repo_root, "profiles", "creators.json")
+
+
+def _settings_path(repo_root: str = _REPO_ROOT) -> str:
+    return os.path.join(repo_root, "profiles", "studio_settings.json")
+
+
+def _presets_dir(repo_root: str = _REPO_ROOT) -> str:
+    return os.path.join(repo_root, "presets")
+
+
+def _env_path(repo_root: str = _REPO_ROOT) -> str:
+    return os.path.join(repo_root, ".env")
+
+
+def _clean_id(cid: str) -> str:
+    base = os.path.basename(cid.strip())
+    for suffix in (".manifest.json", ".manifest", ".json"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    return re.sub(r"[^a-zA-Z0-9_\-]", "_", base)
+
+
+def _atomic_write_json(path: str, payload: Any) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_p = f"{path}.tmp"
+    with open(tmp_p, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_p, path)
+
+
+def _norm_crop(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+    if not raw or not isinstance(raw, dict):
+        return None
+    x = float(raw.get("x", raw.get("xPct", 0.0)))
+    y = float(raw.get("y", raw.get("yPct", 0.0)))
+    w = float(raw.get("w", raw.get("wPct", 0.25)))
+    h = float(raw.get("h", raw.get("hPct", 0.28)))
+    x = round(max(0.0, min(0.95, x)), 4)
+    y = round(max(0.0, min(0.95, y)), 4)
+    w = round(max(0.05, min(1.0 - x, w)), 4)
+    h = round(max(0.05, min(1.0 - y, h)), 4)
+    return {
+        "x": x,
+        "y": y,
+        "w": w,
+        "h": h,
+        "xPct": x,
+        "yPct": y,
+        "wPct": w,
+        "hPct": h,
+    }
+
+
+def _find_cached_source_clip(clip_id: str, manifest: Optional[Dict[str, Any]] = None, repo_root: str = _REPO_ROOT) -> Optional[str]:
+    candidates: List[str] = [
+        os.path.join(_tmp_dir(repo_root), clip_id, "source_clip.mp4"),
+        os.path.join(repo_root, "remotion", "public", "job", f"{clip_id}_source.mp4"),
+    ]
+    if manifest and manifest.get("videoSrc"):
+        rel = str(manifest["videoSrc"]).lstrip("/\\")
+        candidates.append(os.path.join(repo_root, "remotion", "public", rel))
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
     return None
 
-# ---------------------------------------------------------------------------
-# API: Projects
-# ---------------------------------------------------------------------------
-@app.get("/api/projects")
-def list_projects():
-    """
-    Scans output/shorts/*.manifest.json and returns an enriched list of all existing projects.
-    """
-    shorts_dir = get_shorts_dir()
-    projects = []
 
-    for f in os.listdir(shorts_dir):
-        if not f.endswith(".manifest.json"):
+def _mask_secret(val: str) -> str:
+    clean = (val or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= 8:
+        return "*" * len(clean)
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def _read_env_map(env_path: str) -> Dict[str, str]:
+    dotenv.load_dotenv(env_path, override=False)
+    if os.path.isfile(env_path):
+        parsed = dotenv.dotenv_values(env_path)
+        return {k: str(v or "") for k, v in parsed.items() if k}
+    return {}
+
+
+def _write_env_updates(env_path: str, updates: Dict[str, str]) -> None:
+    lines: List[str] = []
+    if os.path.isfile(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+
+    remaining = dict(updates)
+    new_lines: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            new_lines.append(line)
             continue
-        stem = f[:-14]
-        manifest_file = os.path.join(shorts_dir, f)
-        mtime = os.path.getmtime(manifest_file)
-        iso_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))
+        k = line.split("=", 1)[0].strip()
+        if k in remaining:
+            val = remaining.pop(k)
+            new_lines.append(f"{k}={val}")
+            os.environ[k] = val
+        else:
+            new_lines.append(line)
 
+    for k, val in remaining.items():
+        new_lines.append(f"{k}={val}")
+        os.environ[k] = val
+
+    tmp_p = f"{env_path}.tmp"
+    with open(tmp_p, "w", encoding="utf-8") as f:
+        f.write("\n".join(new_lines) + "\n")
+    os.replace(tmp_p, env_path)
+
+
+def _load_studio_settings(repo_root: str = _REPO_ROOT) -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {
+        "default_cookie_browser": "none",
+        "words_to_avoid": "",
+        "default_tts_engine": "qwen3",
+        "default_voice_ref": os.path.relpath(DEFAULT_VOICE_REF, _REPO_ROOT).replace("\\", "/"),
+        "default_voice_ref_text": os.path.relpath(DEFAULT_VOICE_REF_TEXT, _REPO_ROOT).replace("\\", "/"),
+        "default_qwen_model": "1.7b",
+        "default_llm_provider": "auto",
+    }
+    p = _settings_path(repo_root)
+    if os.path.isfile(p):
         try:
-            with open(manifest_file, "r", encoding="utf-8") as mf:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                defaults.update(data)
+        except Exception:
+            pass
+    return defaults
+
+
+def _save_studio_settings(updates: Dict[str, Any], repo_root: str = _REPO_ROOT) -> Dict[str, Any]:
+    current = _load_studio_settings(repo_root)
+    allowed = {
+        "default_cookie_browser",
+        "words_to_avoid",
+        "default_tts_engine",
+        "default_voice_ref",
+        "default_voice_ref_text",
+        "default_qwen_model",
+        "default_llm_provider",
+    }
+    for k, v in updates.items():
+        if k in allowed and v is not None:
+            current[k] = v
+    _atomic_write_json(_settings_path(repo_root), current)
+    return current
+
+
+# ---------------------------------------------------------------------------
+# Cached Heavy System Health Probes
+# ---------------------------------------------------------------------------
+
+_HEALTH_CACHE_LOCK = threading.Lock()
+_HEALTH_CACHE: Dict[str, Any] = {"ts": 0.0, "heavy": None}
+_HEALTH_TTL_SEC = 45.0
+
+
+def _probe_heavy_health(force_refresh: bool = False) -> Dict[str, Any]:
+    now = time.time()
+    with _HEALTH_CACHE_LOCK:
+        if not force_refresh and _HEALTH_CACHE["heavy"] and (now - _HEALTH_CACHE["ts"]) < _HEALTH_TTL_SEC:
+            return dict(_HEALTH_CACHE["heavy"])
+
+    # 1. FFmpeg
+    ffmpeg_ok = False
+    ffmpeg_ver = ""
+    try:
+        res = subprocess.run(
+            [FFMPEG_BIN, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+        )
+        if res.returncode == 0:
+            ffmpeg_ok = True
+            ffmpeg_ver = (res.stdout.splitlines()[0] if res.stdout else "ok").replace("ffmpeg version ", "").split(" Copyright")[0].strip()
+    except Exception:
+        pass
+
+    # 2. NVENC
+    encoder = "libx264"
+    nvenc_ok = False
+    try:
+        encoder = probe_best_h264_encoder(force_reprobe=force_refresh)
+        nvenc_ok = encoder == "h264_nvenc"
+    except Exception:
+        pass
+
+    # 3. Node + Remotion
+    node_path = shutil.which("node") or ""
+    npx_path = shutil.which("npx.cmd") or shutil.which("npx") or ""
+    node_ver = ""
+    if node_path:
+        try:
+            res_n = subprocess.run(
+                [node_path, "-v"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+            )
+            if res_n.returncode == 0:
+                node_ver = res_n.stdout.strip()
+        except Exception:
+            pass
+    remotion_ready = os.path.isdir(os.path.join(REMOTION_DIR, "node_modules"))
+
+    # 4. Qwen3-TTS (D: cache/venv + CUDA probe)
+    qwen_py = resolve_qwen_python()
+    qwen_exists = os.path.isfile(qwen_py)
+    d_cache_exists = os.path.exists(r"D:\ai-cache") or os.path.exists(r"C:\tools\qwen-tts-env")
+    qwen_cuda = False
+    if qwen_exists:
+        try:
+            res_q = subprocess.run(
+                [qwen_py, "-c", "import torch; print('CUDA_OK' if torch.cuda.is_available() else 'NO_CUDA')"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+            )
+            qwen_cuda = "CUDA_OK" in (res_q.stdout or "")
+        except Exception:
+            qwen_cuda = False
+
+    heavy = {
+        "ffmpeg": {"ok": ffmpeg_ok, "path": FFMPEG_BIN, "version": ffmpeg_ver},
+        "h264_nvenc": {"ok": nvenc_ok, "encoder": encoder},
+        "remotion_node": {
+            "ok": bool(node_path and npx_path and remotion_ready),
+            "node_path": node_path,
+            "npx_path": npx_path,
+            "node_version": node_ver,
+            "remotion_ready": remotion_ready,
+        },
+        "qwen3_tts": {
+            "ok": bool(qwen_exists and d_cache_exists and qwen_cuda),
+            "python_path": qwen_py,
+            "python_exists": qwen_exists,
+            "d_cache_exists": d_cache_exists,
+            "cuda_available": qwen_cuda,
+            "voice_ref_exists": os.path.isfile(DEFAULT_VOICE_REF),
+            "voice_ref_path": DEFAULT_VOICE_REF,
+        },
+    }
+    with _HEALTH_CACHE_LOCK:
+        _HEALTH_CACHE["heavy"] = heavy
+        _HEALTH_CACHE["ts"] = now
+    return dict(heavy)
+
+
+def compute_health_snapshot(repo_root: str = _REPO_ROOT, refresh: bool = False) -> Dict[str, Any]:
+    heavy = _probe_heavy_health(force_refresh=refresh)
+
+    env_vals = _read_env_map(_env_path(repo_root))
+    gemini_set = bool(env_vals.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY"))
+    groq_set = bool(env_vals.get("GROQ_API_KEY") or os.getenv("GROQ_API_KEY"))
+
+    ollama_url = (env_vals.get("OLLAMA_BASE_URL") or os.getenv("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
+    ollama_ok = False
+    try:
+        with urllib.request.urlopen(f"{ollama_url}/api/tags", timeout=0.45) as resp:
+            ollama_ok = resp.status == 200
+    except Exception:
+        ollama_ok = False
+
+    settings = _load_studio_settings(repo_root)
+    pref_llm = str(settings.get("default_llm_provider") or "auto").lower()
+
+    if pref_llm == "groq" and groq_set:
+        active_provider = "groq"
+        active_model = env_vals.get("GROQ_MODEL") or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
+    elif pref_llm == "ollama" and ollama_ok:
+        active_provider = "ollama"
+        active_model = env_vals.get("OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or "llama3.1"
+    elif gemini_set:
+        active_provider = "gemini"
+        active_model = env_vals.get("DIRECTOR_MODEL") or os.getenv("DIRECTOR_MODEL") or "gemini-3.8-flash"
+    elif groq_set:
+        active_provider = "groq"
+        active_model = env_vals.get("GROQ_MODEL") or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
+    elif ollama_ok:
+        active_provider = "ollama"
+        active_model = env_vals.get("OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or "llama3.1"
+    else:
+        active_provider = "none"
+        active_model = "deterministic"
+
+    disk: Dict[str, Any] = {}
+    for drive in ("F:", "D:"):
+        drive_root = f"{drive}\\" if sys.platform == "win32" else "/"
+        if sys.platform != "win32" and drive == "D:":
+            exists = False
+        else:
+            exists = os.path.exists(drive_root)
+        if exists:
+            try:
+                du = shutil.disk_usage(drive_root)
+                disk[drive] = {
+                    "exists": True,
+                    "free_gb": round(du.free / 1e9, 2),
+                    "total_gb": round(du.total / 1e9, 2),
+                    "free_bytes": du.free,
+                }
+            except Exception:
+                disk[drive] = {"exists": False, "free_gb": 0.0, "total_gb": 0.0, "free_bytes": 0}
+        else:
+            disk[drive] = {"exists": False, "free_gb": 0.0, "total_gb": 0.0, "free_bytes": 0}
+
+    return {
+        "ok": bool(heavy["ffmpeg"]["ok"] and heavy["remotion_node"]["ok"]),
+        "ffmpeg": heavy["ffmpeg"],
+        "h264_nvenc": heavy["h264_nvenc"],
+        "remotion_node": heavy["remotion_node"],
+        "qwen3_tts": heavy["qwen3_tts"],
+        "llm": {
+            "ok": active_provider != "none",
+            "provider": active_provider,
+            "model": active_model,
+            "configured": {
+                "gemini": gemini_set,
+                "groq": groq_set,
+                "ollama": ollama_ok,
+            },
+        },
+        "disk": disk,
+        "timestamp": round(time.time(), 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fast Single-Clip Re-Export Executor (Independent Lane)
+# ---------------------------------------------------------------------------
+
+def _apply_reexport_edits_to_manifest(
+    clip_id: str,
+    payload: Dict[str, Any],
+    repo_root: str = _REPO_ROOT,
+) -> Dict[str, Any]:
+    shorts_dir = _shorts_dir(repo_root)
+    manifest_path = os.path.join(shorts_dir, f"{clip_id}.manifest.json")
+    if not os.path.isfile(manifest_path):
+        raise FileNotFoundError(f"Manifest not found for clip '{clip_id}'")
+
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    # 1. Geometry & Layout Preset
+    if payload.get("facecamCrop") is not None:
+        norm_fc = _norm_crop(payload["facecamCrop"])
+        if norm_fc:
+            manifest["facecamCrop"] = norm_fc
+
+    if payload.get("gameplayCrop") is not None:
+        norm_gp = _norm_crop(payload["gameplayCrop"])
+        if norm_gp:
+            manifest["gameplayCrop"] = norm_gp
+
+    if payload.get("faceSizePercent") is not None:
+        manifest["faceSizePercent"] = max(20, min(80, int(payload["faceSizePercent"])))
+
+    if payload.get("facePosition") in ("top", "bottom"):
+        manifest["facePosition"] = payload["facePosition"]
+
+    layout_preset = payload.get("layoutPreset")
+    if layout_preset:
+        norm_layout = "blurred_pillarbox" if layout_preset == "blurred" else str(layout_preset)
+        manifest["layoutPreset"] = norm_layout
+        manifest.setdefault("styleConfig", {}).setdefault("layout", {})
+        manifest["styleConfig"]["layout"]["name"] = norm_layout
+        dur = float(manifest.get("durationSec", 30.0))
+        manifest["layoutRanges"] = [
+            {"start": 0.0, "end": round(dur, 2), "layout": norm_layout, "content": [0.0, 1.0]}
+        ]
+
+    # 2. Caption Style Preset
+    caption_style = payload.get("captionStyle")
+    if caption_style:
+        try:
+            preset_cfg = load_preset(str(caption_style))
+            cur_layout = dict(manifest.get("styleConfig", {}).get("layout") or preset_cfg.get("layout") or {})
+            preset_cfg["layout"] = cur_layout
+            manifest["styleConfig"] = preset_cfg
+            typo = preset_cfg.get("typography", {})
+            manifest["textStyle"] = {
+                "baseColor": typo.get("inactiveWordColor", "#FFFFFF"),
+                "highlightColor": typo.get("accentColor") or typo.get("activeWordColor") or "#FFD400",
+                "effect": manifest.get("textStyle", {}).get("effect", "normal"),
+            }
+        except Exception:
+            manifest.setdefault("styleConfig", {})["caption_style"] = str(caption_style)
+            manifest["styleConfig"]["name"] = str(caption_style)
+
+    if payload.get("textStyle") and isinstance(payload["textStyle"], dict):
+        ts = dict(manifest.get("textStyle") or {})
+        ts.update(payload["textStyle"])
+        manifest["textStyle"] = ts
+
+    if payload.get("hookCard") is not None and isinstance(payload["hookCard"], dict):
+        manifest["hookCard"] = payload["hookCard"]
+
+    if payload.get("preEffect") is not None and isinstance(payload["preEffect"], dict):
+        manifest["preEffect"] = payload["preEffect"]
+
+    # 3. Transcript words update (exact timestamp lock + sanitize + glossary)
+    if isinstance(payload.get("words"), list):
+        perm_glossary = load_permanent_glossary() if payload.get("applyGlossary", True) else {}
+        updated_words: List[Dict[str, Any]] = []
+        for w in payload["words"]:
+            raw_txt = sanitize_caption_text(str(w.get("text") or w.get("word") or ""))
+            if not raw_txt:
+                continue
+            item = {
+                "text": raw_txt,
+                "start": round(float(w.get("start", 0.0)), 3),
+                "end": round(float(w.get("end", float(w.get("start", 0.0)) + 0.25)), 3),
+                "style": w.get("style") if w.get("style") in ("normal", "scream", "profanity") else "normal",
+            }
+            updated_words.append(item)
+
+        if perm_glossary:
+            updated_words = apply_glossary(updated_words, perm_glossary)
+            for uw in updated_words:
+                txt = str(uw.pop("word", None) or uw.get("text") or "").upper()
+                uw["text"] = txt
+
+        manifest["words"] = updated_words
+
+    manifest["showSafeZones"] = False
+    _atomic_write_json(manifest_path, manifest)
+    return manifest
+
+
+def _execute_reexport_job(
+    job: Dict[str, Any],
+    progress_cb: Callable[..., None],
+    is_cancelled_cb: Callable[[], bool],
+    repo_root: str = _REPO_ROOT,
+) -> Dict[str, Any]:
+    payload = job.get("payload") or {}
+    clip_id = _clean_id(str(payload.get("clip_id") or ""))
+    if not clip_id:
+        raise ValueError("clip_id missing in reexport payload")
+
+    shorts_dir = _shorts_dir(repo_root)
+    tmp_clip_dir = os.path.join(_tmp_dir(repo_root), clip_id)
+    os.makedirs(tmp_clip_dir, exist_ok=True)
+
+    progress_cb(stage="Remotion", progress=0.08, log_line=f"[reexport] Updating manifest for {clip_id}...")
+    manifest = _apply_reexport_edits_to_manifest(clip_id, payload, repo_root=repo_root)
+    manifest_path = os.path.join(shorts_dir, f"{clip_id}.manifest.json")
+
+    cached_src = _find_cached_source_clip(clip_id, manifest, repo_root=repo_root)
+    sync_assets_to_remotion()
+
+    # Re-slice intermediate facecam/gameplay panes when layout is split
+    eff_layout = manifest.get("layoutPreset") or manifest.get("styleConfig", {}).get("layout", {}).get("name") or "split_50_50"
+    if cached_src and eff_layout in ("split_50_50", "split_30_70", "split_42_58") and manifest.get("facecamCrop"):
+        progress_cb(stage="Remotion", progress=0.20, log_line=f"[reexport] Re-slicing 1080p panes from cached source...")
+        top_src, bot_src = preprocess_intermediate_panes(
+            source_clip_path=cached_src,
+            facecam_crop=manifest.get("facecamCrop"),
+            dest_dir=REMOTION_JOB_DIR,
+            job_stem=clip_id,
+            layout_preset=eff_layout,
+            face_size_percent=int(manifest.get("faceSizePercent") or (30 if eff_layout == "split_30_70" else 50)),
+            gameplay_crop=manifest.get("gameplayCrop"),
+        )
+        manifest["topVideoSrc"] = top_src
+        manifest["bottomVideoSrc"] = bot_src
+        _atomic_write_json(manifest_path, manifest)
+
+    if is_cancelled_cb():
+        return {"cancelled": True}
+
+    raw_mp4 = os.path.join(tmp_clip_dir, f"{clip_id}_remotion_raw.mp4")
+    final_mp4 = os.path.join(shorts_dir, f"{clip_id}.mp4")
+
+    progress_cb(stage="Remotion", progress=0.35, log_line=f"[reexport] Starting Remotion re-render for {clip_id} (cached media, 0 Whisper/yt-dlp)...")
+    render_with_remotion(manifest_path, raw_mp4)
+
+    if is_cancelled_cb():
+        return {"cancelled": True}
+
+    progress_cb(stage="Remotion", progress=0.88, log_line="[reexport] Mastering audio (-14.0 LUFS)...")
+    master_and_remux(raw_mp4, final_mp4, target_lufs=-14.0)
+    qa_result = measure_audio_qa(final_mp4, is_master=True)
+
+    sheet_url = None
+    if payload.get("reviewSheet"):
+        progress_cb(stage="Remotion", progress=0.95, log_line="[reexport] Rendering updated 5-panel review sheet...")
+        sheet_jpg = os.path.join(shorts_dir, f"{clip_id}_sheet.jpg")
+        render_still_review_sheet(manifest_path, sheet_jpg, show_safe_zones=False)
+        sheet_url = f"/api/media/shorts/{clip_id}_sheet.jpg?mtime={int(time.time())}"
+
+    meta_path = os.path.join(shorts_dir, f"{clip_id}_metadata.json")
+    _atomic_write_json(
+        meta_path,
+        {
+            "output_video": f"output/shorts/{clip_id}.mp4",
+            "manifest_used": f"output/shorts/{clip_id}.manifest.json",
+            "preset_used": manifest.get("styleConfig", {}).get("name", "viral_pop"),
+            "audio_qa": qa_result,
+            "reexported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    )
+
+    if os.path.isfile(raw_mp4):
+        try:
+            os.remove(raw_mp4)
+        except Exception:
+            pass
+
+    ts = int(time.time())
+    return {
+        "clip_id": clip_id,
+        "video_url": f"/api/media/shorts/{clip_id}.mp4?mtime={ts}",
+        "sheet_url": sheet_url,
+        "audio_qa": qa_result,
+        "manifest_path": manifest_path,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Request Schemas
+# ---------------------------------------------------------------------------
+
+class CreateJobPayload(BaseModel):
+    mode: str = "stream_clip"
+    input_source: Optional[str] = None
+    input_url: Optional[str] = None
+    preset: Optional[str] = "split_50_50"
+    caption_style: Optional[str] = "viral_pop"
+    quality_preset: str = "balanced"
+    features: Optional[Dict[str, bool]] = None
+    streamer: Optional[str] = None
+    hook_text: Optional[str] = None
+    game_badge: Optional[str] = None
+    watermark: Optional[str] = None
+    start: Optional[float] = None
+    end: Optional[float] = None
+    window_sec: Optional[float] = 35.0
+    clip_b: Optional[str] = None
+    start_b: Optional[float] = 0.0
+    end_b: Optional[float] = None
+    label_a: Optional[str] = "BEFORE"
+    label_b: Optional[str] = "AFTER"
+    audio_source: Optional[str] = "both"
+    topic: Optional[str] = None
+    words_to_avoid: Optional[Any] = None
+    cookies_from_browser: Optional[str] = None
+    tts_engine: Optional[str] = None
+    voice_ref: Optional[str] = None
+    voice_ref_text: Optional[str] = None
+    qwen_model: Optional[str] = None
+    face_size_percent: Optional[int] = None
+    pre_effect: Optional[str] = None
+    bgm: Optional[str] = None
+    no_sfx: Optional[bool] = False
+    render: bool = True
+    review_sheet: bool = True
+    output_name: Optional[str] = None
+
+
+class CreatorLayoutPayload(BaseModel):
+    facecam_crop: Optional[Dict[str, float]] = None
+    facecamCrop: Optional[Dict[str, float]] = None
+    gameplay_crop: Optional[Dict[str, float]] = None
+    gameplayCrop: Optional[Dict[str, float]] = None
+    faceSizePercent: Optional[int] = None
+    face_size_percent: Optional[int] = None
+    facePosition: Optional[str] = None
+    default_layout: Optional[str] = None
+
+
+class GlossaryAddPayload(BaseModel):
+    wrong: str
+    right: str
+
+
+class ReexportPayload(BaseModel):
+    facecamCrop: Optional[Dict[str, float]] = None
+    gameplayCrop: Optional[Dict[str, float]] = None
+    faceSizePercent: Optional[int] = None
+    facePosition: Optional[str] = None
+    layoutPreset: Optional[str] = None
+    captionStyle: Optional[str] = None
+    textStyle: Optional[Dict[str, Any]] = None
+    hookCard: Optional[Dict[str, Any]] = None
+    preEffect: Optional[Dict[str, Any]] = None
+    words: Optional[List[Dict[str, Any]]] = None
+    applyGlossary: bool = True
+    saveCreatorLayout: bool = False
+    creatorName: Optional[str] = None
+    reviewSheet: bool = False
+
+
+class SettingsUpdatePayload(BaseModel):
+    default_cookie_browser: Optional[str] = None
+    words_to_avoid: Optional[str] = None
+    default_tts_engine: Optional[str] = None
+    default_voice_ref: Optional[str] = None
+    default_voice_ref_text: Optional[str] = None
+    default_qwen_model: Optional[str] = None
+    default_llm_provider: Optional[str] = None
+    GEMINI_API_KEY: Optional[str] = None
+    GROQ_API_KEY: Optional[str] = None
+    OLLAMA_BASE_URL: Optional[str] = None
+    OLLAMA_MODEL: Optional[str] = None
+    GROQ_MODEL: Optional[str] = None
+    DIRECTOR_MODEL: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# App Factory (Supports Live Server & Isolated Tests Cleanly)
+# ---------------------------------------------------------------------------
+
+def create_app(
+    db_path: Optional[str] = None,
+    start_workers: bool = True,
+    repo_root: str = _REPO_ROOT,
+    reexport_handler: Optional[Callable] = None,
+    pipeline_runner_fn: Optional[Callable] = None,
+) -> FastAPI:
+    queue_ref: Dict[str, Optional[JobQueue]] = {"q": None}
+
+    def get_queue() -> JobQueue:
+        if queue_ref["q"] is None:
+            jq = JobQueue(
+                db_path=db_path or DEFAULT_JOBS_DB_PATH,
+                start_worker=start_workers,
+                recover_stale=True,
+                repo_root=repo_root,
+                reexport_handler=reexport_handler or (lambda j, pcb, icb: _execute_reexport_job(j, pcb, icb, repo_root)),
+                pipeline_runner_fn=pipeline_runner_fn,
+            )
+            queue_ref["q"] = jq
+        return queue_ref["q"]
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        get_queue()
+        yield
+        if queue_ref["q"] is not None:
+            queue_ref["q"].shutdown(wait=False)
+            queue_ref["q"] = None
+
+    application = FastAPI(
+        title="ClipHavoc Studio Server",
+        version="2.0.0",
+        lifespan=lifespan,
+    )
+    application.state.get_queue = get_queue
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8787",
+            "http://127.0.0.1:8787",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # -----------------------------------------------------------------------
+    # 1. Health Endpoint
+    # -----------------------------------------------------------------------
+    @application.get("/api/health")
+    def api_health(refresh: bool = Query(default=False)):
+        return compute_health_snapshot(repo_root=repo_root, refresh=refresh)
+
+    # -----------------------------------------------------------------------
+    # 2. Job Queue & SSE Endpoints
+    # -----------------------------------------------------------------------
+    @application.get("/api/jobs")
+    def api_list_jobs(limit: int = Query(default=50, ge=1, le=200), status: Optional[str] = None):
+        jq = get_queue()
+        jobs = jq.list_jobs(limit=limit, status=status)
+        active_count = sum(1 for j in jobs if j["status"] in ("queued", "running"))
+        return {
+            "jobs": jobs,
+            "active_count": active_count,
+        }
+
+    @application.post("/api/jobs")
+    def api_create_job(payload: CreateJobPayload):
+        jq = get_queue()
+        raw = payload.model_dump()
+        input_src = (raw.get("input_source") or raw.get("input_url") or "").strip()
+        if not input_src:
+            raise HTTPException(status_code=400, detail="input_source is required")
+        raw["input_source"] = input_src
+
+        settings = _load_studio_settings(repo_root)
+        if not raw.get("cookies_from_browser"):
+            raw["cookies_from_browser"] = settings.get("default_cookie_browser")
+        if not raw.get("words_to_avoid") and settings.get("words_to_avoid"):
+            raw["words_to_avoid"] = settings["words_to_avoid"]
+        if not raw.get("tts_engine") and raw.get("mode") in ("faceless_guide", "comparison_split"):
+            raw["tts_engine"] = settings.get("default_tts_engine")
+        if not raw.get("voice_ref") and settings.get("default_voice_ref"):
+            cand_vr = os.path.join(repo_root, str(settings["default_voice_ref"]))
+            if os.path.isfile(cand_vr):
+                raw["voice_ref"] = cand_vr
+        if not raw.get("voice_ref_text") and settings.get("default_voice_ref_text"):
+            cand_vrt = os.path.join(repo_root, str(settings["default_voice_ref_text"]))
+            if os.path.isfile(cand_vrt):
+                raw["voice_ref_text"] = cand_vrt
+        if not raw.get("qwen_model"):
+            raw["qwen_model"] = settings.get("default_qwen_model", "1.7b")
+
+        job = jq.enqueue(action="create", payload=raw, lane=LANE_PIPELINE, mode=raw["mode"])
+        return {"status": "queued", "job_id": job["id"], "job": job}
+
+    @application.get("/api/jobs/{job_id}")
+    def api_get_job(job_id: str):
+        jq = get_queue()
+        job = jq.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        return {"job": job}
+
+    @application.post("/api/jobs/{job_id}/cancel")
+    def api_cancel_job(job_id: str):
+        jq = get_queue()
+        job = jq.cancel_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        return {"status": "ok", "job": job}
+
+    @application.post("/api/jobs/{job_id}/retry")
+    def api_retry_job(job_id: str):
+        jq = get_queue()
+        job = jq.retry_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        return {"status": "ok", "job": job}
+
+    async def _sse_job_generator(job_id: str):
+        jq = get_queue()
+        initial = jq.get_job(job_id)
+        if not initial:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+
+        sub_q = jq.subscribe(job_id)
+        try:
+            yield f"data: {json.dumps(initial)}\n\n"
+            if initial["done"]:
+                return
+
+            last_heartbeat = time.monotonic()
+            while True:
+                try:
+                    ev = sub_q.get_nowait()
+                    yield f"data: {json.dumps(ev)}\n\n"
+                    last_heartbeat = time.monotonic()
+                    if ev.get("done"):
+                        break
+                except queue.Empty:
+                    cur = jq.get_job(job_id)
+                    if cur and cur["done"]:
+                        yield f"data: {json.dumps(cur)}\n\n"
+                        break
+                    if time.monotonic() - last_heartbeat >= 10.0:
+                        yield ": keepalive\n\n"
+                        last_heartbeat = time.monotonic()
+                    await asyncio.sleep(0.15)
+        finally:
+            jq.unsubscribe(job_id, sub_q)
+
+    @application.get("/api/jobs/{job_id}/events")
+    async def api_job_events(job_id: str):
+        return StreamingResponse(
+            _sse_job_generator(job_id),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @application.get("/api/jobs/{job_id}/stream")
+    async def api_job_stream_alias(job_id: str):
+        return await api_job_events(job_id)
+
+    # -----------------------------------------------------------------------
+    # 3. Clips Scanning, Detail, Source Frame & Fast Re-Export
+    # -----------------------------------------------------------------------
+    def _build_clip_summary(stem: str, manifest_path: str) -> Optional[Dict[str, Any]]:
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
                 data = json.load(mf)
         except Exception:
-            continue
+            return None
 
-        # Extract title from hook narrator tags or stem
-        hook_tag = ""
+        shorts_dir = _shorts_dir(repo_root)
+        mtime = os.path.getmtime(manifest_path)
+        iso_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))
+
         tags = data.get("narratorTags", [])
-        if tags and isinstance(tags, list):
-            hook_tag = tags[0].get("text", "") if isinstance(tags[0], dict) else ""
+        hook_card = data.get("hookCard") or {}
+        hook_tag = ""
+        if isinstance(hook_card, dict) and hook_card.get("text"):
+            hook_tag = str(hook_card["text"])
+        elif tags and isinstance(tags, list) and isinstance(tags[0], dict):
+            hook_tag = str(tags[0].get("text", ""))
         if not hook_tag:
             hook_tag = stem.replace("_", " ").title()
 
-        # Inferred streamer name
-        streamer = "Streamer"
-        if "jynx" in stem.lower():
-            streamer = "Jynxzi"
-        elif "jiya" in stem.lower():
-            streamer = "Jiya Shankar"
-        elif "lacy" in stem.lower():
-            streamer = "Lacy"
-        elif "speed" in stem.lower():
-            streamer = "IShowSpeed"
-        elif "krysttl" in stem.lower():
-            streamer = "Krysttl"
-
-        # Check for sheet & video
-        sheet_file = os.path.join(shorts_dir, f"{stem}_sheet.jpg")
-        if not os.path.isfile(sheet_file):
-            # Fallback to prefix matching (e.g. jynxzi_reel1_sheet.jpg for jynxzi_reel1_narrator)
-            parts = stem.split("_")
-            if len(parts) >= 2:
-                prefix = f"{parts[0]}_{parts[1]}_sheet.jpg"
-                cand = os.path.join(shorts_dir, prefix)
-                if os.path.isfile(cand):
-                    sheet_file = cand
-
         video_file = os.path.join(shorts_dir, f"{stem}.mp4")
+        sheet_file = os.path.join(shorts_dir, f"{stem}_sheet.jpg")
+        meta_file = os.path.join(shorts_dir, f"{stem}_metadata.json")
+        meta = None
+        if os.path.isfile(meta_file):
+            try:
+                with open(meta_file, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                meta = None
 
-        sheet_url = f"/api/media/shorts/{os.path.basename(sheet_file)}?mtime={int(os.path.getmtime(sheet_file))}" if os.path.isfile(sheet_file) else None
-        video_url = f"/api/media/shorts/{stem}.mp4?mtime={int(os.path.getmtime(video_file))}" if os.path.isfile(video_file) else None
+        cached_src = _find_cached_source_clip(stem, data, repo_root=repo_root)
+        style_cfg = data.get("styleConfig") or {}
+        caption_style = style_cfg.get("caption_style") or style_cfg.get("name") or "viral_pop"
+        layout_preset = data.get("layoutPreset") or style_cfg.get("layout", {}).get("name") or "split_50_50"
 
-        # Check metadata
-        meta = load_project_metadata(stem)
-        audio_qa = meta.get("audio_qa") if meta else None
-
-        preset_name = data.get("styleConfig", {}).get("name") or "reach_zero_logo"
-
-        projects.append({
+        return {
             "id": stem,
+            "clip_id": stem,
             "title": hook_tag,
-            "streamer": streamer,
+            "mode": data.get("mode") or "stream_clip",
             "duration": float(data.get("durationSec", 30.0)),
             "fps": int(data.get("fps", 60)),
-            "preset": preset_name,
+            "caption_style": caption_style,
+            "layout_preset": layout_preset,
+            "face_size_percent": int(data.get("faceSizePercent") or (30 if layout_preset == "split_30_70" else 50)),
             "words_count": len(data.get("words", [])),
-            "sheet_url": sheet_url,
-            "video_url": video_url,
-            "has_sheet": os.path.isfile(sheet_file),
+            "video_url": f"/api/media/shorts/{stem}.mp4?mtime={int(os.path.getmtime(video_file))}" if os.path.isfile(video_file) else None,
+            "sheet_url": f"/api/media/shorts/{stem}_sheet.jpg?mtime={int(os.path.getmtime(sheet_file))}" if os.path.isfile(sheet_file) else None,
+            "source_frame_url": f"/api/clips/{stem}/frame" if cached_src else None,
             "has_video": os.path.isfile(video_file),
-            "audio_qa": audio_qa,
+            "has_sheet": os.path.isfile(sheet_file),
+            "has_cached_source": bool(cached_src),
+            "audio_qa": meta.get("audio_qa") if isinstance(meta, dict) else None,
+            "game_badge": data.get("gameBadge", ""),
             "modified_at": iso_time,
             "modified_timestamp": mtime,
-        })
+        }
 
-    # Sort most recently modified first
-    projects.sort(key=lambda p: p["modified_timestamp"], reverse=True)
-    return {"projects": projects}
+    @application.get("/api/clips")
+    def api_list_clips():
+        shorts_dir = _shorts_dir(repo_root)
+        clips: List[Dict[str, Any]] = []
+        for fn in os.listdir(shorts_dir):
+            if not fn.endswith(".manifest.json"):
+                continue
+            stem = fn[:-14]
+            summary = _build_clip_summary(stem, os.path.join(shorts_dir, fn))
+            if summary:
+                clips.append(summary)
+        clips.sort(key=lambda c: c["modified_timestamp"], reverse=True)
+        return {"clips": clips}
 
+    @application.get("/api/projects")
+    def api_list_projects_compat():
+        data = api_list_clips()
+        return {"projects": data["clips"], "clips": data["clips"]}
 
-@app.get("/api/projects/{project_id}")
-def get_project(project_id: str):
-    pid = clean_project_id(project_id)
-    manifest = load_project_manifest(pid)
-    meta = load_project_metadata(pid)
+    @application.get("/api/clips/{clip_id}")
+    def api_get_clip(clip_id: str):
+        cid = _clean_id(clip_id)
+        shorts_dir = _shorts_dir(repo_root)
+        manifest_path = os.path.join(shorts_dir, f"{cid}.manifest.json")
+        if not os.path.isfile(manifest_path):
+            raise HTTPException(status_code=404, detail=f"Clip '{cid}' not found")
 
-    shorts_dir = get_shorts_dir()
-    sheet_file = os.path.join(shorts_dir, f"{pid}_sheet.jpg")
-    if not os.path.isfile(sheet_file):
-        parts = pid.split("_")
-        if len(parts) >= 2:
-            prefix = f"{parts[0]}_{parts[1]}_sheet.jpg"
-            cand = os.path.join(shorts_dir, prefix)
-            if os.path.isfile(cand):
-                sheet_file = cand
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
 
-    video_file = os.path.join(shorts_dir, f"{pid}.mp4")
+        summary = _build_clip_summary(cid, manifest_path) or {}
+        return {
+            "clip_id": cid,
+            "manifest": manifest,
+            "summary": summary,
+            "glossary": load_permanent_glossary(),
+        }
 
-    sheet_url = f"/api/media/shorts/{os.path.basename(sheet_file)}?mtime={int(os.path.getmtime(sheet_file))}" if os.path.isfile(sheet_file) else None
-    video_url = f"/api/media/shorts/{pid}.mp4?mtime={int(os.path.getmtime(video_file))}" if os.path.isfile(video_file) else None
+    @application.get("/api/clips/{clip_id}/frame")
+    def api_get_clip_frame(clip_id: str, t: float = Query(default=1.0, ge=0.0, le=300.0)):
+        cid = _clean_id(clip_id)
+        manifest_path = os.path.join(_shorts_dir(repo_root), f"{cid}.manifest.json")
+        manifest = None
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
 
-    # Undo/redo stack depths
-    can_undo = bool(_project_undo_stacks.get(pid))
-    can_redo = bool(_project_redo_stacks.get(pid))
+        src = _find_cached_source_clip(cid, manifest, repo_root=repo_root)
+        if not src:
+            raise HTTPException(status_code=404, detail=f"No cached source clip found for '{cid}'")
 
-    return {
-        "project_id": pid,
-        "manifest": manifest,
-        "metadata": meta,
-        "sheet_url": sheet_url,
-        "video_url": video_url,
-        "has_sheet": os.path.isfile(sheet_file),
-        "has_video": os.path.isfile(video_file),
-        "can_undo": can_undo,
-        "can_redo": can_redo,
-    }
-
-
-class UpdateManifestPayload(BaseModel):
-    manifest: Dict[str, Any]
-    style_overrides: Optional[Dict[str, Any]] = None
-
-
-@app.put("/api/projects/{project_id}")
-def update_project(project_id: str, payload: UpdateManifestPayload):
-    pid = clean_project_id(project_id)
-    current_manifest = load_project_manifest(pid)
-
-    # 1. Push current state to undo stack
-    if pid not in _project_undo_stacks:
-        _project_undo_stacks[pid] = []
-    _project_undo_stacks[pid].append(json.loads(json.dumps(current_manifest)))
-    if len(_project_undo_stacks[pid]) > _MAX_HISTORY:
-        _project_undo_stacks[pid].pop(0)
-
-    # Reset redo stack on new edit
-    _project_redo_stacks[pid] = []
-
-    updated = payload.manifest
-
-    # If style overrides are provided, validate and apply
-    if payload.style_overrides:
-        validated = validate_overrides(payload.style_overrides)
-        cur_style = updated.get("styleConfig") or load_preset("reach_zero_logo")
-        updated["styleConfig"] = apply_overrides_to_preset(cur_style, validated)
-
-    save_project_manifest(pid, updated)
-    return {
-        "status": "ok",
-        "project_id": pid,
-        "manifest": updated,
-        "can_undo": True,
-        "can_redo": False
-    }
-
-
-@app.post("/api/projects/{project_id}/undo")
-def undo_project(project_id: str):
-    pid = clean_project_id(project_id)
-    undo_stack = _project_undo_stacks.get(pid, [])
-    if not undo_stack:
-        raise HTTPException(status_code=400, detail="Nothing to undo")
-
-    current = load_project_manifest(pid)
-    prev = undo_stack.pop()
-
-    if pid not in _project_redo_stacks:
-        _project_redo_stacks[pid] = []
-    _project_redo_stacks[pid].append(current)
-
-    save_project_manifest(pid, prev)
-    return {
-        "status": "ok",
-        "project_id": pid,
-        "manifest": prev,
-        "can_undo": bool(undo_stack),
-        "can_redo": True,
-    }
-
-
-@app.post("/api/projects/{project_id}/redo")
-def redo_project(project_id: str):
-    pid = clean_project_id(project_id)
-    redo_stack = _project_redo_stacks.get(pid, [])
-    if not redo_stack:
-        raise HTTPException(status_code=400, detail="Nothing to redo")
-
-    current = load_project_manifest(pid)
-    nxt = redo_stack.pop()
-
-    if pid not in _project_undo_stacks:
-        _project_undo_stacks[pid] = []
-    _project_undo_stacks[pid].append(current)
-
-    save_project_manifest(pid, nxt)
-    return {
-        "status": "ok",
-        "project_id": pid,
-        "manifest": nxt,
-        "can_undo": True,
-        "can_redo": bool(redo_stack),
-    }
-
-# ---------------------------------------------------------------------------
-# API: Presets
-# ---------------------------------------------------------------------------
-@app.get("/api/presets")
-def list_presets():
-    presets_dir = get_presets_dir()
-    presets_list = []
-
-    for f in os.listdir(presets_dir):
-        if not f.endswith(".json"):
-            continue
-        stem = f[:-5]
-        p_path = os.path.join(presets_dir, f)
-        try:
-            with open(p_path, "r", encoding="utf-8") as pf:
-                cfg = json.load(pf)
-                presets_list.append({
-                    "id": stem,
-                    "name": cfg.get("name", stem),
-                    "caption_style": cfg.get("caption_style", stem),
-                    "description": cfg.get("description", ""),
-                    "config": cfg,
-                })
-        except Exception:
-            continue
-
-    # Order priority: reach_zero_logo, glow_pill, viral_pop, minimal_bar, clean_authority, gaming_hype
-    order = ["reach_zero_logo", "glow_pill", "viral_pop", "minimal_bar", "clean_authority", "gaming_hype"]
-    presets_list.sort(key=lambda x: order.index(x["id"]) if x["id"] in order else 99)
-
-    return {"presets": presets_list}
-
-
-class StylePromptPayload(BaseModel):
-    project_id: Optional[str] = None
-    preset: Optional[str] = None
-    prompt: str
-    no_ai: bool = False
-    transcript: Optional[str] = None
-    manifest: Optional[Dict[str, Any]] = None
-
-
-@app.post("/api/style-prompt")
-def handle_style_prompt(payload: StylePromptPayload):
-    pid = clean_project_id(payload.project_id) if payload.project_id else None
-    cur_manifest: Optional[Dict[str, Any]] = None
-
-    if pid:
-        try:
-            cur_manifest = load_project_manifest(pid)
-        except Exception:
-            pass
-
-    if payload.manifest and not cur_manifest:
-        cur_manifest = payload.manifest
-
-    # Determine base preset
-    base_cfg = cur_manifest.get("styleConfig") if cur_manifest else None
-    if not base_cfg and payload.preset:
-        try:
-            base_cfg = load_preset(payload.preset)
-        except Exception:
-            pass
-    if not base_cfg:
-        base_cfg = load_preset("reach_zero_logo")
-
-    # Transcript extraction
-    transcript = payload.transcript or ""
-    if not transcript and cur_manifest and cur_manifest.get("words"):
-        transcript = " ".join(w.get("text", "") for w in cur_manifest["words"])
-
-    cur_layout = (cur_manifest or {}).get("styleConfig", {}).get("layout", {}).get("name", "split_50_50") if cur_manifest else "split_50_50"
-    cur_hook = (cur_manifest or {}).get("hookCard")
-    cur_backdrop = (cur_manifest or {}).get("backdrop")
-
-    merged_preset, validated_diff, summary, actions = apply_style_prompt_ai(
-        base_preset=base_cfg,
-        style_prompt=payload.prompt,
-        no_ai=payload.no_ai,
-        transcript=transcript,
-        current_layout=cur_layout,
-        current_hook_card=cur_hook,
-        current_backdrop=cur_backdrop,
-    )
-
-    updated_manifest = cur_manifest
-    if cur_manifest and pid:
-        # Push undo stack
-        if pid not in _project_undo_stacks:
-            _project_undo_stacks[pid] = []
-        _project_undo_stacks[pid].append(json.loads(json.dumps(cur_manifest)))
-        if len(_project_undo_stacks[pid]) > _MAX_HISTORY:
-            _project_undo_stacks[pid].pop(0)
-        _project_redo_stacks[pid] = []
-
-        cur_manifest["styleConfig"] = merged_preset
-        if actions.get("hookCard"):
-            cur_manifest["hookCard"] = actions["hookCard"]
-        if actions.get("backdrop"):
-            cur_manifest["backdrop"] = actions["backdrop"]
-        if actions.get("layoutMode"):
-            cur_manifest["layoutPreset"] = actions["layoutMode"]
-            if not isinstance(cur_manifest.get("styleConfig"), dict):
-                cur_manifest["styleConfig"] = {}
-            if not isinstance(cur_manifest["styleConfig"].get("layout"), dict):
-                cur_manifest["styleConfig"]["layout"] = {}
-            cur_manifest["styleConfig"]["layout"]["name"] = actions["layoutMode"]
-            dur = float(cur_manifest.get("durationSec", 30.0))
-            cur_manifest["layoutRanges"] = [
-                {
-                    "start": 0.0,
-                    "end": round(dur, 2),
-                    "layout": actions["layoutMode"],
-                    "content": [0.0, 1.0]
-                }
+        out_dir = os.path.join(_tmp_dir(repo_root), cid)
+        os.makedirs(out_dir, exist_ok=True)
+        frame_jpg = os.path.join(out_dir, f"editor_frame_{int(round(t * 10))}.jpg")
+        if not os.path.isfile(frame_jpg):
+            cmd = [
+                FFMPEG_BIN, "-y", "-v", "error",
+                "-ss", f"{t:.2f}",
+                "-i", src,
+                "-frames:v", "1",
+                "-q:v", "2",
+                frame_jpg,
             ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if res.returncode != 0 or not os.path.isfile(frame_jpg):
+                raise HTTPException(status_code=500, detail=f"Failed extracting frame: {res.stderr.strip()}")
 
-        save_project_manifest(pid, cur_manifest)
-        updated_manifest = cur_manifest
+        return FileResponse(frame_jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    return {
-        "status": "ok",
-        "summary": summary,
-        "actions": actions,
-        "diff": validated_diff,
-        "applied_preset": merged_preset,
-        "applied_manifest": updated_manifest,
-        "can_undo": bool(_project_undo_stacks.get(pid, [])) if pid else False,
-        "can_redo": False
-    }
+    @application.post("/api/clips/{clip_id}/reexport")
+    def api_reexport_clip(clip_id: str, payload: ReexportPayload):
+        cid = _clean_id(clip_id)
+        manifest_path = os.path.join(_shorts_dir(repo_root), f"{cid}.manifest.json")
+        if not os.path.isfile(manifest_path):
+            raise HTTPException(status_code=404, detail=f"Clip '{cid}' not found")
 
+        raw = payload.model_dump()
+        raw["clip_id"] = cid
 
-@app.post("/api/projects/{project_id}/auto-switch")
-def auto_switch_project(project_id: str):
-    pid = clean_project_id(project_id)
-    cur_manifest = load_project_manifest(pid)
-    dur = float(cur_manifest.get("durationSec", 30.0))
-    words = cur_manifest.get("words", [])
-    impacts = cur_manifest.get("impacts", [])
+        if payload.saveCreatorLayout and payload.creatorName:
+            _persist_creator_layout(
+                creator_name=payload.creatorName,
+                facecam_crop=payload.facecamCrop,
+                gameplay_crop=payload.gameplayCrop,
+                face_size_percent=payload.faceSizePercent,
+                face_position=payload.facePosition,
+                default_layout=payload.layoutPreset,
+                repo_root=repo_root,
+            )
 
-    # Push undo stack
-    if pid not in _project_undo_stacks:
-        _project_undo_stacks[pid] = []
-    _project_undo_stacks[pid].append(json.loads(json.dumps(cur_manifest)))
-    if len(_project_undo_stacks[pid]) > _MAX_HISTORY:
-        _project_undo_stacks[pid].pop(0)
-    _project_redo_stacks[pid] = []
-
-    # Find reaction windows (streamer scream or hook)
-    reaction_intervals = []
-    reaction_intervals.append((0.0, min(2.5, dur)))
-
-    for w in words:
-        if w.get("style") == "scream":
-            s = max(0.0, float(w.get("start", 0)) - 0.2)
-            e = min(dur, float(w.get("end", 0)) + 1.2)
-            reaction_intervals.append((s, e))
-
-    for imp in impacts:
-        t = float(imp.get("time", 0))
-        reaction_intervals.append((max(0.0, t - 0.2), min(dur, t + 1.4)))
-
-    reaction_intervals.sort(key=lambda x: x[0])
-    merged_reactions = []
-    for s, e in reaction_intervals:
-        if not merged_reactions:
-            merged_reactions.append([s, e])
-        else:
-            prev = merged_reactions[-1]
-            if s <= prev[1] + 0.3:
-                prev[1] = max(prev[1], e)
-            else:
-                merged_reactions.append([s, e])
-
-    # Enforce minimum shot duration of 1.4s
-    ranges = []
-    cur_t = 0.0
-    for s, e in merged_reactions:
-        s = round(s, 2)
-        e = round(e, 2)
-        if s > cur_t:
-            gap = round(s - cur_t, 2)
-            if gap >= 1.4:
-                ranges.append({"start": cur_t, "end": s, "layout": "fullscreen_gameplay", "content": [0, 1]})
-                cur_t = s
-            else:
-                s = cur_t
-        shot_dur = round(e - s, 2)
-        if shot_dur < 1.4:
-            e = min(dur, round(s + 1.4, 2))
-        ranges.append({"start": s, "end": e, "layout": "fullscreen_cam", "content": [0, 1]})
-        cur_t = e
-
-    if cur_t < dur:
-        ranges.append({"start": round(cur_t, 2), "end": round(dur, 2), "layout": "fullscreen_gameplay", "content": [0, 1]})
-
-    cur_manifest["layoutRanges"] = ranges
-    if not isinstance(cur_manifest.get("styleConfig"), dict):
-        cur_manifest["styleConfig"] = {}
-    if not isinstance(cur_manifest["styleConfig"].get("layout"), dict):
-        cur_manifest["styleConfig"]["layout"] = {}
-    cur_manifest["styleConfig"]["layout"]["name"] = "smart_switch"
-
-    save_project_manifest(pid, cur_manifest)
-    return {
-        "status": "ok",
-        "project_id": pid,
-        "layoutRanges": ranges,
-        "manifest": cur_manifest,
-        "can_undo": True,
-        "can_redo": False
-    }
-
-# ---------------------------------------------------------------------------
-# API: Job Execution & SSE Streaming
-# ---------------------------------------------------------------------------
-class RunJobPayload(BaseModel):
-    action: str  # "stills" | "export" | "analyze"
-    project_id: Optional[str] = None
-    input_url: Optional[str] = None
-    streamer: Optional[str] = None
-    preset: Optional[str] = None
-    hook_text: Optional[str] = None
-
-
-def _run_stills_task(job: JobState, project_id: str):
-    try:
-        pid = clean_project_id(project_id)
-        manifest_path = os.path.join(get_shorts_dir(), f"{pid}.manifest.json")
-        sheet_path = os.path.join(get_shorts_dir(), f"{pid}_sheet.jpg")
-
-        job.emit({
-            "stage": "render",
-            "progress": 0.15,
-            "log": f"Rendering 5-panel review sheet for {pid}...",
-            "done": False,
-        })
-
-        render_still_review_sheet(manifest_path, sheet_path)
-
-        job.emit({
-            "stage": "render",
-            "progress": 1.0,
-            "log": "5-panel Review Sheet ready!",
-            "done": True,
-            "sheet_url": f"/api/media/shorts/{pid}_sheet.jpg?t={int(time.time())}"
-        })
-    except Exception as e:
-        job.emit({
-            "done": True,
-            "error": str(e),
-            "log": f"Error rendering review sheet: {e}"
-        })
-
-
-def _run_export_task(job: JobState, project_id: str):
-    try:
-        pid = clean_project_id(project_id)
-        manifest_path = os.path.join(get_shorts_dir(), f"{pid}.manifest.json")
-        raw_mp4 = os.path.join(get_shorts_dir(), f"{pid}_raw_render.mp4")
-        final_mp4 = os.path.join(get_shorts_dir(), f"{pid}.mp4")
-
-        # 1. Remotion Render
-        job.emit({
-            "stage": "render",
-            "progress": 0.05,
-            "log": f"Starting Remotion render for {pid}...",
-            "done": False,
-        })
-
-        # Run remotion CLI directly with sub-line parsing for real-time progress
-        with open(manifest_path, "r", encoding="utf-8") as mf:
-            m_data = json.load(mf)
-        dur = float(m_data.get("durationSec", 30.0))
-        fps = int(m_data.get("fps", 60))
-        total_frames = int(dur * fps)
-        job.total_frames = total_frames
-
-        abs_output_mp4 = os.path.abspath(raw_mp4)
-        abs_manifest = os.path.abspath(manifest_path)
-        remotion_dir = os.path.join(_REPO_ROOT, "remotion")
-
-        cmd = [
-            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-            f"npx.cmd remotion render ClipHavocShort '{abs_output_mp4}' --props='{abs_manifest}' "
-            f"--gl=swangle --disable-shared-memory-capture --concurrency=2 --crf=15 --pixel-format=yuv420p --x264-preset=fast --jpeg-quality=95"
-        ]
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=remotion_dir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace"
-        )
-
-        for line in proc.stdout:
-            clean_l = line.strip()
-            if "Rendered " in clean_l:
-                # E.g. "Rendered 450/1800, time remaining: 1m 20s"
-                parts = clean_l.split("Rendered ")[-1].split(",")
-                frame_part = parts[0].strip()
-                eta_part = parts[1].strip() if len(parts) > 1 else ""
-                cur_f = 0
-                if "/" in frame_part:
-                    try:
-                        cur_f = int(frame_part.split("/")[0])
-                        tot = int(frame_part.split("/")[1])
-                        prog = min(0.85, 0.05 + 0.80 * (cur_f / max(1, tot)))
-                        job.emit({
-                            "stage": "render",
-                            "progress": prog,
-                            "frame": cur_f,
-                            "total_frames": tot,
-                            "eta": eta_part,
-                            "log": clean_l
-                        })
-                    except Exception:
-                        pass
-
-        proc.wait()
-        if proc.returncode != 0:
-            raise RuntimeError(f"Remotion render failed with exit code {proc.returncode}")
-
-        # 2. Master Audio
-        job.emit({
-            "stage": "master",
-            "progress": 0.88,
-            "log": "Applying ITU-R BS.1770 -14.0 LUFS broadcast mastering...",
-            "done": False
-        })
-
-        master_and_remux(raw_mp4, final_mp4, target_lufs=-14.0)
-
-        # 3. Audio QA
-        job.emit({
-            "stage": "master",
-            "progress": 0.96,
-            "log": "Running automated Audio QA compliance gate...",
-            "done": False
-        })
-        qa_result = measure_audio_qa(final_mp4, is_master=True)
-
-        # Update metadata
-        meta_path = os.path.join(get_shorts_dir(), f"{pid}_metadata.json")
-        meta_payload = {
-            "output_video": f"output/shorts/{pid}.mp4",
-            "manifest_used": f"output/shorts/{pid}.manifest.json",
-            "preset_used": m_data.get("styleConfig", {}).get("name", "reach_zero_logo"),
-            "audio_qa": qa_result,
-            "approved": True
+        # Update manifest synchronously first so immediate inspection matches, then enqueue fast Remotion lane
+        updated_manifest = _apply_reexport_edits_to_manifest(cid, raw, repo_root=repo_root)
+        jq = get_queue()
+        job = jq.enqueue(action="reexport", payload=raw, lane=LANE_REEXPORT, mode="reexport")
+        return {
+            "status": "queued",
+            "clip_id": cid,
+            "job_id": job["id"],
+            "job": job,
+            "manifest": updated_manifest,
         }
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta_payload, f, indent=2)
 
-        # Clean raw intermediate
-        if os.path.isfile(raw_mp4):
-            try:
-                os.remove(raw_mp4)
-            except Exception:
-                pass
+    # -----------------------------------------------------------------------
+    # 4. Creators Layout & Glossary & Presets & Settings
+    # -----------------------------------------------------------------------
+    def _load_creators(repo_root_p: str = _REPO_ROOT) -> Dict[str, Any]:
+        c_path = _creators_path(repo_root_p)
+        if not os.path.isfile(c_path):
+            return {"creators": {}}
+        with open(c_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if "creators" not in data or not isinstance(data["creators"], dict):
+            data["creators"] = {}
+        return data
 
-        job.emit({
-            "stage": "master",
-            "progress": 1.0,
-            "log": f"Export complete! {qa_result.get('qa_line', '')}",
-            "qa_result": qa_result,
-            "output_video": f"/api/media/shorts/{pid}.mp4?t={int(time.time())}",
-            "done": True
-        })
+    def _persist_creator_layout(
+        creator_name: str,
+        facecam_crop: Optional[Dict[str, Any]] = None,
+        gameplay_crop: Optional[Dict[str, Any]] = None,
+        face_size_percent: Optional[int] = None,
+        face_position: Optional[str] = None,
+        default_layout: Optional[str] = None,
+        repo_root: str = _REPO_ROOT,
+        **_: Any,
+    ) -> Dict[str, Any]:
+        data = _load_creators(repo_root)
+        creators = data["creators"]
 
-    except Exception as e:
-        job.emit({
-            "done": True,
-            "error": str(e),
-            "log": f"Error exporting MP4: {e}"
-        })
-
-
-def _run_analyze_task(job: JobState, input_url: str, streamer: str, preset: str, hook_text: Optional[str]):
-    try:
-        job.emit({"stage": "ingest", "progress": 0.05, "log": f"Ingesting input {input_url}..."})
-
-        # Run pipeline script with line parsing
-        cmd = [
-            sys.executable,
-            os.path.join(_REPO_ROOT, "workflow", "viral_short_pipeline.py"),
-            "--input", input_url,
-            "--streamer", streamer or "Streamer",
-            "--preset", preset or "reach_zero_logo",
-            "--engine", "remotion"
-        ]
-        if hook_text:
-            cmd.extend(["--hook-text", hook_text])
-
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace"
-        )
-
-        for line in proc.stdout:
-            clean_l = line.strip()
-            # Map stdout keywords to stages
-            if "audio_first" in clean_l.lower() or "bestaudio" in clean_l.lower():
-                job.emit({"stage": "ingest", "progress": 0.10, "log": clean_l})
-            elif "downloading section" in clean_l.lower() or "trimming slice" in clean_l.lower():
-                job.emit({"stage": "ingest", "progress": 0.20, "log": clean_l})
-            elif "Transcribing" in clean_l or "whisper" in clean_l.lower():
-                job.emit({"stage": "transcribe", "progress": 0.35, "log": clean_l})
-            elif "Gemini" in clean_l or "AI Director" in clean_l or "SFX" in clean_l:
-                job.emit({"stage": "direct", "progress": 0.40, "log": clean_l})
-            elif "Dead-air" in clean_l or "trimming" in clean_l.lower() or "cutting" in clean_l.lower():
-                job.emit({"stage": "cut", "progress": 0.55, "log": clean_l})
-            elif "Rendered " in clean_l:
-                job.emit({"stage": "render", "progress": 0.75, "log": clean_l})
-            elif "mastering" in clean_l.lower() or "LUFS" in clean_l:
-                job.emit({"stage": "master", "progress": 0.90, "log": clean_l})
-            elif "[Audio QA]" in clean_l:
-                job.emit({"stage": "master", "progress": 0.98, "log": clean_l})
-            else:
-                job.emit({"log": clean_l})
-
-        proc.wait()
-        if proc.returncode != 0:
-            raise RuntimeError(f"Pipeline failed with exit code {proc.returncode}")
-
-        job.emit({
-            "stage": "master",
-            "progress": 1.0,
-            "log": "Analysis & generation complete!",
-            "done": True
-        })
-
-    except Exception as e:
-        job.emit({
-            "done": True,
-            "error": str(e),
-            "log": f"Error running pipeline: {e}"
-        })
-
-
-@app.post("/api/jobs/run")
-def run_job(payload: RunJobPayload, background_tasks: BackgroundTasks):
-    job_id = str(uuid.uuid4())[:8]
-    job = JobState(job_id=job_id, action=payload.action)
-    _active_jobs[job_id] = job
-
-    if payload.action == "stills":
-        if not payload.project_id:
-            raise HTTPException(status_code=400, detail="project_id required for stills")
-        background_tasks.add_task(_run_stills_task, job, payload.project_id)
-    elif payload.action == "export":
-        if not payload.project_id:
-            raise HTTPException(status_code=400, detail="project_id required for export")
-        background_tasks.add_task(_run_export_task, job, payload.project_id)
-    elif payload.action == "analyze":
-        if not payload.input_url:
-            raise HTTPException(status_code=400, detail="input_url required for analyze")
-        background_tasks.add_task(_run_analyze_task, job, payload.input_url, payload.streamer or "", payload.preset or "reach_zero_logo", payload.hook_text)
-    else:
-        raise HTTPException(status_code=400, detail=f"Unknown action: {payload.action}")
-
-    return {"job_id": job_id, "status": "running"}
-
-
-@app.get("/api/jobs/{job_id}/stream")
-async def stream_job(job_id: str):
-    job = _active_jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    async def event_generator():
-        # Emit current state immediately
-        initial_payload = {
-            "job_id": job.job_id,
-            "action": job.action,
-            "stage": job.stage,
-            "progress": job.progress,
-            "frame": job.frame,
-            "total_frames": job.total_frames,
-            "eta": job.eta,
-            "log": job.log,
-            "done": job.done,
-            "error": job.error,
-            "qa_result": job.qa_result,
-            "output_video": job.output_video,
-            "sheet_url": job.sheet_url,
-        }
-        yield f"data: {json.dumps(initial_payload)}\n\n"
-
-        while True:
-            try:
-                # Wait for next event
-                payload = job.event_queue.get_nowait()
-                yield f"data: {json.dumps(payload)}\n\n"
-                if payload.get("done"):
-                    break
-            except queue.Empty:
-                if job.done:
-                    break
-                await asyncio.sleep(0.1)
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
-
-# ---------------------------------------------------------------------------
-# API: HTTP Range-Enabled Media Streaming
-# ---------------------------------------------------------------------------
-@app.get("/api/media/{folder}/{filename}")
-async def stream_media(folder: str, filename: str, request: Request):
-    """
-    Serves files from output/shorts, output/candidates, or remotion/public/job
-    with HTTP 206 Partial Content Range support for smooth video scrubbing.
-    """
-    if folder == "shorts":
-        base_dir = get_shorts_dir()
-    elif folder == "candidates":
-        base_dir = get_candidates_dir()
-    elif folder == "job":
-        base_dir = os.path.join(_REPO_ROOT, "remotion", "public", "job")
-    else:
-        raise HTTPException(status_code=400, detail=f"Invalid media folder: {folder}")
-
-    # Security check: prevent directory traversal
-    clean_fn = os.path.basename(filename)
-    filepath = os.path.join(base_dir, clean_fn)
-    if not os.path.isfile(filepath):
-        raise HTTPException(status_code=404, detail=f"File not found: {clean_fn}")
-
-    file_size = os.path.getsize(filepath)
-    ext = os.path.splitext(clean_fn)[1].lower()
-
-    content_types = {
-        ".mp4": "video/mp4",
-        ".webm": "video/webm",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".wav": "audio/wav",
-        ".mp3": "audio/mpeg",
-        ".m4a": "audio/mp4",
-        ".json": "application/json"
-    }
-    content_type = content_types.get(ext, "application/octet-stream")
-
-    range_header = request.headers.get("Range")
-    if not range_header or ext not in (".mp4", ".webm", ".wav", ".mp3", ".m4a"):
-        # Normal full file response
-        return FileResponse(
-            filepath,
-            media_type=content_type,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(file_size),
-                "Access-Control-Allow-Origin": "*",
+        target_key = None
+        q = creator_name.strip().lower()
+        for k, v in creators.items():
+            if q in (k.lower(), str(v.get("name", "")).lower(), str(v.get("handle", "")).lower().lstrip("@")):
+                target_key = k
+                break
+        if target_key is None:
+            target_key = creator_name.strip()
+            creators[target_key] = {
+                "name": target_key,
+                "handle": f"@{re.sub(r'[^a-zA-Z0-9_]', '', target_key)}",
+                "region": "intl",
+                "spoken_language": "en",
+                "default_style": "viral_split_topcam",
+                "default_credit": "none",
+                "hook_mode": "auto",
+                "tags": ["#Gaming", "#Shorts"],
             }
+
+        profile = creators[target_key]
+        if facecam_crop is not None:
+            norm_fc = _norm_crop(facecam_crop)
+            if norm_fc:
+                profile["facecam_crop"] = {
+                    "xPct": norm_fc["xPct"],
+                    "yPct": norm_fc["yPct"],
+                    "wPct": norm_fc["wPct"],
+                    "hPct": norm_fc["hPct"],
+                }
+        if gameplay_crop is not None:
+            norm_gp = _norm_crop(gameplay_crop)
+            if norm_gp:
+                profile["gameplay_crop"] = {
+                    "xPct": norm_gp["xPct"],
+                    "yPct": norm_gp["yPct"],
+                    "wPct": norm_gp["wPct"],
+                    "hPct": norm_gp["hPct"],
+                }
+        if face_size_percent is not None:
+            profile["faceSizePercent"] = max(20, min(80, int(face_size_percent)))
+        if face_position in ("top", "bottom"):
+            profile["facePosition"] = face_position
+        if default_layout:
+            profile["default_layout"] = default_layout
+
+        _atomic_write_json(_creators_path(repo_root), data)
+        return profile
+
+    @application.get("/api/creators")
+    def api_list_creators():
+        data = _load_creators(repo_root)
+        return {"creators": data["creators"]}
+
+    @application.post("/api/creators/{name}/layout")
+    def api_save_creator_layout(name: str, payload: CreatorLayoutPayload):
+        fc = payload.facecam_crop or payload.facecamCrop
+        gp = payload.gameplay_crop or payload.gameplayCrop
+        fsp = payload.faceSizePercent if payload.faceSizePercent is not None else payload.face_size_percent
+        if fc is None and gp is None and fsp is None:
+            raise HTTPException(status_code=400, detail="Provide facecam_crop, gameplay_crop, or faceSizePercent")
+
+        profile = _persist_creator_layout(
+            creator_name=name,
+            facecam_crop=fc,
+            gameplay_crop=gp,
+            face_size_percent=fsp,
+            face_position=payload.facePosition,
+            default_layout=payload.default_layout,
+            repo_root=repo_root,
+        )
+        return {"status": "ok", "creator": name, "profile": profile}
+
+    @application.get("/api/glossary")
+    def api_get_glossary():
+        return {"glossary": load_permanent_glossary(), "path": DEFAULT_GLOSSARY_PATH}
+
+    @application.post("/api/glossary/add")
+    def api_add_glossary(payload: GlossaryAddPayload):
+        try:
+            updated = add_permanent_glossary_entry(payload.wrong, payload.right)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "status": "ok",
+            "added": {"wrong": payload.wrong.strip().lower(), "right": payload.right.strip()},
+            "glossary": updated,
+        }
+
+    @application.get("/api/presets")
+    def api_list_presets():
+        p_dir = _presets_dir(repo_root)
+        items: List[Dict[str, Any]] = []
+        if os.path.isdir(p_dir):
+            for fn in os.listdir(p_dir):
+                if not fn.endswith(".json"):
+                    continue
+                stem = fn[:-5]
+                try:
+                    with open(os.path.join(p_dir, fn), "r", encoding="utf-8") as f:
+                        cfg = json.load(f)
+                    items.append(
+                        {
+                            "id": stem,
+                            "name": cfg.get("name", stem),
+                            "caption_style": cfg.get("caption_style", stem),
+                            "description": cfg.get("description", ""),
+                            "config": cfg,
+                        }
+                    )
+                except Exception:
+                    continue
+        order = ["viral_pop", "gaming_hype", "glow_pill", "reach_zero_logo", "minimal_bar", "clean_authority"]
+        items.sort(key=lambda x: order.index(x["id"]) if x["id"] in order else 99)
+        return {"presets": items}
+
+    @application.get("/api/settings")
+    def api_get_settings():
+        settings = _load_studio_settings(repo_root)
+        env_vals = _read_env_map(_env_path(repo_root))
+        secret_keys = ("GEMINI_API_KEY", "GROQ_API_KEY")
+        plain_keys = ("OLLAMA_BASE_URL", "OLLAMA_MODEL", "GROQ_MODEL", "DIRECTOR_MODEL")
+
+        keys_info: Dict[str, Any] = {}
+        for sk in secret_keys:
+            raw_v = env_vals.get(sk) or os.getenv(sk) or ""
+            keys_info[sk] = {"set": bool(raw_v), "masked": _mask_secret(raw_v)}
+        for pk in plain_keys:
+            keys_info[pk] = env_vals.get(pk) or os.getenv(pk) or ""
+
+        voices_dir = _voices_dir(repo_root)
+        voices = sorted(os.listdir(voices_dir)) if os.path.isdir(voices_dir) else []
+        health = compute_health_snapshot(repo_root=repo_root, refresh=False)
+
+        return {
+            "settings": settings,
+            "env": keys_info,
+            "voices": voices,
+            "storage": {
+                "repo_root": repo_root,
+                "output_shorts": _shorts_dir(repo_root),
+                "output_tmp": _tmp_dir(repo_root),
+                "qwen_python": resolve_qwen_python(),
+                "d_cache": r"D:\ai-cache" if os.path.exists(r"D:\ai-cache") else "",
+                "disk": health["disk"],
+            },
+        }
+
+    @application.post("/api/settings")
+    def api_update_settings(payload: SettingsUpdatePayload):
+        data = payload.model_dump(exclude_none=True)
+        saved = _save_studio_settings(data, repo_root=repo_root)
+
+        env_updates: Dict[str, str] = {}
+        for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OLLAMA_BASE_URL", "OLLAMA_MODEL", "GROQ_MODEL", "DIRECTOR_MODEL"):
+            if k in data:
+                val = str(data[k]).strip()
+                # Never overwrite a real key with its masked preview
+                if "..." in val or val.startswith("****"):
+                    continue
+                if val:
+                    env_updates[k] = val
+
+        if env_updates:
+            _write_env_updates(_env_path(repo_root), env_updates)
+
+        return api_get_settings()
+
+    # -----------------------------------------------------------------------
+    # 5. File Upload & HTTP Range Media Serving
+    # -----------------------------------------------------------------------
+    @application.post("/api/upload")
+    async def api_upload(
+        file: UploadFile = File(...),
+        kind: str = Query(default="video"),
+    ):
+        clean_name = re.sub(r"[^a-zA-Z0-9._\-]", "_", os.path.basename(file.filename or "upload.mp4"))
+        if kind == "voice":
+            dest_dir = _voices_dir(repo_root)
+        else:
+            dest_dir = _candidates_dir(repo_root)
+        os.makedirs(dest_dir, exist_ok=True)
+        dest_path = os.path.join(dest_dir, clean_name)
+
+        with open(dest_path, "wb") as buf:
+            shutil.copyfileobj(file.file, buf)
+
+        return {
+            "status": "ok",
+            "filename": clean_name,
+            "path": dest_path,
+            "size": os.path.getsize(dest_path),
+            "kind": kind,
+        }
+
+    @application.get("/api/media/{folder}/{filepath:path}")
+    async def api_stream_media(folder: str, filepath: str, request: Request):
+        folder_map = {
+            "shorts": _shorts_dir(repo_root),
+            "candidates": _candidates_dir(repo_root),
+            "job": os.path.join(repo_root, "remotion", "public", "job"),
+            "tmp": _tmp_dir(repo_root),
+            "voices": _voices_dir(repo_root),
+        }
+        if folder not in folder_map:
+            raise HTTPException(status_code=400, detail=f"Invalid media folder: {folder}")
+
+        base_dir = os.path.abspath(folder_map[folder])
+        resolved = os.path.abspath(os.path.join(base_dir, filepath))
+        if not resolved.startswith(base_dir + os.sep) and resolved != base_dir:
+            raise HTTPException(status_code=403, detail="Invalid media path")
+        if not os.path.isfile(resolved):
+            raise HTTPException(status_code=404, detail=f"File not found: {filepath}")
+
+        file_size = os.path.getsize(resolved)
+        ext = os.path.splitext(resolved)[1].lower()
+        content_types = {
+            ".mp4": "video/mp4",
+            ".webm": "video/webm",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".m4a": "audio/mp4",
+            ".json": "application/json",
+            ".txt": "text/plain; charset=utf-8",
+        }
+        content_type = content_types.get(ext, "application/octet-stream")
+
+        range_header = request.headers.get("Range")
+        if not range_header or ext not in (".mp4", ".webm", ".wav", ".mp3", ".m4a"):
+            return FileResponse(
+                resolved,
+                media_type=content_type,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(file_size),
+                    "Access-Control-Allow-Origin": "*",
+                },
+            )
+
+        try:
+            h = range_header.replace("bytes=", "").strip()
+            parts = h.split("-")
+            start = int(parts[0]) if parts[0] else 0
+            end = int(parts[1]) if len(parts) > 1 and parts[1] else file_size - 1
+            start = max(0, min(start, file_size - 1))
+            end = max(start, min(end, file_size - 1))
+            length = end - start + 1
+        except Exception:
+            raise HTTPException(status_code=416, detail="Invalid Range header")
+
+        def iter_file():
+            with open(resolved, "rb") as f:
+                f.seek(start)
+                rem = length
+                chunk_size = 512 * 1024
+                while rem > 0:
+                    data = f.read(min(rem, chunk_size))
+                    if not data:
+                        break
+                    rem -= len(data)
+                    yield data
+
+        return StreamingResponse(
+            iter_file(),
+            status_code=206,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(length),
+                "Content-Type": content_type,
+                "Access-Control-Allow-Origin": "*",
+            },
         )
 
-    # Parse Range Header: bytes=start-end
-    try:
-        h = range_header.replace("bytes=", "").strip()
-        parts = h.split("-")
-        start = int(parts[0]) if parts[0] else 0
-        end = int(parts[1]) if parts[1] else file_size - 1
-        end = min(end, file_size - 1)
-        length = end - start + 1
-    except Exception:
-        raise HTTPException(status_code=416, detail="Invalid Range header")
+    # -----------------------------------------------------------------------
+    # 6. Built Studio SPA Serving (studio/dist)
+    # -----------------------------------------------------------------------
+    dist_dir = os.path.join(repo_root, "studio", "dist")
+    assets_dir = os.path.join(dist_dir, "assets")
+    index_html = os.path.join(dist_dir, "index.html")
 
-    def iter_file():
-        with open(filepath, "rb") as f:
-            f.seek(start)
-            remaining = length
-            chunk_size = 1024 * 512  # 512 KB chunks
-            while remaining > 0:
-                read_bytes = min(remaining, chunk_size)
-                data = f.read(read_bytes)
-                if not data:
-                    break
-                remaining -= len(data)
-                yield data
+    if os.path.isdir(assets_dir):
+        application.mount("/assets", StaticFiles(directory=assets_dir), name="studio_assets")
 
-    headers = {
-        "Content-Range": f"bytes {start}-{end}/{file_size}",
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(length),
-        "Content-Type": content_type,
-        "Access-Control-Allow-Origin": "*",
-    }
-    return StreamingResponse(iter_file(), status_code=206, headers=headers)
+    @application.get("/", include_in_schema=False)
+    def serve_spa_root():
+        if os.path.isfile(index_html):
+            return FileResponse(index_html, media_type="text/html")
+        return JSONResponse({"service": "ClipHavoc Studio API", "status": "running", "frontend_built": False})
+
+    @application.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_fallback(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        cand = os.path.abspath(os.path.join(dist_dir, full_path))
+        if os.path.isdir(dist_dir) and cand.startswith(os.path.abspath(dist_dir) + os.sep) and os.path.isfile(cand):
+            return FileResponse(cand)
+        if os.path.isfile(index_html):
+            return FileResponse(index_html, media_type="text/html")
+        raise HTTPException(status_code=404, detail="Frontend not built yet. Run npm run build in studio/.")
+
+    return application
 
 
-@app.post("/api/upload")
-async def upload_file(file: UploadFile = File(...)):
-    cand_dir = get_candidates_dir()
-    clean_name = os.path.basename(file.filename or "upload.mp4")
-    dest_path = os.path.join(cand_dir, clean_name)
+app = create_app()
 
-    with open(dest_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-
-    return {
-        "status": "ok",
-        "filename": clean_name,
-        "path": dest_path,
-        "size": os.path.getsize(dest_path)
-    }
 
 if __name__ == "__main__":
     import uvicorn
+
     print("\n[studio_server] Starting ClipHavoc Studio Server on http://127.0.0.1:8787...")
     uvicorn.run(app, host="127.0.0.1", port=8787, log_level="info")

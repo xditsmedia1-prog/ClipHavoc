@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   cancelJob,
   createJob,
@@ -219,35 +220,8 @@ export const App: React.FC = () => {
           onOpenSettings={() => setIsSettingsOpen(true)}
         />
 
-        <main className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[#09090B]">
-          {activeView === 'create' && (
-            <CreateClipsView
-              creators={creators}
-              settings={settings}
-              showSafeZones={showSafeZones}
-              onToggleSafeZones={() => setShowSafeZones((s) => !s)}
-              prefillInput={prefillInput}
-              onSubmitJob={handleSubmitJob}
-            />
-          )}
-
-          {activeView === 'queue' && (
-            <ClipsQueueView
-              jobs={jobs}
-              clips={clips}
-              onCancelJob={handleCancelJob}
-              onRetryJob={handleRetryJob}
-              onEditClip={handleOpenClipEditor}
-              onSendToPublish={handleSendToPublish}
-              onStorageChanged={() => {
-                refreshHealth(true);
-                refreshData();
-              }}
-              onRefresh={refreshData}
-            />
-          )}
-
-          {activeView === 'editor' && (
+        <main className="flex-1 min-w-0 min-h-0 overflow-hidden studio-canvas-bg">
+          {activeView === 'editor' ? (
             <ClipEditorView
               clips={clips}
               selectedClipId={selectedClipId}
@@ -261,22 +235,57 @@ export const App: React.FC = () => {
               onSendToPublish={handleSendToPublish}
               onClipDeleted={handleClipDeleted}
             />
-          )}
+          ) : (
+            <motion.div
+              key={activeView}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.14, ease: 'easeOut' }}
+              className="h-full w-full"
+            >
+              {activeView === 'create' && (
+                <CreateClipsView
+                  creators={creators}
+                  settings={settings}
+                  showSafeZones={showSafeZones}
+                  onToggleSafeZones={() => setShowSafeZones((s) => !s)}
+                  prefillInput={prefillInput}
+                  onSubmitJob={handleSubmitJob}
+                />
+              )}
 
-          {activeView === 'live' && (
-            <LiveStreamsView
-              onSendToCreateClips={handleSendStreamToCreate}
-              onLiveCountChange={setLiveCount}
-              onWatcherQueued={refreshData}
-            />
-          )}
+              {activeView === 'queue' && (
+                <ClipsQueueView
+                  jobs={jobs}
+                  clips={clips}
+                  onCancelJob={handleCancelJob}
+                  onRetryJob={handleRetryJob}
+                  onEditClip={handleOpenClipEditor}
+                  onSendToPublish={handleSendToPublish}
+                  onStorageChanged={() => {
+                    refreshHealth(true);
+                    refreshData();
+                  }}
+                  onRefresh={refreshData}
+                />
+              )}
 
-          {activeView === 'publish' && (
-            <PublishPortalView
-              clips={clips}
-              initialClipId={publishClipId}
-              onScheduledCountChange={setScheduledPublishCount}
-            />
+              {activeView === 'live' && (
+                <LiveStreamsView
+                  onSendToCreateClips={handleSendStreamToCreate}
+                  onLiveCountChange={setLiveCount}
+                  onWatcherQueued={refreshData}
+                />
+              )}
+
+              {activeView === 'publish' && (
+                <PublishPortalView
+                  clips={clips}
+                  initialClipId={publishClipId}
+                  onScheduledCountChange={setScheduledPublishCount}
+                />
+              )}
+            </motion.div>
           )}
         </main>
       </div>

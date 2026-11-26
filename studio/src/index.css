@@ -12,7 +12,14 @@ body {
   background-color: #09090B;
   color: #F4F4F5;
   font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   overflow: hidden;
+}
+
+::selection {
+  background-color: rgba(245, 158, 11, 0.25);
+  color: #FEF3C7;
 }
 
 /* Subtle dot-grid canvas background for center stage */
@@ -21,23 +28,38 @@ body {
   background-size: 20px 20px;
 }
 
+/* Studio backdrop subtle radial vignette */
+.studio-canvas-bg {
+  background-color: #09090B;
+  background-image: radial-gradient(900px 420px at 50% -80px, rgba(245, 158, 11, 0.045), transparent 70%);
+}
+
+/* Hide scrollbars cleanly where horizontal pill strips overflow */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 /* Custom crisp dark scrollbar */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #09090B;
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #27272A;
-  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3F3F46;
+  background: rgba(255, 255, 255, 0.24);
 }
 
 /* Monospace tabular numerals */

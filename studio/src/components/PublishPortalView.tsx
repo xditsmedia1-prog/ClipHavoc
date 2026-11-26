@@ -35,6 +35,8 @@ import {
   PublishPlatformId,
   PublishQueueResponse,
 } from '../types';
+import CountUp from './CountUp';
+import SpotlightCard from './SpotlightCard';
 
 interface PublishPortalViewProps {
   clips: ClipSummary[];
@@ -403,9 +405,18 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
           const todayCount = queueData?.published_24h?.[plat] ?? 0;
 
           return (
-            <div
+            <SpotlightCard
               key={plat}
-              className="p-4 rounded-2xl bg-dark-surface border border-white/10 space-y-3 flex flex-col justify-between"
+              intensity={0.07}
+              borderGlow={0.45}
+              spotlightColor={
+                plat === 'youtube'
+                  ? 'rgba(239, 68, 68, 0.7)'
+                  : plat === 'instagram'
+                  ? 'rgba(236, 72, 153, 0.7)'
+                  : 'rgba(56, 189, 248, 0.7)'
+              }
+              className="p-4 space-y-3 flex flex-col justify-between"
             >
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
@@ -441,8 +452,8 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
                       : 'Bridge to n8n / Make / Postiz / Zernio / Discord')}
                 </div>
 
-                <div className="text-[10px] font-mono text-zinc-500">
-                  24h posts: {todayCount}
+                <div className="text-[10px] font-mono-numbers text-zinc-500">
+                  24h posts: <span className="text-zinc-300 font-semibold"><CountUp to={todayCount} duration={0.35} /></span>
                 </div>
 
                 {testRes && (
@@ -462,7 +473,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
                 <button
                   type="button"
                   onClick={() => handleOpenConfig(plat)}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-200 font-medium"
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-xs text-zinc-200 font-medium transition"
                 >
                   <Settings2 className="w-3.5 h-3.5" />
                   {acc?.configured ? 'Configure' : 'Connect'}
@@ -471,7 +482,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
                   <button
                     type="button"
                     onClick={handleYouTubeOAuth}
-                    className="px-2.5 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 text-xs text-red-200 font-semibold"
+                    className="px-2.5 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 text-xs text-red-200 font-semibold transition"
                   >
                     OAuth
                   </button>
@@ -480,7 +491,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
                   type="button"
                   onClick={() => handleTestConnection(plat)}
                   disabled={testingPlatform === plat}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-200"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-xs text-zinc-200 transition"
                 >
                   {testingPlatform === plat ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -490,7 +501,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
                   Test
                 </button>
               </div>
-            </div>
+            </SpotlightCard>
           );
         })}
       </section>
@@ -498,7 +509,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
       {/* 2. Compose & Schedule Panel */}
       <form
         onSubmit={handleSubmitPublish}
-        className="p-5 rounded-2xl bg-dark-surface border border-white/10 space-y-4"
+        className="p-5 rounded-2xl bg-[#111114] border border-white/[0.08] space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-bold text-white">Compose & Schedule Upload</h2>
@@ -739,11 +750,11 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
           Publish Queue ({jobs.length})
         </div>
         {jobs.length === 0 ? (
-          <div className="p-6 rounded-2xl bg-dark-surface border border-white/10 text-center text-xs text-zinc-500">
+          <div className="p-6 rounded-2xl bg-[#111114] border border-white/[0.08] text-center text-xs text-zinc-500">
             No publish jobs queued yet. Select an exported clip above and choose target platforms.
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-2xl bg-dark-surface border border-white/10">
+          <div className="overflow-x-auto rounded-2xl bg-[#111114] border border-white/[0.08]">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-white/10 text-[11px] uppercase tracking-wider text-zinc-400 bg-white/[0.02]">

@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { getLiveStreams, getWatchlist, updateWatchlist, watchLiveVod } from '../api';
 import { LiveRadarResponse, LiveStreamItem, WatchlistData } from '../types';
+import CountUp from './CountUp';
+import SpotlightCard from './SpotlightCard';
 
 interface LiveStreamsViewProps {
   onSendToCreateClips: (stream: LiveStreamItem) => void;
@@ -130,15 +132,18 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
     <div className="h-full overflow-y-auto p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-white flex items-center gap-2">
+          <h1 className="text-xl font-semibold tracking-tight text-white flex items-center gap-2.5">
             <Radio className="w-5 h-5 text-red-400" />
             <span>Multi-Game Live Streams Hub</span>
+            <span className="px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-xs font-mono-numbers text-zinc-300">
+              <CountUp to={streams.length} duration={0.35} /> live
+            </span>
           </h1>
-          <p className="text-xs text-zinc-400 mt-0.5">
+          <p className="text-xs text-zinc-400 mt-1">
             15-minute server-side TTL cache protects YouTube quota • Last updated:{' '}
-            <span className="font-mono text-zinc-200">{lastUpdatedText}</span>{' '}
+            <span className="font-mono-numbers text-zinc-200">{lastUpdatedText}</span>{' '}
             {radar?.cache_hit && (
-              <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+              <span className="ml-1 px-1.5 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/25 text-emerald-300 text-[10px]">
                 Cached ({Math.round(radar.cache_age_sec)}s ago)
               </span>
             )}
@@ -146,7 +151,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-dark-surface border border-white/10 text-xs text-zinc-300 cursor-pointer">
+          <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#111114] border border-white/[0.08] text-xs text-zinc-300 cursor-pointer hover:border-white/[0.15] transition">
             <input
               type="checkbox"
               checked={autoRefresh}
@@ -158,7 +163,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
           <button
             type="button"
             onClick={() => setShowWatchlist((s) => !s)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-200"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-zinc-200 transition"
           >
             <ListPlus className="w-3.5 h-3.5 text-amber-400" />
             Manage Watchlist
@@ -167,7 +172,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
             type="button"
             onClick={() => loadStreams(true)}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs transition"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-semibold text-xs shadow-sm shadow-amber-500/20 transition"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh Now
@@ -176,7 +181,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
       </div>
 
       {/* Multi-Game Filter Pills + Custom Search */}
-      <div className="p-4 rounded-2xl bg-dark-surface border border-white/10 space-y-3">
+      <div className="p-4 rounded-2xl bg-[#111114] border border-white/[0.08] space-y-3">
         <div className="flex flex-wrap gap-1.5">
           {games.map((g) => {
             const active = selectedGame.toLowerCase() === g.toLowerCase();
@@ -338,27 +343,31 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
             const busy = watchBusy[st.video_id];
             const doneMsg = watchDone[st.video_id];
             return (
-              <div
+              <SpotlightCard
                 key={st.video_id}
-                className="rounded-2xl bg-dark-surface border border-white/10 overflow-hidden flex flex-col justify-between hover:border-white/25 transition"
+                intensity={0.07}
+                borderGlow={0.45}
+                spotlightColor="rgba(245, 158, 11, 0.65)"
+                className="p-0 flex flex-col justify-between group"
               >
                 <div>
                   <div className="relative h-44 bg-black overflow-hidden">
                     <img
                       src={st.thumbnail}
                       alt={st.title}
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                     />
-                    <div className="absolute top-2 left-2 flex items-center gap-1.5">
-                      <span className="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold flex items-center gap-1">
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                    <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                      <span className="px-2 py-0.5 rounded-md bg-red-600/95 text-white text-[10px] font-bold flex items-center gap-1 shadow-sm">
                         <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
                         LIVE
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-black/80 text-amber-300 text-[10px] font-semibold border border-white/10">
+                      <span className="px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm text-amber-300 text-[10px] font-semibold border border-white/15">
                         {st.game_tag}
                       </span>
                     </div>
-                    <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-black/80 text-white text-[10px] font-mono flex items-center gap-1">
+                    <div className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm text-white text-[10px] font-mono-numbers flex items-center gap-1 border border-white/10">
                       <Eye className="w-3 h-3 text-red-400" />
                       {st.viewers > 0 ? st.viewers.toLocaleString() : 'Live'}
                     </div>
@@ -368,14 +377,14 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                     <div className="font-semibold text-sm text-white line-clamp-2" title={st.title}>
                       {st.title}
                     </div>
-                    <div className="text-xs text-zinc-400 flex items-center justify-between">
-                      <span>{st.channel}</span>
-                      <span className="font-mono text-[10px] text-zinc-500">{st.video_id}</span>
+                    <div className="text-xs text-zinc-400 flex items-center justify-between pt-0.5">
+                      <span className="font-medium text-zinc-300">{st.channel}</span>
+                      <span className="font-mono-numbers text-[10px] text-zinc-500">{st.video_id}</span>
                     </div>
                   </div>
                 </div>
 
-                <div className="p-3 pt-0 space-y-2">
+                <div className="p-3.5 pt-0 space-y-2">
                   {doneMsg && (
                     <div className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-[11px] text-emerald-200 flex items-center gap-1.5">
                       <Check className="w-3.5 h-3.5" />
@@ -386,7 +395,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onSendToCreateClips(st)}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs transition"
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-semibold text-xs transition"
                     >
                       <Send className="w-3.5 h-3.5" />
                       Send to Create Clips
@@ -396,7 +405,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                       disabled={busy}
                       onClick={() => handleWatchVod(st, 'auto_clip_on_end')}
                       title="Watch stream and auto-prepare draft clips once stream ends"
-                      className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-200"
+                      className="inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] text-xs text-zinc-200 transition"
                     >
                       {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Clock className="w-3.5 h-3.5 text-amber-400" />}
                       <span className="hidden sm:inline">Auto-Clip VOD</span>
@@ -406,13 +415,13 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                       disabled={busy}
                       onClick={() => handleWatchVod(st, 'capture_recent')}
                       title="Capture recent 40s segment right now as draft"
-                      className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-200"
+                      className="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] text-zinc-200 transition"
                     >
                       <Flame className="w-3.5 h-3.5 text-orange-400" />
                     </button>
                   </div>
                 </div>
-              </div>
+              </SpotlightCard>
             );
           })}
         </div>

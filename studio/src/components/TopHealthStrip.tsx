@@ -1,5 +1,6 @@
 import React from 'react';
-import { RefreshCw, Zap } from 'lucide-react';
+import { HardDrive, RefreshCw, Zap } from 'lucide-react';
+import CountUp from './CountUp';
 import { HealthSnapshot } from '../types';
 
 interface TopHealthStripProps {
@@ -17,15 +18,23 @@ interface PillProps {
 const StatusBadge: React.FC<PillProps> = ({ label, ok, detail }) => (
   <div
     title={detail || label}
-    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
       ok
-        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+        ? 'bg-white/[0.03] border-white/[0.08] text-zinc-200'
         : 'bg-red-500/10 border-red-500/30 text-red-300'
     }`}
   >
-    <span className={`w-1.5 h-1.5 rounded-full ${ok ? 'bg-emerald-400' : 'bg-red-400'}`} />
-    <span>{label}</span>
-    {detail ? <span className="text-[10px] opacity-75 font-mono hidden xl:inline">{detail}</span> : null}
+    <span
+      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+        ok ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.6)]' : 'bg-red-400'
+      }`}
+    />
+    <span className="tracking-tight">{label}</span>
+    {detail ? (
+      <span className="text-[10px] text-zinc-400 font-mono-numbers hidden xl:inline">
+        {detail}
+      </span>
+    ) : null}
   </div>
 );
 
@@ -34,19 +43,21 @@ export const TopHealthStrip: React.FC<TopHealthStripProps> = ({ health, loading,
   const dFree = health?.disk?.['D:'];
 
   return (
-    <header className="h-12 shrink-0 border-b border-white/10 bg-[#0C0C0F] px-4 flex items-center justify-between gap-3">
+    <header className="h-12 shrink-0 border-b border-white/[0.08] bg-[#0B0B0E]/95 backdrop-blur-md px-4 flex items-center justify-between gap-4">
       <div className="flex items-center gap-2.5 min-w-0">
-        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-lg shadow-amber-500/20">
+        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-amber-400 to-orange-600 flex items-center justify-center shadow-md shadow-amber-500/20 ring-1 ring-amber-300/30">
           <Zap className="w-4 h-4 text-black fill-black" />
         </div>
-        <span className="font-bold text-sm tracking-tight text-white">ClipHavoc</span>
-        <span className="text-[11px] px-1.5 py-0.5 rounded bg-white/5 text-zinc-400 border border-white/10 font-mono">
-          Studio v2
-        </span>
+        <div className="flex items-baseline gap-2">
+          <span className="font-semibold text-sm tracking-tight text-white">ClipHavoc</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/[0.04] text-zinc-400 border border-white/[0.08] font-mono-numbers">
+            STUDIO
+          </span>
+        </div>
       </div>
 
-      {/* 1-line Live System Health Badges */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+      {/* Broadcast System Health Strip */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
         <StatusBadge
           label="FFmpeg"
           ok={Boolean(health?.ffmpeg?.ok)}
@@ -65,20 +76,28 @@ export const TopHealthStrip: React.FC<TopHealthStripProps> = ({ health, loading,
         <StatusBadge
           label="Qwen3-TTS"
           ok={Boolean(health?.qwen3_tts?.ok)}
-          detail={health?.qwen3_tts?.cuda_available ? 'CUDA+D:' : 'check'}
+          detail={health?.qwen3_tts?.cuda_available ? 'CUDA' : 'standby'}
         />
         <StatusBadge
-          label={`LLM: ${health?.llm?.provider ? health.llm.provider.toUpperCase() : '...'}`}
+          label={health?.llm?.provider ? health.llm.provider.toUpperCase() : 'LLM'}
           ok={Boolean(health?.llm?.ok)}
           detail={health?.llm?.model}
         />
+
+        <div className="w-px h-4 bg-white/[0.08] mx-1 hidden sm:block" />
+
         <div
           title={dFree?.exists ? `F: ${fFree?.free_gb ?? 0} GB free | D: ${dFree.free_gb} GB free` : 'Disk telemetry'}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono bg-white/5 border border-white/10 text-zinc-300"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono-numbers bg-white/[0.03] border border-white/[0.08] text-zinc-300 shrink-0"
         >
-          <span>F: Free</span>
+          <HardDrive className="w-3 h-3 text-amber-400/80" />
+          <span className="text-zinc-400">F:</span>
           <span className="text-amber-300 font-semibold">
-            {fFree?.exists ? `${fFree.free_gb.toFixed(1)} GB` : '--'}
+            {fFree?.exists ? (
+              <CountUp to={Number(fFree.free_gb.toFixed(1))} decimals={1} duration={0.45} suffix=" GB" />
+            ) : (
+              '--'
+            )}
           </span>
         </div>
 
@@ -86,10 +105,10 @@ export const TopHealthStrip: React.FC<TopHealthStripProps> = ({ health, loading,
           type="button"
           onClick={onRefresh}
           disabled={loading}
-          title="Refresh health diagnostics"
-          className="p-1.5 rounded-lg border border-white/10 bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white transition"
+          title="Refresh system telemetry"
+          className="p-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] hover:border-white/[0.16] text-zinc-400 hover:text-white transition"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-amber-400' : ''}`} />
         </button>
       </div>
     </header>

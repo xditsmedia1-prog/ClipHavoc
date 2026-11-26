@@ -1,0 +1,70 @@
+{
+  "games": [
+    "GTA 6",
+    "GTA 5",
+    "BGMI",
+    "Valorant",
+    "Free Fire",
+    "Minecraft",
+    "Elden Ring",
+    "CS2"
+  ],
+  "custom_queries": [],
+  "channels": [
+    {
+      "name": "Mythpat",
+      "handle": "@Mythpat",
+      "game": "Gaming"
+    },
+    {
+      "name": "CarryisLive",
+      "handle": "@CarryisLive",
+      "game": "Gaming"
+    },
+    {
+      "name": "Shreeman Legend Live",
+      "handle": "@ShreemanLegendLive",
+      "game": "Gaming"
+    },
+    {
+      "name": "Live Insaan",
+      "handle": "@LiveInsaan",
+      "game": "Gaming"
+    },
+    {
+      "name": "MortaL",
+      "handle": "@MortaLyt",
+      "game": "Gaming"
+    },
+    {
+      "name": "Jynxzi",
+      "handle": "@jynxzi",
+      "game": "Gaming"
+    },
+    {
+      "name": "Kai Cenat Live",
+      "handle": "@KaiCenatLive",
+      "game": "Gaming"
+    },
+    {
+      "name": "IShowSpeed",
+      "handle": "@IShowSpeed",
+      "game": "Gaming"
+    },
+    {
+      "name": "Lacy",
+      "handle": "@Lacy",
+      "game": "Gaming"
+    },
+    {
+      "name": "Krysttl",
+      "handle": "@Krysttl",
+      "game": "Gaming"
+    },
+    {
+      "name": "Jiya",
+      "handle": "@Jiya",
+      "game": "Gaming"
+    }
+  ]
+}

@@ -230,16 +230,21 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
       <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6 space-y-5">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <h1 className="text-xl font-bold text-white">Create Viral Shorts</h1>
-            <p className="text-xs text-zinc-400 mt-0.5">
-              Draft-first pipeline prepares editable Hinglish clips before spending GPU/Remotion time.
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-xl font-semibold tracking-tight text-white">Create Viral Shorts</h1>
+              <span className="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-[10px] font-mono-numbers uppercase tracking-wider text-amber-300">
+                Draft-First
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400 mt-1">
+              Prepares editable Hinglish drafts and framing metadata before spending GPU or Remotion render time.
             </p>
           </div>
           {isRailCollapsed && (
             <button
               type="button"
               onClick={() => setIsRailCollapsed(false)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-zinc-200"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs font-medium text-zinc-200 transition"
             >
               <PanelRightOpen className="w-4 h-4 text-amber-400" />
               Show Preview
@@ -256,15 +261,15 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                 key={m.id}
                 type="button"
                 onClick={() => handleModeSwitch(m.id)}
-                className={`text-left p-3 rounded-xl border transition ${
+                className={`text-left p-3.5 rounded-2xl border transition ${
                   active
-                    ? 'bg-amber-500/12 border-amber-500/50 text-white'
-                    : 'bg-dark-surface border-white/10 text-zinc-300 hover:border-white/25'
+                    ? 'bg-amber-500/10 border-amber-500/45 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                    : 'bg-[#111114] border-white/[0.08] text-zinc-300 hover:border-white/[0.18] hover:bg-[#141418]'
                 }`}
               >
-                <div className="font-semibold text-sm flex items-center justify-between">
+                <div className="font-semibold text-[13px] flex items-center justify-between">
                   <span>{m.label}</span>
-                  {active && <span className="w-2 h-2 rounded-full bg-amber-400" />}
+                  {active && <span className="w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(245,158,11,0.75)]" />}
                 </div>
                 <p className="text-[11px] text-zinc-400 mt-1 leading-snug">{m.desc}</p>
               </button>
@@ -273,7 +278,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         </div>
 
         {/* Source Input + Upload */}
-        <div className="p-4 rounded-2xl bg-dark-surface border border-white/10 space-y-4">
+        <div className="p-4 rounded-2xl bg-[#111114] border border-white/[0.08] space-y-4">
           <div className="flex flex-col md:flex-row gap-2.5">
             <div className="relative flex-1">
               <Link2 className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -282,10 +287,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                 value={inputSource}
                 onChange={(e) => setInputSource(e.target.value)}
                 placeholder="Paste YouTube VOD URL or local file path..."
-                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-dark-control border border-white/10 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500/60"
+                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-dark-control border border-white/[0.09] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500/60 focus:ring-1 focus:ring-amber-500/20 transition"
               />
             </div>
-            <label className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-sm font-medium text-zinc-200 cursor-pointer shrink-0 transition">
+            <label className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.09] text-sm font-medium text-zinc-200 cursor-pointer shrink-0 transition">
               {isUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4 text-amber-400" />}
               <span>{isUploading ? 'Uploading...' : 'Upload Video'}</span>
               <input
@@ -395,9 +400,9 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         </div>
 
         {/* Clip Count Pill Selector + Draft-First Review Toggle */}
-        <div className="p-4 rounded-2xl bg-dark-surface border border-white/10 grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="p-4 rounded-2xl bg-[#111114] border border-white/[0.08] grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
               <Layers className="w-3.5 h-3.5 text-amber-400" />
               <span>Clip Count Filter (1–15)</span>
             </div>
@@ -407,10 +412,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                   key={n}
                   type="button"
                   onClick={() => setClipCount(n)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border transition ${
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition ${
                     clipCount === n
-                      ? 'bg-amber-500 text-black border-amber-400'
-                      : 'bg-dark-control text-zinc-300 border-white/10 hover:border-white/25'
+                      ? 'bg-amber-500 text-black border-amber-400 shadow-sm shadow-amber-500/20'
+                      : 'bg-dark-control text-zinc-300 border-white/[0.08] hover:border-white/[0.2]'
                   }`}
                 >
                   {n} {n === 1 ? 'Clip' : 'Clips'}
@@ -424,15 +429,15 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                   max={15}
                   value={clipCount}
                   onChange={(e) => setClipCount(Math.max(1, Math.min(15, Number(e.target.value) || 1)))}
-                  className="w-16 px-2.5 py-1.5 rounded-xl bg-dark-control border border-white/10 text-xs font-mono text-white text-center"
+                  className="w-16 px-2.5 py-1.5 rounded-xl bg-dark-control border border-white/[0.09] text-xs font-mono-numbers text-white text-center focus:outline-none focus:border-amber-500/60"
                 />
               </div>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-dark-control border border-white/10">
+          <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-dark-control border border-white/[0.08]">
             <div className="space-y-0.5">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
                 <Scissors className="w-3.5 h-3.5 text-amber-400" />
                 <span>Review in Clip Editor before final export</span>
               </div>
@@ -461,9 +466,9 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         </div>
 
         {/* Fast / Balanced / Best Quality Presets + Clickable Feature Tiles */}
-        <div className="p-4 rounded-2xl bg-dark-surface border border-white/10 space-y-4">
+        <div className="p-4 rounded-2xl bg-[#111114] border border-white/[0.08] space-y-4">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
               Quality Preset & Engine Features
             </span>
             <span className="text-[11px] text-zinc-500">Click any feature tile to toggle</span>
@@ -479,11 +484,11 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                   onClick={() => handleQualitySelect(qp.id)}
                   className={`text-left p-3 rounded-xl border transition ${
                     active
-                      ? 'bg-amber-500/15 border-amber-500 text-white'
-                      : 'bg-dark-control border-white/10 text-zinc-300 hover:border-white/25'
+                      ? 'bg-amber-500/12 border-amber-500/55 text-white'
+                      : 'bg-dark-control border-white/[0.08] text-zinc-300 hover:border-white/[0.18]'
                   }`}
                 >
-                  <div className="font-bold text-sm">{qp.label}</div>
+                  <div className="font-semibold text-sm">{qp.label}</div>
                   <div className="text-[11px] text-zinc-400 mt-0.5">{qp.subtitle}</div>
                 </button>
               );
@@ -501,8 +506,8 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                   title={ft.hint}
                   className={`px-3 py-2 rounded-xl border text-left transition flex items-center gap-2 ${
                     enabled
-                      ? 'bg-emerald-500/12 border-emerald-500/40 text-emerald-200'
-                      : 'bg-dark-control border-white/10 text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                      : 'bg-dark-control border-white/[0.08] text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
                   <span
@@ -519,7 +524,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         </div>
 
         {/* Single Collapsed Advanced Drawer */}
-        <div className="rounded-2xl bg-dark-surface border border-white/10 overflow-hidden">
+        <div className="rounded-2xl bg-[#111114] border border-white/[0.08] overflow-hidden">
           <button
             type="button"
             onClick={() => setIsAdvancedOpen((v) => !v)}

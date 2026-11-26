@@ -107,10 +107,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#111115] border border-white/15 flex flex-col overflow-hidden shadow-2xl">
-        <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
-          <span className="font-bold text-sm text-white">Studio Settings & Environment</span>
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="w-full max-w-2xl max-h-[88vh] rounded-2xl bg-[#111114] border border-white/[0.12] flex flex-col overflow-hidden shadow-2xl">
+        <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between bg-white/[0.015]">
+          <span className="font-semibold text-sm tracking-tight text-white">Studio Settings & Environment</span>
           <button
             type="button"
             onClick={onClose}

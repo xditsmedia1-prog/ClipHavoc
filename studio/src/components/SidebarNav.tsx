@@ -1,4 +1,5 @@
 import React from 'react';
+import { motion } from 'framer-motion';
 import { Clapperboard, Cpu, Film, Radio, Scissors, Send, Settings } from 'lucide-react';
 import { StudioView } from '../types';
 
@@ -66,9 +67,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
   ];
 
   return (
-    <aside className="w-56 shrink-0 border-r border-white/10 bg-[#0D0D10] flex flex-col justify-between p-3">
-      <div className="space-y-1.5">
-        <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+    <aside className="w-56 shrink-0 border-r border-white/[0.08] bg-[#0B0B0E] flex flex-col justify-between p-3">
+      <div className="space-y-1">
+        <div className="px-2.5 pt-1 pb-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-zinc-500">
           Workspace
         </div>
         {navItems.map((item) => {
@@ -78,24 +79,29 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
               key={item.id}
               type="button"
               onClick={() => onSelectView(item.id)}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition ${
-                isActive
-                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
-                  : 'text-zinc-300 hover:bg-white/5 hover:text-white border border-transparent'
+              className={`relative w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-colors ${
+                isActive ? 'text-amber-200' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.03]'
               }`}
             >
-              <span className="flex items-center gap-2.5 truncate">
-                {item.icon}
+              {isActive && (
+                <motion.span
+                  layoutId="studio-nav-pill"
+                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                  className="absolute inset-0 rounded-xl bg-amber-500/12 border border-amber-500/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                />
+              )}
+              <span className="relative z-10 flex items-center gap-2.5 truncate">
+                <span className={isActive ? 'text-amber-400' : 'text-zinc-400'}>{item.icon}</span>
                 <span className="truncate">{item.label}</span>
               </span>
               {item.badge !== undefined && (
                 <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold font-mono flex items-center gap-1 ${
+                  className={`relative z-10 px-1.5 py-0.5 rounded-md text-[10px] font-semibold font-mono-numbers flex items-center gap-1 ${
                     item.accent
-                      ? 'bg-amber-500 text-black animate-pulse'
+                      ? 'bg-amber-500 text-black'
                       : item.liveDot
-                      ? 'bg-red-500/20 text-red-300 border border-red-500/40'
-                      : 'bg-white/10 text-zinc-300'
+                      ? 'bg-red-500/15 text-red-300 border border-red-500/35'
+                      : 'bg-white/[0.07] text-zinc-300 border border-white/[0.06]'
                   }`}
                 >
                   {item.liveDot && <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />}
@@ -108,25 +114,32 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       </div>
 
       <div className="space-y-2.5">
-        <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 text-[11px] space-y-1">
-          <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
-            <Cpu className="w-3.5 h-3.5 text-amber-400" />
-            <span>RTX 3050 8GB Guard</span>
+        <div className="p-3 rounded-xl bg-white/[0.025] border border-white/[0.07] text-[11px] space-y-1.5">
+          <div className="flex items-center justify-between text-zinc-200 font-medium">
+            <span className="flex items-center gap-1.5">
+              <Cpu className="w-3.5 h-3.5 text-amber-400" />
+              <span>Worker Guard</span>
+            </span>
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                runningJobStage ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400/80'
+              }`}
+            />
           </div>
-          <p className="text-zinc-500 text-[10px] leading-snug">
+          <p className="text-zinc-500 text-[10px] leading-relaxed">
             {runningJobStage
-              ? `1 active worker: ${runningJobStage}`
-              : 'Strictly 1 heavy render worker + independent re-export lane.'}
+              ? `Active: ${runningJobStage}`
+              : '1 heavy render worker + fast re-export lane.'}
           </p>
         </div>
 
         <button
           type="button"
           onClick={onOpenSettings}
-          className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium text-zinc-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 transition"
+          className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] font-medium text-zinc-300 hover:text-white bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] transition"
         >
           <Settings className="w-4 h-4 text-zinc-400" />
-          <span>Settings</span>
+          <span>Settings & Keys</span>
         </button>
       </div>
     </aside>

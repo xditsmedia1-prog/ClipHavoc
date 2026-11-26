@@ -8,6 +8,8 @@ import os
 import subprocess
 from typing import Any, Dict, List, Optional
 
+from workflow.core.fast_ingest import download_youtube_video_slice_resilient
+from workflow.core.hinglish_captions import derive_video_id
 from workflow.core.media_guard import (
     get_encoder_video_args,
     is_frozen_clip,
@@ -15,7 +17,6 @@ from workflow.core.media_guard import (
 )
 from workflow.media_utils import (
     FFMPEG_BIN,
-    download_youtube_video_slice,
     is_youtube_url,
 )
 from workflow.remotion_bridge import (
@@ -30,10 +31,11 @@ def _slice_source(
     end_sec: float,
     out_path: str,
     encoder: str,
+    temp_dir: Optional[str] = None,
 ) -> str:
     """Slice a segment from YouTube or local media file."""
     if is_youtube_url(src):
-        return download_youtube_video_slice(src, start_sec, end_sec, out_path)
+        return download_youtube_video_slice_resilient(src, start_sec, end_sec, out_path, temp_dir=temp_dir)
 
     dur = end_sec - start_sec
     enc_args = get_encoder_video_args(encoder)
@@ -84,23 +86,26 @@ def run_comparison_split(
     os.makedirs(output_dir, exist_ok=True)
     encoder = probe_best_h264_encoder()
     actual_source_b = source_b if (source_b and source_b.strip()) else source_a
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    tmp_dir = os.path.join(repo_root, "output", "tmp", derive_video_id(source_a))
+    os.makedirs(tmp_dir, exist_ok=True)
 
     # Resolve durations
     eff_end_a = end_a if (end_a is not None and end_a > start_a) else (start_a + duration_sec)
     eff_end_b = end_b if (end_b is not None and end_b > start_b) else (start_b + duration_sec)
     actual_dur = max(eff_end_a - start_a, eff_end_b - start_b)
 
-    # 1. Slice Clip A (Top)
-    clip_a_path = os.path.join(output_dir, "clip_a_top.mp4")
+    # 1. Slice Clip A (Top) into tmp_dir
+    clip_a_path = os.path.join(tmp_dir, "clip_a_top.mp4")
     print(f"[comparison_split] Slicing Top Clip A ({start_a:.1f}s - {eff_end_a:.1f}s)...")
-    _slice_source(source_a, start_a, eff_end_a, clip_a_path, encoder)
+    _slice_source(source_a, start_a, eff_end_a, clip_a_path, encoder, temp_dir=tmp_dir)
     if is_frozen_clip(clip_a_path):
         print("[comparison_split:warning] Top Clip A is detected as frozen/static.")
 
-    # 2. Slice Clip B (Bottom)
-    clip_b_path = os.path.join(output_dir, "clip_b_bottom.mp4")
+    # 2. Slice Clip B (Bottom) into tmp_dir
+    clip_b_path = os.path.join(tmp_dir, "clip_b_bottom.mp4")
     print(f"[comparison_split] Slicing Bottom Clip B ({start_b:.1f}s - {eff_end_b:.1f}s)...")
-    _slice_source(actual_source_b, start_b, eff_end_b, clip_b_path, encoder)
+    _slice_source(actual_source_b, start_b, eff_end_b, clip_b_path, encoder, temp_dir=tmp_dir)
     if is_frozen_clip(clip_b_path):
         print("[comparison_split:warning] Bottom Clip B is detected as frozen/static.")
 
@@ -134,8 +139,6 @@ def run_comparison_split(
     manifest_path = os.path.join(output_dir, "clip.manifest.json")
     manifest = build_clip_manifest(
         source_clip_path=clip_a_path,
-        top_video_src=clip_a_path,
-        bottom_video_src=clip_b_path,
         raw_words=[],
         output_manifest_path=manifest_path,
         game_badge=game_badge,

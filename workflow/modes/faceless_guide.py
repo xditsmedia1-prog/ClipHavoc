@@ -12,7 +12,12 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
-from workflow.core.fast_ingest import apply_glossary
+from workflow.core.fast_ingest import (
+    apply_glossary,
+    download_youtube_video_slice_resilient,
+    probe_youtube_metadata,
+)
+from workflow.core.hinglish_captions import derive_video_id
 from workflow.core.llm_router import complete_json
 from workflow.core.media_guard import (
     get_encoder_video_args,
@@ -22,7 +27,6 @@ from workflow.core.media_guard import (
 from workflow.core.tts_client import generate_voiceover, synthesize_story_beats
 from workflow.media_utils import (
     FFMPEG_BIN,
-    download_youtube_video_slice,
     is_youtube_url,
     probe_media,
 )
@@ -195,11 +199,12 @@ def _slice_gameplay_beat(
 ) -> None:
     """Slice a beat section from YouTube or local file."""
     if is_youtube_url(url_or_path):
-        download_youtube_video_slice(
+        download_youtube_video_slice_resilient(
             url_or_path,
             src_start,
             src_start + needed_dur,
             out_path,
+            temp_dir=os.path.dirname(os.path.abspath(out_path)),
         )
     else:
         enc_args = get_encoder_video_args(encoder)
@@ -241,6 +246,9 @@ def run_faceless_guide(
     """Execute Faceless Guide pipeline with LLM story beats, TTS, and video slicing."""
     os.makedirs(output_dir, exist_ok=True)
     encoder = probe_best_h264_encoder()
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    tmp_dir = os.path.join(repo_root, "output", "tmp", derive_video_id(url_or_path))
+    os.makedirs(tmp_dir, exist_ok=True)
 
     # 1. Fetch metadata
     meta = _fetch_metadata(url_or_path)
@@ -260,7 +268,7 @@ def run_faceless_guide(
     print(f"[faceless_guide] Synthesizing voiceover for {len(raw_beats)} story beats via {tts_engine.upper()}...")
     synth_beats = synthesize_story_beats(
         beats=raw_beats,
-        out_dir=output_dir,
+        out_dir=tmp_dir,
         engine=tts_engine,
         ref_audio=kwargs.get("voice_ref"),
         ref_text=kwargs.get("voice_ref_text"),
@@ -269,7 +277,7 @@ def run_faceless_guide(
         glossary_dict=glossary_dict,
     )
 
-    # 4. Slice matching HD gameplay range for each beat with frozen-frame rejection
+    # 4. Slice matching HD gameplay range into tmp_dir for each beat with frozen-frame rejection
     story_beats: List[Dict[str, Any]] = []
     for idx, beat in enumerate(synth_beats):
         b_id = beat.get("id", f"beat_{idx}")
@@ -277,7 +285,7 @@ def run_faceless_guide(
         src_start = max(0.0, float(beat.get("sourceStart", idx * 5.0)))
         needed_dur = dur_sec + 0.6  # slight buffer so gameplay never cuts short
 
-        beat_video_path = os.path.join(output_dir, f"{b_id}_video.mp4")
+        beat_video_path = os.path.join(tmp_dir, f"{b_id}_video.mp4")
         print(f"[faceless_guide] Slicing video for {b_id} ({src_start:.1f}s - {src_start + needed_dur:.1f}s)...")
         _slice_gameplay_beat(url_or_path, src_start, needed_dur, beat_video_path, encoder)
 

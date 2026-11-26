@@ -22,8 +22,17 @@ from workflow.core.audio_dsp import (
 from workflow.core.fast_ingest import (
     apply_glossary,
     detect_audio_energy_windows,
+    download_youtube_audio_resilient,
+    download_youtube_video_slice_resilient,
     fetch_youtube_word_captions,
     select_safe_whisper_model,
+)
+from workflow.core.hinglish_captions import (
+    derive_video_id,
+    load_cached_transcript,
+    process_hinglish_captions,
+    save_cached_transcript,
+    transcribe_with_cache,
 )
 from workflow.core.media_guard import (
     get_encoder_video_args,
@@ -32,11 +41,7 @@ from workflow.core.media_guard import (
 )
 from workflow.media_utils import (
     FFMPEG_BIN,
-    download_youtube_audio,
-    download_youtube_video_slice,
-    get_whisper_model,
     is_youtube_url,
-    load_audio_pcm,
 )
 from workflow.remotion_bridge import (
     build_clip_manifest,
@@ -62,19 +67,25 @@ def run_npc_chaos(
     """Execute NPC Chaos pipeline targeting funny NPC dialogue/fights."""
     os.makedirs(output_dir, exist_ok=True)
     is_yt = is_youtube_url(url_or_path)
+    video_id = derive_video_id(url_or_path)
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    tmp_dir = os.path.join(repo_root, "output", "tmp", video_id)
+    os.makedirs(tmp_dir, exist_ok=True)
 
-    print(f"[npc_chaos] Ingesting gameplay source: {url_or_path}")
+    print(f"[npc_chaos] Ingesting gameplay source: {url_or_path} (tmp={tmp_dir})")
 
-    # 1. Fetch Fast-path or Whisper Captions
-    words: Optional[List[Dict[str, Any]]] = None
+    # 1. Cache-first transcript or fast-path YouTube captions
+    words: Optional[List[Dict[str, Any]]] = load_cached_transcript(video_id)
+    if not words and is_yt:
+        words = fetch_youtube_word_captions(url_or_path, out_dir=tmp_dir)
+        if words:
+            save_cached_transcript(video_id, words, meta={"source": "youtube_json3"})
+
+    # 2. Audio Ingestion (inside output/tmp/<video_id>/)
     if is_yt:
-        words = fetch_youtube_word_captions(url_or_path, out_dir=output_dir)
-
-    # 2. Audio Ingestion
-    if is_yt:
-        audio_path = download_youtube_audio(url_or_path, output_dir=output_dir)
+        audio_path = download_youtube_audio_resilient(url_or_path, output_dir=tmp_dir)
     else:
-        audio_path = os.path.join(output_dir, "gameplay_audio.wav")
+        audio_path = os.path.join(tmp_dir, "gameplay_audio.wav")
         if not os.path.exists(audio_path):
             cmd = [
                 FFMPEG_BIN,
@@ -92,36 +103,20 @@ def run_npc_chaos(
             ]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # 3. Whisper Fallback if needed
+    # 3. Cache-verified Whisper Fallback if needed
     if not words:
         model_size = select_safe_whisper_model()
         print(f"[npc_chaos] Transcribing NPC dialogue with Whisper ({model_size})...")
-        whisper_model = get_whisper_model(model_size)
-        audio_pcm = load_audio_pcm(audio_path)
-        segments, _ = whisper_model.transcribe(
-            audio_pcm,
-            word_timestamps=True,
-            vad_filter=False,
-            condition_on_previous_text=False,
+        words = transcribe_with_cache(
+            audio_or_video_path=audio_path,
+            video_id=video_id,
+            preferred_model=model_size,
         )
-        words = []
-        for seg in segments:
-            if seg.words:
-                for w in seg.words:
-                    clean_w = w.word.strip()
-                    if clean_w:
-                        words.append(
-                            {
-                                "word": clean_w,
-                                "start": round(float(w.start), 3),
-                                "end": round(float(w.end), 3),
-                            }
-                        )
         print(f"[npc_chaos] Transcribed {len(words)} dialogue words.")
 
-    # Apply game glossary normalization to words
+    # Apply 5-layer Hinglish gate & game glossary normalization
     if words:
-        words = apply_glossary(words, glossary_dict)
+        words = process_hinglish_captions(words, glossary_dict=glossary_dict, use_ai_repair=False)
 
     # 4. Audio DSP Epoch Analysis ('bang' sub-bass + vocal shout/screaming spikes)
     if start is not None and end is not None:
@@ -169,17 +164,18 @@ def run_npc_chaos(
         else:
             win_start, win_end = 0.0, min(30.0, float(len(words) * 0.4 if words else 30.0))
 
-    # 5. Precise HD Video Slicing with Hardware Acceleration
+    # 5. Precise HD Video Slicing into output/tmp/
     encoder = probe_best_h264_encoder()
-    video_slice_path = os.path.join(output_dir, "source_clip.mp4")
+    video_slice_path = os.path.join(tmp_dir, "source_clip.mp4")
 
     if is_yt:
         print(f"[npc_chaos] Slicing gameplay video from YouTube ({win_start:.1f}s to {win_end:.1f}s)...")
-        download_youtube_video_slice(
+        download_youtube_video_slice_resilient(
             url_or_path,
             win_start,
             win_end,
             video_slice_path,
+            temp_dir=tmp_dir,
         )
     else:
         print(f"[npc_chaos] Slicing local file via {encoder} ({win_start:.1f}s to {win_end:.1f}s)...")

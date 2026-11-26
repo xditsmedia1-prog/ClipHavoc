@@ -121,41 +121,23 @@ _HINDI_CHAR_RE = re.compile(r"[\u0900-\u097F]+")
 
 def devanagari_to_hinglish(text: str) -> str:
     """
-    Transliterate Devanagari script to clean, natural Romanized Hinglish (Latin alphabet).
-    Enforces uppercase Romanized words (e.g. 'BHAI YEH KYA KAR DIYA'), never Devanagari.
+    Transliterate Devanagari script to clean, natural Romanized Hinglish (Latin alphabet)
+    using the 5-layer deterministic Hinglish engine (no naive phonetic converter).
+    Leaves pure Latin/English tokens untouched.
     """
     if not text or not _HINDI_CHAR_RE.search(text):
         return text
 
-    try:
-        from indic_transliteration import sanscript
-        from indic_transliteration.sanscript import transliterate
+    from workflow.core.hinglish_captions import (
+        sanitize_caption_text,
+        transliterate_token_to_hinglish,
+    )
 
-        def convert_devanagari_match(m):
-            raw = transliterate(m.group(0), sanscript.DEVANAGARI, sanscript.ITRANS)
-            raw = raw.replace(".d", "r").replace(".D", "r").replace("~n", "n")
-            lw = raw.lower()
-            lw = lw.replace("aa", "a").replace("ee", "i").replace("oo", "u")
-            
-            common_dict = {
-                "kara": "kar", "para": "par", "saba": "sab", "aba": "ab", "kaba": "kab",
-                "jaba": "jab", "yaha": "yeh", "vaha": "woh", "kaha": "kaha", "kuchha": "kuch",
-                "nahin": "nahi", "karega": "karega", "marega": "marega", "bhaiya": "bhaiya",
-                "bhaai": "bhai", "bhai": "bhai", "saala": "saala", "bhosadike": "bhosdike",
-                "kya": "kya", "diya": "diya", "hai": "hai", "hain": "hain", "ho": "ho",
-                "mujhe": "mujhe", "tujhe": "tujhe", "tera": "tera", "mera": "mera",
-                "mem": "mein", "aur": "aur", "toh": "toh", "lekin": "lekin"
-            }
-            if lw in common_dict:
-                return common_dict[lw].upper()
-            if len(lw) > 3 and lw.endswith("a") and not lw.endswith(("ya", "ha", "na", "ka", "ta", "da", "ba", "ma", "la", "ga", "sa")):
-                lw = lw[:-1]
-            return lw.upper()
-
-        return _HINDI_CHAR_RE.sub(convert_devanagari_match, text)
-    except Exception as e:
-        # Fallback if indic-transliteration is unavailable
-        return text
+    tokens = text.split()
+    if len(tokens) <= 1:
+        return sanitize_caption_text(transliterate_token_to_hinglish(text))
+    converted = [transliterate_token_to_hinglish(tok) for tok in tokens]
+    return sanitize_caption_text(" ".join(converted))
 
 def mask_profanity(word: str) -> str:
     """
@@ -273,20 +255,26 @@ register_nvidia_dlls()
 def get_whisper_model(model_size: str = "base", prefer_gpu: bool = True):
     """
     Initialize faster-whisper WhisperModel.
+    Verifies required model files exist in cache first so half-downloaded models never hang.
     Attempts CUDA float16 first; gracefully falls back to CPU int8 if CUDA is unavailable.
     """
     from faster_whisper import WhisperModel
+    from workflow.core.hinglish_captions import (
+        _is_cuda_whisper_ready,
+        resolve_cached_whisper_model,
+    )
 
     register_nvidia_dlls()
+    _, snap_path = resolve_cached_whisper_model(model_size)
 
-    if prefer_gpu:
+    if prefer_gpu and _is_cuda_whisper_ready():
         try:
-            model = WhisperModel(model_size, device="cuda", compute_type="float16")
+            model = WhisperModel(snap_path, device="cuda", compute_type="float16", local_files_only=True)
             return model
         except Exception as e:
             print(f"[media_utils] CUDA Whisper initialization failed ({e}). Falling back to CPU int8.")
 
-    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    model = WhisperModel(snap_path, device="cpu", compute_type="int8", local_files_only=True)
     return model
 
 # ---------------------------------------------------------------------------

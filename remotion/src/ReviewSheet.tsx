@@ -217,14 +217,16 @@ export const ReviewSheet: React.FC<ReviewSheetProps> = (props) => {
             CLIPHAVOC REVIEW SHEET
           </span>
           <span style={{ color: '#94A3B8', fontSize: 16 }}>
-            Preset: <b style={{ color: '#FFFFFF' }}>{manifest.styleConfig?.name || 'reach_zero_logo'}</b> | Dur: {dur.toFixed(1)}s @ {fps}fps
+            Preset: <b style={{ color: '#FFFFFF' }}>{manifest.styleConfig?.name || 'reach_zero_logo'}</b> | Layout: <b style={{ color: '#FFFFFF' }}>{manifest.layoutPreset || 'split_50_50'}</b> | Dur: {dur.toFixed(1)}s @ {fps}fps
           </span>
         </div>
-        <div style={{ display: 'flex', gap: 18, fontSize: 14, color: '#CBD5E1' }}>
-          <span style={{ color: '#00F0FF' }}>■ Cyan: 792x960 Safe Content</span>
-          <span style={{ color: '#FF6666' }}>■ Red: Platform UI Exclusions</span>
-          <span style={{ color: '#FFDD44' }}>■ Yellow: Right Action Rail</span>
-        </div>
+        {manifest.showSafeZones ? (
+          <div style={{ display: 'flex', gap: 18, fontSize: 14, color: '#CBD5E1' }}>
+            <span style={{ color: '#00F0FF' }}>■ Cyan: 792x960 Safe Content</span>
+            <span style={{ color: '#FF6666' }}>■ Red: Platform UI Exclusions</span>
+            <span style={{ color: '#FFDD44' }}>■ Yellow: Right Action Rail</span>
+          </div>
+        ) : null}
       </div>
 
       {/* Frame Cards Row */}
@@ -280,7 +282,7 @@ export const ReviewSheet: React.FC<ReviewSheetProps> = (props) => {
                     startFrameOffset={sampleFrame}
                     showSafeZones={false}
                   />
-                  <SafeZoneOverlay />
+                  {manifest.showSafeZones ? <SafeZoneOverlay /> : null}
                 </div>
               </div>
 

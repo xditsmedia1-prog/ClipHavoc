@@ -9,7 +9,7 @@
       "default_style": "viral_split_topcam",
       "default_credit": "none",
       "hook_mode": "off",
-      "facecam_crop": { "xPct": 0.73, "yPct": 0.01, "wPct": 0.26, "hPct": 0.35 },
+      "facecam_crop": { "xPct": 0.762, "yPct": 0.0, "wPct": 0.238, "hPct": 0.283 },
       "gameplay_crop": { "xPct": 0.08, "yPct": 0.0, "wPct": 0.56, "hPct": 1.0 },
       "tags": ["#Mythpat", "#GTA6", "#ViceCity", "#Gaming", "#Shorts", "#Viral"]
     },

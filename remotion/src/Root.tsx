@@ -12,8 +12,10 @@ const defaultManifest: ClipManifest = {
   fps: 60,
   gameBadge: 'GTA 6',
   watermark: 'CLIPHAVOC',
-  facecamCrop: { xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 },
-  gameplayCrop: { xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 },
+  facecamCrop: { x: 0.0, y: 0.0, w: 0.25, h: 0.28, xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 },
+  faceSizePercent: 50,
+  facePosition: 'top',
+  gameplayCrop: { x: 0.22, y: 0.0, w: 0.56, h: 1.0, xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 },
   words: [
     { text: 'BRO', start: 0.15, end: 0.45, style: 'normal' },
     { text: 'LOOK', start: 0.5, end: 0.9, style: 'normal' },

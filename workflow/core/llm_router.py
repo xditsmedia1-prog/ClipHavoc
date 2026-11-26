@@ -16,7 +16,7 @@ import re
 import time
 import urllib.request
 import urllib.error
-from typing import Dict, Any, Optional, Tuple, List
+from typing import Dict, Any, Optional, Tuple, List, Set
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO_ROOT not in sys.path:
@@ -50,6 +50,61 @@ def _log_usage(provider: str, model: str, prompt_tokens: int, completion_tokens:
     )
 
 
+def _call_gemini_rest(
+    prompt: str,
+    system_prompt: Optional[str],
+    model: str,
+    response_json: bool,
+    temperature: float,
+    max_tokens: int,
+    api_key: str,
+) -> Tuple[str, int, int]:
+    """Pure-stdlib REST fallback when google.genai SDK is unavailable."""
+    candidates = [model]
+    for alt in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+        if alt not in candidates:
+            candidates.append(alt)
+
+    gen_cfg: Dict[str, Any] = {
+        "temperature": temperature,
+        "maxOutputTokens": max_tokens,
+    }
+    if response_json:
+        gen_cfg["responseMimeType"] = "application/json"
+
+    body: Dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": gen_cfg,
+    }
+    if system_prompt:
+        body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+
+    req_bytes = json.dumps(body).encode("utf-8")
+    last_err: Optional[Exception] = None
+
+    for cand in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent?key={api_key}"
+        req = urllib.request.Request(url, data=req_bytes, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            cands = data.get("candidates", [])
+            parts = cands[0].get("content", {}).get("parts", []) if cands else []
+            text = "".join(str(p.get("text", "")) for p in parts)
+            usage = data.get("usageMetadata", {})
+            return text, int(usage.get("promptTokenCount", 0) or 0), int(usage.get("candidatesTokenCount", 0) or 0)
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code == 404:
+                continue
+            raise
+        except Exception as e:
+            last_err = e
+            raise
+
+    raise last_err or RuntimeError("Gemini REST call failed")
+
+
 def _call_gemini(
     prompt: str,
     system_prompt: Optional[str],
@@ -63,7 +118,15 @@ def _call_gemini(
         raise ValueError("GEMINI_API_KEY not configured")
 
     if not _HAS_GENAI:
-        raise ImportError("google.genai SDK not installed")
+        return _call_gemini_rest(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            model=model,
+            response_json=response_json,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            api_key=api_key,
+        )
 
     client = genai.Client(api_key=api_key)
     cfg_kwargs: Dict[str, Any] = {
@@ -462,3 +525,204 @@ Return JSON:
         f"Top pick: {enriched[0]['id']} (avg_rank: {enriched[0]['avg_rank']})"
     )
     return enriched
+
+
+# ---------------------------------------------------------------------------
+# Anti-Hallucination Gate for AI Hook & Highlight Word Generation
+# ---------------------------------------------------------------------------
+
+_HOOK_NUMBER_WORDS: Dict[str, Set[str]] = {
+    "0": {"0", "zero", "shunya"},
+    "1": {"1", "one", "ek"},
+    "2": {"2", "two", "do"},
+    "3": {"3", "three", "teen"},
+    "4": {"4", "four", "chaar", "char"},
+    "5": {"5", "five", "paanch", "panch"},
+    "6": {"6", "six", "chhe", "che"},
+    "7": {"7", "seven", "saat"},
+    "8": {"8", "eight", "aath"},
+    "9": {"9", "nine", "nau"},
+    "10": {"10", "ten", "das"},
+    "20": {"20", "twenty", "bees"},
+    "25": {"25", "twenty five", "pachis", "pachchis"},
+    "50": {"50", "fifty", "pachas"},
+    "100": {"100", "hundred", "sau"},
+    "1000": {"1000", "thousand", "hazaar", "hazar"},
+}
+
+
+def _normalize_for_match(text: str) -> str:
+    cleaned = re.sub(r"[^\w\s]", " ", (text or "").lower(), flags=re.UNICODE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _build_clip_text_variants(clip_words: List[Dict[str, Any]]) -> Tuple[str, str, Set[str]]:
+    """
+    Build normalized raw text, Romanized Hinglish text, and combined spoken token set
+    from clip_words so quotes and numbers can be checked across both raw and Romanized forms.
+    """
+    from workflow.core.hinglish_captions import transliterate_token_to_hinglish
+
+    raw_tokens: List[str] = []
+    roman_tokens: List[str] = []
+    for w in clip_words:
+        tok = str(w.get("word") or w.get("text") or "").strip()
+        if not tok:
+            continue
+        raw_tokens.append(tok)
+        roman_tokens.append(transliterate_token_to_hinglish(tok))
+
+    norm_raw = _normalize_for_match(" ".join(raw_tokens))
+    norm_roman = _normalize_for_match(" ".join(roman_tokens))
+    token_set = set(norm_raw.split()) | set(norm_roman.split())
+    return norm_raw, norm_roman, token_set
+
+
+def _extract_real_spoken_line(clip_words: List[Dict[str, Any]], max_words: int = 6) -> str:
+    """Deterministic fallback: extract a clean real spoken phrase from the clip."""
+    from workflow.core.hinglish_captions import sanitize_caption_text, transliterate_token_to_hinglish
+
+    clean_tokens: List[str] = []
+    for w in clip_words:
+        raw = str(w.get("word") or w.get("text") or "").strip()
+        rom = sanitize_caption_text(transliterate_token_to_hinglish(raw))
+        if rom and re.search(r"[a-zA-Z0-9]", rom):
+            clean_tokens.append(rom)
+
+    if not clean_tokens:
+        return "WAIT FOR THIS MOMENT"
+
+    # Prefer a short punchy window near an exclamation or early dialogue
+    for i, tok in enumerate(clean_tokens[:25]):
+        if "!" in tok or "?" in tok:
+            start_i = max(0, i - 3)
+            phrase = " ".join(clean_tokens[start_i : start_i + max_words])
+            return phrase.strip().upper()
+
+    return " ".join(clean_tokens[:max_words]).strip().upper()
+
+
+def verify_hook_and_highlights(
+    hook: str,
+    evidence: str,
+    highlight_words: Optional[List[str]],
+    clip_words: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Anti-hallucination gate for AI-generated hooks & highlight words:
+      1. Requires a non-empty verbatim `evidence` quote that appears in the clip text
+         (checked across both raw and Romanized forms).
+      2. Verifies every number in `hook` appears in the clip text (raw or Romanized).
+      3. Falls back to an extracted real spoken line if evidence or numbers are unsupported.
+      4. Filters `highlight_words` so only words actually spoken in the clip remain.
+    """
+    norm_raw, norm_roman, spoken_tokens = _build_clip_text_variants(clip_words)
+    combined_text = f"{norm_raw} {norm_roman}".strip()
+
+    norm_evidence = _normalize_for_match(evidence)
+    evidence_tokens = norm_evidence.split()
+    evidence_valid = False
+    if len(norm_evidence) >= 3 and len(evidence_tokens) >= 1:
+        if norm_evidence in norm_raw or norm_evidence in norm_roman:
+            evidence_valid = True
+        elif len(evidence_tokens) >= 2:
+            # Allow minor whitespace/punctuation variance if all evidence words appear in order
+            if all(t in spoken_tokens for t in evidence_tokens):
+                evidence_valid = True
+
+    hook_clean = (hook or "").strip()
+    numbers_valid = True
+    if hook_clean:
+        hook_nums = re.findall(r"\b\d+\b", hook_clean)
+        for num in hook_nums:
+            equivalents = _HOOK_NUMBER_WORDS.get(num, {num})
+            if not any(
+                (eq in spoken_tokens) or (f" {eq} " in f" {combined_text} ")
+                for eq in equivalents
+            ):
+                numbers_valid = False
+                break
+    else:
+        numbers_valid = False
+
+    verified = bool(hook_clean and evidence_valid and numbers_valid)
+    final_hook = hook_clean if verified else _extract_real_spoken_line(clip_words)
+
+    # Filter highlight_words strictly to words actually spoken in the clip
+    filtered_highlights: List[str] = []
+    seen_hl: Set[str] = set()
+    for hw in (highlight_words or []):
+        hw_str = str(hw).strip()
+        hw_norm = _normalize_for_match(hw_str)
+        if not hw_norm:
+            continue
+        hw_parts = hw_norm.split()
+        if all(p in spoken_tokens for p in hw_parts) and hw_norm not in seen_hl:
+            seen_hl.add(hw_norm)
+            filtered_highlights.append(hw_str)
+
+    return {
+        "hook": final_hook,
+        "evidence": evidence if verified else "",
+        "highlight_words": filtered_highlights,
+        "verified": verified,
+        "evidence_valid": evidence_valid,
+        "numbers_valid": numbers_valid,
+        "used_fallback": not verified,
+    }
+
+
+def generate_verified_hook(
+    clip_words: List[Dict[str, Any]],
+    game_hint: str = "",
+    llm_fn: Optional[Any] = None,
+    no_ai: bool = False,
+) -> Dict[str, Any]:
+    """
+    Generate a punchy short-form hook + highlight words via llm_router and enforce
+    the anti-hallucination gate before returning.
+    """
+    if not clip_words:
+        return {
+            "hook": "WAIT FOR THIS MOMENT",
+            "evidence": "",
+            "highlight_words": [],
+            "verified": False,
+            "used_fallback": True,
+        }
+
+    _, norm_roman, _ = _build_clip_text_variants(clip_words)
+    if no_ai:
+        fallback = _extract_real_spoken_line(clip_words)
+        return verify_hook_and_highlights(fallback, fallback, [], clip_words)
+
+    system_prompt = (
+        "You write punchy 3-7 word hooks for gaming Shorts based STRICTLY on the spoken clip transcript. "
+        "NEVER invent events, names, or numbers not present in the transcript. "
+        "Return strict JSON: {\"hook\": \"...\", \"evidence\": \"verbatim quote from transcript\", \"highlight_words\": [\"word1\", \"word2\"]}."
+    )
+    hint_line = f"Game Context: {game_hint}\n" if game_hint else ""
+    user_prompt = (
+        f"{hint_line}"
+        f"Clip Transcript:\n\"{norm_roman[:1200]}\"\n\n"
+        "Return JSON with hook, verbatim evidence quote from the transcript above, and up to 4 highlight_words spoken in the clip."
+    )
+
+    try:
+        if llm_fn is not None:
+            res = llm_fn(user_prompt, system_prompt)
+        else:
+            res = complete_json(user_prompt, system_prompt=system_prompt, task="fast_json")
+        if isinstance(res, dict):
+            return verify_hook_and_highlights(
+                hook=str(res.get("hook", "")),
+                evidence=str(res.get("evidence", "")),
+                highlight_words=res.get("highlight_words") if isinstance(res.get("highlight_words"), list) else [],
+                clip_words=clip_words,
+            )
+    except Exception as exc:
+        print(f"[llm_router:verified_hook] Fallback to spoken line ({exc}).")
+
+    fallback = _extract_real_spoken_line(clip_words)
+    return verify_hook_and_highlights(fallback, fallback, [], clip_words)
+

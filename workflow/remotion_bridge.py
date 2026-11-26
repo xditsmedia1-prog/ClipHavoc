@@ -16,12 +16,16 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from workflow.core.facecam_detect import detect_facecam
+from workflow.core.hinglish_captions import (
+    sanitize_caption_text,
+    transliterate_token_to_hinglish,
+)
 from workflow.media_utils import (
     FFMPEG_BIN,
     probe_media,
     load_audio_pcm,
     mask_profanity,
-    devanagari_to_hinglish
 )
 from workflow.sfx_scanner import (
     sync_sfx_to_remotion,
@@ -234,17 +238,23 @@ def snap_sfx_cues_to_transients(
 
 def preprocess_intermediate_panes(
     source_clip_path: str,
-    facecam_crop: Dict[str, float],
+    facecam_crop: Optional[Dict[str, float]],
     dest_dir: str,
     is_lacy: bool = False,
-    job_stem: str = "default"
+    job_stem: str = "default",
+    layout_preset: str = "split_50_50",
+    face_size_percent: int = 50,
 ) -> tuple[str, str]:
     """
     Pre-processes cropped top facecam and bottom gameplay panes via FFmpeg into clean
-    high-bitrate 1080x960 intermediate streams (libx264 -crf 14 -preset fast) before Remotion renders:
-    - Facecam: Denoise hqdn3d -> Lanczos upscale -> CAS 0.65 -> Unsharp -> AE Lumetri contrast/saturation punch.
-    - Gameplay: Crop inward away from top edges (removing webcam and chat overlays) -> Lanczos -> CAS 0.45 -> Vibrant grade.
+    high-bitrate intermediate streams (libx264 -crf 14) matched to exact pane dimensions
+    for split_50_50 (1080x960 + 1080x960) and split_30_70 (1080x576 + 1080x1344).
+    Returns ("", "") for full_game / blurred_pillarbox or when no facecam exists.
     """
+    is_split = layout_preset in ("split_50_50", "split_30_70", "split_42_58")
+    if not is_split or not facecam_crop:
+        return "", ""
+
     os.makedirs(dest_dir, exist_ok=True)
     clean_stem = re.sub(r'[^a-zA-Z0-9_\-]', '_', job_stem)
     top_filename = f"{clean_stem}_facecam_pane.mp4"
@@ -256,16 +266,25 @@ def preprocess_intermediate_panes(
     w_src = float(probe.get("width", 1920) or 1920)
     h_src = float(probe.get("height", 1080) or 1080)
 
-    crop_w = int(round(facecam_crop.get("wPct", 0.258) * w_src))
-    crop_h = int(round(facecam_crop.get("hPct", 0.257) * h_src))
-    crop_x = int(round(facecam_crop.get("xPct", 0.0) * w_src))
-    crop_y = int(round(facecam_crop.get("yPct", 0.0) * h_src))
+    face_h = max(64, min(1728, int(round(1920.0 * (float(face_size_percent) / 100.0)))))
+    face_h -= face_h % 2
+    game_h = 1920 - face_h
+
+    fx = float(facecam_crop.get("x", facecam_crop.get("xPct", 0.0)))
+    fy = float(facecam_crop.get("y", facecam_crop.get("yPct", 0.0)))
+    fw = float(facecam_crop.get("w", facecam_crop.get("wPct", 0.25)))
+    fh = float(facecam_crop.get("h", facecam_crop.get("hPct", 0.28)))
+
+    crop_x = max(0, min(int(w_src) - 16, int(round(fx * w_src))))
+    crop_y = max(0, min(int(h_src) - 16, int(round(fy * h_src))))
+    crop_w = max(16, min(int(w_src) - crop_x, int(round(fw * w_src))))
+    crop_h = max(16, min(int(h_src) - crop_y, int(round(fh * h_src))))
 
     fc_filter = (
         f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
         "hqdn3d=1.5:1.5:3:3,"
-        "scale=1080:960:force_original_aspect_ratio=increase:flags=lanczos,"
-        "crop=1080:960:(iw-1080)/2:(ih-960)/2,"
+        f"scale=1080:{face_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop=1080:{face_h}:(iw-1080)/2:(ih-{face_h})/2,"
         "setsar=1,"
         "cas=strength=0.65,"
         "unsharp=3:3:0.35:3:3:0.0,"
@@ -273,36 +292,39 @@ def preprocess_intermediate_panes(
     )
 
     if is_lacy:
-        # Verified exact HUD-free, webcam-free, and in-game-subtitle-free crop for Lacy
-        # x=510 completely clears top-left webcam (x=495)
-        # y=200..930 completely clears bottom in-game dialogue subtitles (y=950..1060)
-        # setsar=1 ensures square pixel aspect ratio so WebCodecs decodes natively with zero errors
         gp_filter = (
             "crop=960:730:510:200,"
-            "scale=1080:960:flags=lanczos,"
+            f"scale=1080:{game_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop=1080:{game_h}:(iw-1080)/2:(ih-{game_h})/2,"
             "setsar=1,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
         )
-    elif facecam_crop.get("xPct", 0.0) >= 0.5:
-        # Streamer webcam is on the right side (e.g. Krysttl, Jynxzi) - crop center-left to eliminate webcam bleed
+    elif fx >= 0.5:
+        # Webcam on right: crop center gameplay away from webcam & left stream chat overlay
         gp_filter = (
-            "crop=in_w*0.52:in_h*0.83:in_w*0.15:in_h*0.05,"
-            "scale=1080:960:flags=lanczos,"
+            "crop=in_w*0.56:in_h*0.88:in_w*0.12:in_h*0.04,"
+            f"scale=1080:{game_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop=1080:{game_h}:(iw-1080)/2:(ih-{game_h})/2,"
             "setsar=1,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
         )
     else:
+        # Webcam on left: crop center-right gameplay away from webcam & top HUD
         gp_filter = (
-            "crop=in_w*0.56:in_h*0.82:in_w*0.22:in_h*0.16,"
-            "scale=1080:960:flags=lanczos,"
+            "crop=in_w*0.62:in_h*0.88:in_w*0.24:in_h*0.08,"
+            f"scale=1080:{game_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop=1080:{game_h}:(iw-1080)/2:(ih-{game_h})/2,"
             "setsar=1,"
             "cas=strength=0.45,"
             "eq=contrast=1.10:saturation=1.18"
         )
 
-    print(f"[remotion:bridge] Pre-rendering high-res 1080x960 facecam intermediate (CRF 14, Lanczos, CAS 0.65, AE grade)...")
+    print(
+        f"[remotion:bridge] Pre-rendering facecam (1080x{face_h}) & gameplay (1080x{game_h}) "
+        f"intermediates for {layout_preset}..."
+    )
     cmd_fc = [
         FFMPEG_BIN, "-y",
         "-i", source_clip_path,
@@ -314,7 +336,6 @@ def preprocess_intermediate_panes(
     ]
     subprocess.run(cmd_fc, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    print(f"[remotion:bridge] Pre-rendering high-res 1080x960 gameplay intermediate (CRF 14, Zero HUD leaks, CAS 0.45)...")
     cmd_gp = [
         FFMPEG_BIN, "-y",
         "-i", source_clip_path,
@@ -354,7 +375,10 @@ def build_clip_manifest(
     pre_effect: Optional[Dict[str, Any]] = None,
     mode: Optional[str] = "stream_clip",
     story_beats: Optional[List[Dict[str, Any]]] = None,
-    comparison: Optional[Dict[str, Any]] = None
+    comparison: Optional[Dict[str, Any]] = None,
+    face_size_percent: Optional[int] = None,
+    face_position: str = "top",
+    show_safe_zones: bool = False,
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -415,62 +439,60 @@ def build_clip_manifest(
         rel_bgm_src = ""
         bgm_volume = 0.0
 
-    # 3. Compute facecamCrop percentages
-    # First, check profiles/creators.json for exact streamer bounding box
-    creators_json_path = os.path.join(_REPO_ROOT, "profiles", "creators.json")
-    creator_facecam_crop = None
-    if os.path.isfile(creators_json_path) and streamer_name:
-        try:
-            with open(creators_json_path, "r", encoding="utf-8") as f:
-                c_data = json.load(f).get("creators", {})
-            # Check exact match first
-            for c_key, c_val in c_data.items():
-                if c_key.lower() == streamer_name.lower():
-                    creator_facecam_crop = c_val.get("facecam_crop")
-                    break
-            # Fallback to substring
-            if not creator_facecam_crop:
-                for c_key, c_val in c_data.items():
-                    if c_key.lower() in streamer_name.lower() or streamer_name.lower() in c_key.lower():
-                        if "speed" in c_key.lower():
-                            if facecam_box and facecam_box[0] >= 350:
-                                creator_facecam_crop = c_val.get("facecam_crop", {"xPct": 0.0, "yPct": 0.428, "wPct": 0.202, "hPct": 0.174})
-                            else:
-                                creator_facecam_crop = c_val.get("facecam_topleft", {"xPct": 0.0, "yPct": 0.0, "wPct": 0.25, "hPct": 0.28})
-                        else:
-                            creator_facecam_crop = c_val.get("facecam_crop")
-                        break
-        except Exception:
-            pass
+    # 3. Resolve Layout Preset & Facecam Crop via smarter facecam_detect
+    eff_layout_preset = (
+        layout_preset
+        or (style_config or {}).get("layoutPreset")
+        or (style_config or {}).get("layout", {}).get("name")
+        or "split_50_50"
+    )
 
-    if creator_facecam_crop:
-        facecam_crop = creator_facecam_crop
-    elif facecam_box and len(facecam_box) == 4:
+    facecam_crop: Optional[Dict[str, float]] = None
+    if facecam_box and len(facecam_box) == 4:
         y1, y2, x1, x2 = facecam_box
-        # Check if Speed facecam in mid-left: clamp to strictly the webcam rectangle
-        if streamer_name and "speed" in streamer_name.lower() and y1 >= 350:
-            facecam_crop = {"xPct": 0.0, "yPct": 0.428, "wPct": 0.202, "hPct": 0.174}
+        x_pct = round(max(0.0, min(1.0, x1 / w_src)), 4)
+        y_pct = round(max(0.0, min(1.0, y1 / h_src)), 4)
+        w_pct = round(max(0.05, min(1.0 - x_pct, (x2 - x1) / w_src)), 4)
+        h_pct = round(max(0.05, min(1.0 - y_pct, (y2 - y1) / h_src)), 4)
+        facecam_crop = {
+            "x": x_pct, "y": y_pct, "w": w_pct, "h": h_pct,
+            "xPct": x_pct, "yPct": y_pct, "wPct": w_pct, "hPct": h_pct,
+        }
+    elif mode not in ("faceless_guide", "comparison_split"):
+        fc_res = detect_facecam(video_path=source_clip_path, streamer_name=streamer_name)
+        if fc_res.get("found") and fc_res.get("crop"):
+            facecam_crop = fc_res["crop"]
+            print(f"[remotion:bridge] Facecam detected ({fc_res.get('source')}): {facecam_crop}")
         else:
-            x_pct = round(max(0.0, min(1.0, x1 / w_src)), 4)
-            y_pct = round(max(0.0, min(1.0, y1 / h_src)), 4)
-            w_pct = round(max(0.05, min(1.0, (x2 - x1) / w_src)), 4)
-            h_pct = round(max(0.05, min(1.0, (y2 - y1) / h_src)), 4)
-            facecam_crop = {"xPct": x_pct, "yPct": y_pct, "wPct": w_pct, "hPct": h_pct}
-    else:
-        # Tightened default top-left webcam crop: 0.0, 0.0, 0.25, 0.28
-        facecam_crop = {"xPct": 0.0, "yPct": 0.0, "wPct": 0.25, "hPct": 0.28}
+            print("[remotion:bridge] No live facecam found (found=False); falling back to full_game.")
+            facecam_crop = None
+            if eff_layout_preset in ("split_50_50", "split_30_70", "split_42_58", "full_cam"):
+                eff_layout_preset = "full_game"
 
-    # Pre-render high-res intermediate panes (1080x960 each) via FFmpeg
+    # Resolve faceSizePercent (default 50 for split_50_50, 30 for split_30_70)
+    if face_size_percent is not None:
+        eff_face_size_pct = int(max(10, min(90, face_size_percent)))
+    elif eff_layout_preset in ("split_30_70", "split_42_58"):
+        eff_face_size_pct = 30
+    else:
+        eff_face_size_pct = 50
+
+    # Pre-render high-res intermediate panes matched to exact split proportions
     top_video_src, bottom_video_src = preprocess_intermediate_panes(
         source_clip_path=source_clip_path,
         facecam_crop=facecam_crop,
         dest_dir=REMOTION_JOB_DIR,
         is_lacy=is_lacy,
-        job_stem=clean_stem
+        job_stem=clean_stem,
+        layout_preset=eff_layout_preset,
+        face_size_percent=eff_face_size_pct,
     )
 
-    # 4. Compute gameplayCrop percentages (center crop of 16:9 frame for 1:1 gameplay pane)
-    gameplay_crop = {"xPct": 0.22, "yPct": 0.0, "wPct": 0.56, "hPct": 1.0}
+    # 4. Compute gameplayCrop percentages (center crop of 16:9 frame avoiding webcam)
+    if facecam_crop and float(facecam_crop.get("x", facecam_crop.get("xPct", 0.0))) >= 0.5:
+        gameplay_crop = {"x": 0.08, "y": 0.0, "w": 0.56, "h": 1.0, "xPct": 0.08, "yPct": 0.0, "wPct": 0.56, "hPct": 1.0}
+    else:
+        gameplay_crop = {"x": 0.22, "y": 0.0, "w": 0.56, "h": 1.0, "xPct": 0.22, "yPct": 0.0, "wPct": 0.56, "hPct": 1.0}
 
     # 5. Process Words & Smart Impacts
     # Screen shake and zoom jitter completely deleted per user instruction
@@ -536,9 +558,13 @@ def build_clip_manifest(
         if w_end <= w_start:
             w_end = round(w_start + 0.25, 3)
 
-        # Transliterate Hindi if needed
+        # Stage (a)-(b) Hinglish transliteration + Stage (e) hard sanitization
+        w_text = sanitize_caption_text(w_text)
         if region == "in":
-            w_text = devanagari_to_hinglish(w_text)
+            w_text = sanitize_caption_text(transliterate_token_to_hinglish(w_text))
+
+        if not w_text:
+            continue
 
         # Smart asterisk profanity masking
         masked_text = mask_profanity(w_text.strip().upper())
@@ -680,23 +706,14 @@ def build_clip_manifest(
 
     # Layout ranges fallback
     if not layout_ranges:
-        def_layout = (style_config or {}).get("layout", {}).get("name", "split_50_50") if isinstance((style_config or {}).get("layout"), dict) else "split_50_50"
         layout_ranges = [
             {
                 "start": 0.0,
                 "end": round(dur, 2),
-                "layout": def_layout,
+                "layout": eff_layout_preset,
                 "content": [0.0, 1.0]
             }
         ]
-
-    # Layout preset resolution
-    eff_layout_preset = (
-        layout_preset
-        or (style_config or {}).get("layoutPreset")
-        or (style_config or {}).get("layout", {}).get("name")
-        or "split_50_50"
-    )
 
     # Text style resolution
     eff_text_style = text_style or (style_config or {}).get("textStyle") or {
@@ -770,6 +787,8 @@ def build_clip_manifest(
         "gameBadge": game_badge,
         "watermark": watermark,
         "facecamCrop": facecam_crop,
+        "faceSizePercent": eff_face_size_pct,
+        "facePosition": face_position if face_position in ("top", "bottom") else "top",
         "gameplayCrop": gameplay_crop,
         "words": formatted_words,
         "narratorTags": narrator_tags,
@@ -788,6 +807,7 @@ def build_clip_manifest(
         "bgmVolume": bgm_volume,
         "campaign": campaign,
         "hideLogos": hide_logos,
+        "showSafeZones": bool(show_safe_zones),
         "hookCard": hook_card,
         "backdrop": backdrop
     }
@@ -867,16 +887,34 @@ def render_with_remotion(
 def render_still_review_sheet(
     manifest_path: str,
     output_sheet_jpg: str,
-    timeout_sec: int = 180
+    timeout_sec: int = 180,
+    show_safe_zones: bool = False,
 ) -> str:
     """
     Renders the ReviewSheet still composition via Remotion CLI:
     npx.cmd remotion still ReviewSheet <output_sheet_jpg> --props=<manifest_path> --gl=swangle
-    Renders a fast 5-frame contact sheet with thin dashed SAFE zone guide lines.
+    Debug safe-zone guides are OFF by default unless show_safe_zones=True.
     """
     abs_output_jpg = os.path.abspath(output_sheet_jpg)
     abs_manifest_path = os.path.abspath(manifest_path)
     os.makedirs(os.path.dirname(abs_output_jpg), exist_ok=True)
+
+    props_path = abs_manifest_path
+    temp_props_path: Optional[str] = None
+    if show_safe_zones:
+        try:
+            with open(abs_manifest_path, "r", encoding="utf-8") as f:
+                m_data = json.load(f)
+            m_data["showSafeZones"] = True
+            temp_props_path = os.path.join(
+                os.path.dirname(abs_manifest_path),
+                f".review_debug_{os.path.basename(abs_manifest_path)}",
+            )
+            with open(temp_props_path, "w", encoding="utf-8") as f:
+                json.dump(m_data, f, indent=2)
+            props_path = temp_props_path
+        except Exception:
+            props_path = abs_manifest_path
 
     remotion_cli = "npx.cmd"
     cmd = [
@@ -884,21 +922,28 @@ def render_still_review_sheet(
         "remotion", "still",
         "ReviewSheet",
         abs_output_jpg,
-        f"--props={abs_manifest_path}",
+        f"--props={props_path}",
         "--gl=swangle",
         "--jpeg-quality=95"
     ]
 
     print(f"\n[remotion:still] Executing ReviewSheet render command:\n{' '.join(cmd)}")
-    result = subprocess.run(
-        cmd,
-        cwd=REMOTION_DIR,
-        shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=timeout_sec
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=REMOTION_DIR,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_sec
+        )
+    finally:
+        if temp_props_path and os.path.isfile(temp_props_path):
+            try:
+                os.remove(temp_props_path)
+            except Exception:
+                pass
 
     if result.returncode != 0:
         print(f"[remotion:still] Error during ReviewSheet render:\n{result.stdout[-1000:]}")

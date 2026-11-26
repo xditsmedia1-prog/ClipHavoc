@@ -1,57 +1,356 @@
 """
 workflow/core/fast_ingest.py
 
-Fast Ingestion and Pre-Filtering Helpers:
-1. fetch_youtube_word_captions: clean-room fast path (~2-4s) using yt-dlp json3 subtitles,
-   returning standard { word, start, end } items or None on fallback.
-2. detect_audio_energy_windows: lightweight loudness-spike pre-filter that finds top candidate
-   energy windows before calling an LLM, with words_to_avoid filtering.
+Hardened Fast Ingestion & yt-dlp Wrapper:
+  1. Auto-detects deno / node JS runtimes (--js-runtimes) for YouTube extraction.
+  2. Fallback retry ladder on 403/429/bot checks:
+       cookies.txt / optional --cookies-from-browser -> default -> ['tv', 'web_safari'] -> ['ios'] -> ['mweb'].
+  3. Enforces a 60s stalled-download timeout so hung connections abort cleanly.
+  4. Rejects active live streams with a clear LiveStreamRejectedError instead of hanging.
+  5. Exposes probe_youtube_metadata (including 'Most Replayed' heatmap),
+     fetch_youtube_word_captions (json3 -> 5-layer Hinglish), download_youtube_audio_resilient,
+     download_youtube_video_slice_resilient, detect_audio_energy_windows, select_safe_whisper_model,
+     and apply_glossary.
 """
 
-import os
-import sys
-import json
 import glob
+import json
+import os
 import re
+import shutil
 import subprocess
-from typing import List, Dict, Any, Optional, Tuple
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from workflow.core.hinglish_captions import (
+    DEFAULT_HINGLISH_GLOSSARY,
+    apply_glossary as _apply_glossary_core,
+    sanitize_caption_text,
+    transliterate_token_to_hinglish,
+)
 from workflow.media_utils import (
     FFMPEG_BIN,
-    load_audio_pcm,
-    probe_media,
     extract_youtube_id,
     is_youtube_url,
+    load_audio_pcm,
+    mask_profanity,
+    probe_media,
 )
+
+DEFAULT_GTA_GLOSSARY: Dict[str, str] = dict(DEFAULT_HINGLISH_GLOSSARY)
+
+_DEFAULT_COOKIES_PATH = os.path.join(_REPO_ROOT, "cookies.txt")
+_DEFAULT_TMP_DIR = os.path.join(_REPO_ROOT, "output", "tmp")
+
+_BOT_OR_RATE_LIMIT_MARKERS = (
+    "403",
+    "429",
+    "sign in to confirm",
+    "not a bot",
+    "confirm your age",
+    "cookies",
+    "forbidden",
+    "too many requests",
+    "requested format is not available",
+    "http error 403",
+    "http error 429",
+)
+
+
+class LiveStreamRejectedError(ValueError):
+    """Raised when an active YouTube live stream is passed to VOD ingestion."""
+
+
+class StalledDownloadError(TimeoutError):
+    """Raised when a yt-dlp download stalls with no output for >= 60s."""
+
+
+def detect_js_runtimes() -> List[str]:
+    """
+    Auto-detect available deno / node JavaScript runtimes for yt-dlp (--js-runtimes).
+    Returns yt-dlp formatted runtime specs like ['deno:C:\\...\\deno.exe', 'node:C:\\...\\node.exe'].
+    """
+    runtimes: List[str] = []
+    candidates = [
+        ("deno", ["deno", "deno.exe", os.path.expandvars(r"%USERPROFILE%\.deno\bin\deno.exe")]),
+        ("node", ["node", "node.exe", r"C:\Program Files\nodejs\node.exe"]),
+    ]
+    for name, probes in candidates:
+        found: Optional[str] = None
+        for p in probes:
+            which_p = shutil.which(p)
+            if which_p:
+                found = os.path.abspath(which_p)
+                break
+            if os.path.isfile(p):
+                found = os.path.abspath(p)
+                break
+        if found:
+            runtimes.append(f"{name}:{found}")
+    return runtimes
+
+
+def build_ytdlp_retry_ladder(
+    cookies_path: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+) -> List[Tuple[str, List[str]]]:
+    """
+    Build the ordered yt-dlp auth/client retry ladder for 403/429/bot resilience:
+      1. cookies.txt / optional --cookies-from-browser
+      2. default (no cookies)
+      3. player_client=['tv', 'web_safari']
+      4. player_client=['ios']
+      5. player_client=['mweb']
+    """
+    ladder: List[Tuple[str, List[str]]] = []
+
+    c_path = cookies_path if cookies_path is not None else _DEFAULT_COOKIES_PATH
+    auth_args: List[str] = []
+    if c_path and os.path.isfile(c_path):
+        auth_args.extend(["--cookies", c_path])
+    elif cookies_from_browser:
+        auth_args.extend(["--cookies-from-browser", cookies_from_browser])
+
+    if auth_args:
+        ladder.append(("cookies", auth_args))
+
+    ladder.append(("default", []))
+    ladder.append(("tv+web_safari", ["--extractor-args", "youtube:player_client=tv,web_safari"]))
+    ladder.append(("ios", ["--extractor-args", "youtube:player_client=ios"]))
+    ladder.append(("mweb", ["--extractor-args", "youtube:player_client=mweb"]))
+    return ladder
+
+
+def _run_subprocess_with_stall_timeout(
+    cmd: List[str],
+    stall_timeout_sec: float = 60.0,
+    max_total_sec: float = 600.0,
+) -> Tuple[int, str, str]:
+    """
+    Run a subprocess while monitoring stdout/stderr activity.
+    Aborts cleanly with StalledDownloadError if no output arrives for >= stall_timeout_sec (60s)
+    or total runtime exceeds max_total_sec.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    stdout_lines: List[str] = []
+    stderr_lines: List[str] = []
+    last_activity = [time.monotonic()]
+    lock = threading.Lock()
+
+    def _drain(pipe: Any, target: List[str]) -> None:
+        try:
+            for line in iter(pipe.readline, ""):
+                with lock:
+                    last_activity[0] = time.monotonic()
+                target.append(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_lines), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_lines), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    start_time = time.monotonic()
+    while proc.poll() is None:
+        now = time.monotonic()
+        with lock:
+            idle = now - last_activity[0]
+        if idle >= stall_timeout_sec:
+            proc.kill()
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            raise StalledDownloadError(
+                f"yt-dlp stalled with no progress for {stall_timeout_sec:.0f}s."
+            )
+        if (now - start_time) >= max_total_sec:
+            proc.kill()
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            raise StalledDownloadError(
+                f"yt-dlp exceeded max runtime of {max_total_sec:.0f}s."
+            )
+        time.sleep(0.25)
+
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    return proc.returncode, "".join(stdout_lines), "".join(stderr_lines)
+
+
+def _should_retry_ytdlp(stderr_text: str) -> bool:
+    low = (stderr_text or "").lower()
+    return any(marker in low for marker in _BOT_OR_RATE_LIMIT_MARKERS)
+
+
+def run_ytdlp_resilient(
+    base_args: List[str],
+    url: str,
+    cookies_path: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+    stall_timeout_sec: float = 60.0,
+    max_total_sec: float = 600.0,
+) -> Tuple[int, str, str, str]:
+    """
+    Execute yt-dlp with auto-detected JS runtimes, 60s stall watchdog,
+    and automatic client/cookie retry ladder on 403/429/bot blocks.
+
+    Returns (returncode, stdout, stderr, strategy_used).
+    """
+    js_runtimes = detect_js_runtimes()
+    js_args: List[str] = []
+    for rt in js_runtimes:
+        js_args.extend(["--js-runtimes", rt])
+
+    ladder = build_ytdlp_retry_ladder(
+        cookies_path=cookies_path,
+        cookies_from_browser=cookies_from_browser,
+    )
+
+    last_rc = 1
+    last_out = ""
+    last_err = ""
+    last_strategy = "default"
+
+    for idx, (strategy_name, extra_args) in enumerate(ladder):
+        cmd = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            "--socket-timeout",
+            "15",
+            *js_args,
+            *extra_args,
+            *base_args,
+            url,
+        ]
+        try:
+            rc, out, err = _run_subprocess_with_stall_timeout(
+                cmd,
+                stall_timeout_sec=stall_timeout_sec,
+                max_total_sec=max_total_sec,
+            )
+        except StalledDownloadError as stall_exc:
+            last_rc = 124
+            last_err = str(stall_exc)
+            last_strategy = strategy_name
+            print(f"[fast_ingest:yt-dlp] Strategy '{strategy_name}' stalled ({stall_exc}).")
+            if idx < len(ladder) - 1:
+                continue
+            raise
+
+        last_rc, last_out, last_err, last_strategy = rc, out, err, strategy_name
+        if rc == 0:
+            return rc, out, err, strategy_name
+
+        if idx < len(ladder) - 1 and _should_retry_ytdlp(err):
+            print(
+                f"[fast_ingest:yt-dlp] Strategy '{strategy_name}' hit 403/429/bot check; "
+                f"retrying next client strategy..."
+            )
+            continue
+
+        # Also allow fallback across client ladder on generic extraction failures
+        if idx < len(ladder) - 1:
+            print(
+                f"[fast_ingest:yt-dlp] Strategy '{strategy_name}' failed (rc={rc}); "
+                f"trying next strategy..."
+            )
+            continue
+        break
+
+    return last_rc, last_out, last_err, last_strategy
+
+
+def probe_youtube_metadata(
+    url: str,
+    cookies_path: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+    reject_live: bool = True,
+    stall_timeout_sec: float = 60.0,
+) -> Dict[str, Any]:
+    """
+    Probe YouTube video metadata (--dump-json --skip-download) via resilient yt-dlp wrapper.
+    Rejects active live streams with LiveStreamRejectedError instead of hanging.
+    Extracts title, description, duration, chapters, heatmap ('Most Replayed'), and live status.
+    """
+    rc, out, err, strategy = run_ytdlp_resilient(
+        base_args=["--dump-json", "--skip-download", "--no-playlist"],
+        url=url,
+        cookies_path=cookies_path,
+        cookies_from_browser=cookies_from_browser,
+        stall_timeout_sec=stall_timeout_sec,
+        max_total_sec=90.0,
+    )
+    if rc != 0 or not out.strip():
+        raise RuntimeError(f"yt-dlp metadata probe failed ({strategy}): {err.strip()[:400]}")
+
+    data = json.loads(out.splitlines()[0])
+    is_live = bool(data.get("is_live")) or str(data.get("live_status", "")).lower() == "is_live"
+    if reject_live and is_live:
+        raise LiveStreamRejectedError(
+            f"Rejected active live stream '{data.get('title', url)}': "
+            "live broadcasts cannot be ingested as completed VODs without DVR capture."
+        )
+
+    return {
+        "id": data.get("id") or extract_youtube_id(url) or "video",
+        "title": data.get("title", ""),
+        "description": data.get("description") or "",
+        "duration": float(data.get("duration") or 0.0),
+        "is_live": is_live,
+        "live_status": data.get("live_status", ""),
+        "chapters": data.get("chapters") or [],
+        "heatmap": data.get("heatmap") or [],
+        "uploader": data.get("uploader") or data.get("channel") or "",
+        "strategy_used": strategy,
+    }
 
 
 def fetch_youtube_word_captions(
     url: str,
-    out_dir: str = r"c:\gta clip\output\candidates",
-    cookies_path: str = r"c:\gta clip\cookies.txt"
+    out_dir: Optional[str] = None,
+    cookies_path: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+    stall_timeout_sec: float = 60.0,
 ) -> Optional[List[Dict[str, Any]]]:
     """
     Fast-path YouTube word-timed caption fetcher (~2-4 seconds).
-    Dumps json3 format without downloading video/audio.
+    Dumps json3 format using hardened yt-dlp wrapper without downloading video/audio.
     Returns standard [{'word': str, 'start': float, 'end': float}, ...]
-    or None cleanly if captions are missing or fail to download (triggering Whisper fallback).
+    or None cleanly if captions are missing or fail.
     """
     if not is_youtube_url(url):
         return None
 
-    os.makedirs(out_dir, exist_ok=True)
     video_id = extract_youtube_id(url) or "video"
+    target_dir = out_dir or os.path.join(_DEFAULT_TMP_DIR, video_id)
+    os.makedirs(target_dir, exist_ok=True)
 
-    # Pattern for json3 output
-    target_prefix = os.path.join(out_dir, f"subs_{video_id}")
+    target_prefix = os.path.join(target_dir, f"subs_{video_id}")
     out_template = f"{target_prefix}.%(ext)s"
 
-    # Check for existing cached json3 subs (prefer Hindi for Indian/Hindi broadcasts)
+    # Check cached json3 subs (prefer Hindi for Indian broadcasts)
     existing_hi = glob.glob(f"{target_prefix}*.hi.json3")
     existing_en = glob.glob(f"{target_prefix}*.en.json3")
     existing = existing_hi if existing_hi else (existing_en if existing_en else glob.glob(f"{target_prefix}*.json3"))
@@ -61,22 +360,26 @@ def fetch_youtube_word_captions(
             print(f"[fast_ingest] Loaded cached YouTube word captions from {existing[0]} ({len(parsed)} words)")
             return parsed
 
-    print(f"[fast_ingest] Querying YouTube word captions for {url} via yt-dlp json3...")
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "--skip-download",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-format", "json3",
-        "--sub-lang", "en,en-orig,en-US,hi",
-        "-o", out_template,
-        url
-    ]
-    if os.path.isfile(cookies_path):
-        cmd.extend(["--cookies", cookies_path])
-
+    print(f"[fast_ingest] Querying YouTube word captions for {url} via hardened yt-dlp json3...")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        run_ytdlp_resilient(
+            base_args=[
+                "--skip-download",
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-format",
+                "json3",
+                "--sub-lang",
+                "en,en-orig,en-US,hi",
+                "-o",
+                out_template,
+            ],
+            url=url,
+            cookies_path=cookies_path,
+            cookies_from_browser=cookies_from_browser,
+            stall_timeout_sec=min(30.0, stall_timeout_sec),
+            max_total_sec=60.0,
+        )
     except Exception as e:
         print(f"[fast_ingest:warning] Subtitle fetch timed out or failed ({e}); falling back to Whisper.")
         return None
@@ -86,18 +389,20 @@ def fetch_youtube_word_captions(
         print(f"[fast_ingest] No json3 subtitles found for {url}; falling back cleanly to Whisper.")
         return None
 
-    # Parse best matching json3 file
     for sub_file in matching_files:
         parsed = _parse_youtube_json3(sub_file)
         if parsed and len(parsed) >= 5:
-            print(f"[fast_ingest] Successfully parsed {len(parsed)} word captions from YouTube in ~2-4s ({os.path.basename(sub_file)})")
+            print(
+                f"[fast_ingest] Parsed {len(parsed)} word captions from YouTube "
+                f"({os.path.basename(sub_file)})"
+            )
             return parsed
 
     return None
 
 
 def _parse_youtube_json3(json3_file_path: str) -> Optional[List[Dict[str, Any]]]:
-    """Parse a YouTube json3 file into standard word timestamps."""
+    """Parse a YouTube json3 file into standard word timestamps via 5-layer Hinglish gate."""
     try:
         with open(json3_file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -123,7 +428,6 @@ def _parse_youtube_json3(json3_file_path: str) -> Optional[List[Dict[str, Any]]]
             if not clean or clean == "\n":
                 continue
 
-            # Split in case multiple words were bundled into one segment
             tokens = clean.split()
             seg_offset = seg.get("tOffsetMs", 0)
             token_start = (t_start_ms + seg_offset) / 1000.0
@@ -138,18 +442,150 @@ def _parse_youtube_json3(json3_file_path: str) -> Optional[List[Dict[str, Any]]]
 
             token_duration = max(0.15, (seg_end - token_start) / max(1, len(tokens)))
 
-            from workflow.media_utils import devanagari_to_hinglish, mask_profanity
             for t_idx, token in enumerate(tokens):
                 w_s = round(token_start + (t_idx * token_duration), 2)
                 w_e = round(min(seg_end, w_s + token_duration), 2)
-                clean_tok = mask_profanity(devanagari_to_hinglish(token)).upper()
+                translit = sanitize_caption_text(transliterate_token_to_hinglish(token))
+                if not translit:
+                    continue
+                clean_tok = mask_profanity(translit)
                 words_data.append({
                     "word": clean_tok,
                     "start": w_s,
-                    "end": max(w_s + 0.10, w_e)
+                    "end": max(w_s + 0.10, w_e),
                 })
 
     return words_data if len(words_data) >= 5 else None
+
+
+def download_youtube_audio_resilient(
+    url: str,
+    output_dir: Optional[str] = None,
+    cookies_path: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    stall_timeout_sec: float = 60.0,
+) -> str:
+    """
+    Resilient audio-first YouTube download using JS runtime detection,
+    403/429/bot client fallback ladder, live-stream rejection, and 60s stall timeout.
+    """
+    video_id = extract_youtube_id(url) or "audio_stream"
+    target_dir = output_dir or os.path.join(_DEFAULT_TMP_DIR, video_id)
+    os.makedirs(target_dir, exist_ok=True)
+
+    has_section = start_sec is not None and end_sec is not None
+    out_base = os.path.join(
+        target_dir,
+        f"audio_{video_id}_{int(start_sec)}_{int(end_sec)}" if has_section else f"audio_{video_id}",
+    )
+
+    for ext in (".m4a", ".webm", ".opus", ".mp3", ".aac"):
+        cand = f"{out_base}{ext}"
+        if os.path.isfile(cand) and os.path.getsize(cand) > 32 * 1024:
+            return cand
+
+    # Reject active live streams cleanly before downloading
+    probe_youtube_metadata(
+        url,
+        cookies_path=cookies_path,
+        cookies_from_browser=cookies_from_browser,
+        reject_live=True,
+        stall_timeout_sec=stall_timeout_sec,
+    )
+
+    base_args = ["-f", "bestaudio/ba/b", "-o", f"{out_base}.%(ext)s"]
+    if has_section:
+        sec_start = max(0.0, float(start_sec) - 2.5)
+        sec_end = float(end_sec) + 2.5
+        base_args.extend(["--download-sections", f"*{sec_start:.2f}-{sec_end:.2f}", "--force-keyframes-at-cuts"])
+
+    rc, _, err, strategy = run_ytdlp_resilient(
+        base_args=base_args,
+        url=url,
+        cookies_path=cookies_path,
+        cookies_from_browser=cookies_from_browser,
+        stall_timeout_sec=stall_timeout_sec,
+    )
+    if rc != 0:
+        raise RuntimeError(f"yt-dlp resilient audio download failed ({strategy}): {err.strip()[:400]}")
+
+    for ext in (".m4a", ".webm", ".opus", ".mp3", ".aac"):
+        cand = f"{out_base}{ext}"
+        if os.path.isfile(cand):
+            return cand
+
+    raise RuntimeError(f"Could not locate downloaded audio for {url} in {target_dir}")
+
+
+def download_youtube_video_slice_resilient(
+    url: str,
+    start_sec: float,
+    end_sec: float,
+    output_path: str,
+    cookies_path: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
+    temp_dir: Optional[str] = None,
+    stall_timeout_sec: float = 60.0,
+) -> str:
+    """
+    Resilient YouTube video slice download with +/-2.5s padding and FFmpeg exact trim.
+    """
+    video_id = extract_youtube_id(url) or "slice"
+    work_tmp = temp_dir or os.path.join(_DEFAULT_TMP_DIR, video_id)
+    os.makedirs(work_tmp, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    dur = float(end_sec) - float(start_sec)
+    if dur <= 0:
+        raise ValueError(f"Invalid clip boundaries: start={start_sec}, end={end_sec}")
+
+    pad_start = max(0.0, float(start_sec) - 2.5)
+    pad_end = float(end_sec) + 2.5
+    raw_slice = os.path.join(work_tmp, f"raw_slice_{video_id}_{int(start_sec)}_{int(end_sec)}.mp4")
+
+    rc, _, err, strategy = run_ytdlp_resilient(
+        base_args=[
+            "--download-sections",
+            f"*{pad_start:.2f}-{pad_end:.2f}",
+            "--force-keyframes-at-cuts",
+            "-f",
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/b",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            raw_slice,
+        ],
+        url=url,
+        cookies_path=cookies_path,
+        cookies_from_browser=cookies_from_browser,
+        stall_timeout_sec=stall_timeout_sec,
+    )
+    if rc != 0 or not os.path.isfile(raw_slice):
+        raise RuntimeError(f"yt-dlp resilient video slice failed ({strategy}): {err.strip()[:400]}")
+
+    offset_in_slice = float(start_sec) - pad_start
+    trim_cmd = [
+        FFMPEG_BIN, "-y", "-v", "error",
+        "-ss", f"{offset_in_slice:.3f}",
+        "-i", raw_slice,
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+        "-c:a", "aac", "-b:a", "192k",
+        "-avoid_negative_ts", "make_zero",
+        output_path,
+    ]
+    res = subprocess.run(trim_cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg slice trim failed: {res.stderr.strip()}")
+
+    try:
+        if os.path.isfile(raw_slice):
+            os.remove(raw_slice)
+    except Exception:
+        pass
+    return output_path
 
 
 def detect_audio_energy_windows(
@@ -158,7 +594,8 @@ def detect_audio_energy_windows(
     window_sec: float = 35.0,
     hop_sec: float = 5.0,
     words_to_avoid: Optional[List[str]] = None,
-    words_data: Optional[List[Dict[str, Any]]] = None
+    words_data: Optional[List[Dict[str, Any]]] = None,
+    words: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Lightweight loudness-spike pre-filter:
@@ -166,19 +603,19 @@ def detect_audio_energy_windows(
     before LLM analysis, saving tokens and compute.
     Filters out windows containing prohibited words from words_to_avoid.
     """
+    active_words = words_data if words_data is not None else words
     info = probe_media(audio_path)
     total_dur = float(info.get("duration", 0.0) or 0.0)
     if total_dur <= 0:
         return []
 
-    # If audio is shorter than window, return single window
     if total_dur <= window_sec:
         return [{
             "start": 0.0,
             "end": round(total_dur, 2),
             "duration": round(total_dur, 2),
             "score": 1.0,
-            "peak_dbfs": 0.0
+            "peak_dbfs": 0.0,
         }]
 
     pcm = load_audio_pcm(audio_path, sample_rate=16000)
@@ -188,7 +625,6 @@ def detect_audio_energy_windows(
     sr = 16000
     win_samples = int(window_sec * sr)
     hop_samples = int(hop_sec * sr)
-
     avoid_set = {w.lower().strip() for w in (words_to_avoid or []) if w.strip()}
 
     candidates: List[Dict[str, Any]] = []
@@ -204,19 +640,17 @@ def detect_audio_energy_windows(
         w_start = round(s_idx / sr, 2)
         w_end = round(e_idx / sr, 2)
 
-        # Check words_to_avoid against words_data
-        if avoid_set and words_data:
+        if avoid_set and active_words:
             has_avoid = False
-            for w in words_data:
+            for w in active_words:
                 if w_start <= w.get("start", 0) <= w_end:
-                    clean_w = re.sub(r"[^\w]", "", w.get("word", "")).lower()
+                    clean_w = re.sub(r"[^\w]", "", str(w.get("word") or w.get("text") or "")).lower()
                     if clean_w in avoid_set or any(a in clean_w for a in avoid_set):
                         has_avoid = True
                         break
             if has_avoid:
                 continue
 
-        # Compute RMS energy & peak dBFS
         rms = float(np.sqrt(np.mean(chunk ** 2) + 1e-12))
         dbfs = float(20 * np.log10(max(1e-6, rms)))
         peak_amp = float(np.max(np.abs(chunk)))
@@ -228,13 +662,12 @@ def detect_audio_energy_windows(
             "duration": round(w_end - w_start, 2),
             "rms": rms,
             "dbfs": dbfs,
-            "peak_dbfs": peak_dbfs
+            "peak_dbfs": peak_dbfs,
         })
 
     if not candidates:
         return []
 
-    # Normalize scores 0.0 - 1.0
     all_rms = [c["rms"] for c in candidates]
     max_rms = max(all_rms) if all_rms else 1.0
     min_rms = min(all_rms) if all_rms else 0.0
@@ -243,10 +676,8 @@ def detect_audio_energy_windows(
     for c in candidates:
         c["score"] = round(float((c["rms"] - min_rms) / span), 3)
 
-    # Sort descending by score
     candidates.sort(key=lambda x: x["score"], reverse=True)
 
-    # Deduplicate overlapping windows (NMS with max 60% overlap)
     selected: List[Dict[str, Any]] = []
     for cand in candidates:
         overlap = False
@@ -264,42 +695,25 @@ def detect_audio_energy_windows(
         if len(selected) >= top_k:
             break
 
-    # Format return dicts
     return [
         {
             "start": s["start"],
             "end": s["end"],
             "duration": s["duration"],
             "score": s["score"],
-            "peak_dbfs": round(s["peak_dbfs"], 1)
+            "peak_dbfs": round(s["peak_dbfs"], 1),
         }
         for s in selected
     ]
 
 
-DEFAULT_GTA_GLOSSARY: Dict[str, str] = {
-    "vice city": "Vice City",
-    "white city": "Vice City",
-    "vercetti": "Vercetti",
-    "leonida": "Leonida",
-    "leonardo": "Leonida",
-    "lucia": "Lucia",
-    "jason": "Jason",
-    "los santos": "Los Santos",
-    "san andreas": "San Andreas",
-    "gta": "GTA",
-    "gta 6": "GTA 6",
-    "gta vi": "GTA VI",
-}
-
-
 def select_safe_whisper_model() -> str:
     """
-    Check free GPU VRAM via nvidia-smi before loading local faster-whisper.
-    Loads 'large-v3' only when >= 3.5 GB (3500 MB) VRAM is free.
-    Otherwise steps down cleanly to 'turbo' (if >= 1800 MB free) or 'base'
-    so an 8 GB GPU never runs out of memory (OOM).
+    Check free GPU VRAM via nvidia-smi AND cached Whisper files before loading faster-whisper.
     """
+    from workflow.core.hinglish_captions import resolve_cached_whisper_model
+
+    preferred = "base"
     try:
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
@@ -313,104 +727,24 @@ def select_safe_whisper_model() -> str:
             if free_mb_list:
                 max_free_mb = max(free_mb_list)
                 if max_free_mb >= 3500:
-                    print(f"[fast_ingest:vram_guard] Free VRAM {max_free_mb:.0f} MB >= 3.5 GB -> Loading Whisper 'large-v3'.")
-                    return "large-v3"
+                    preferred = "large-v3"
                 elif max_free_mb >= 1800:
-                    print(f"[fast_ingest:vram_guard] Free VRAM {max_free_mb:.0f} MB >= 1.8 GB -> Stepping down to Whisper 'turbo'.")
-                    return "turbo"
+                    preferred = "turbo"
                 else:
-                    print(f"[fast_ingest:vram_guard] Free VRAM {max_free_mb:.0f} MB < 1.8 GB -> Stepping down to Whisper 'base'.")
-                    return "base"
+                    preferred = "base"
     except Exception as exc:
         print(f"[fast_ingest:vram_guard] nvidia-smi probe unavailable ({exc}). Defaulting to 'base'.")
 
-    return "base"
+    try:
+        resolved, _ = resolve_cached_whisper_model(preferred)
+        return resolved
+    except FileNotFoundError:
+        return preferred
 
 
 def apply_glossary(
     words: List[Dict[str, Any]],
     glossary_dict: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """
-    Replace misheard game/character names (e.g. 'Vice City', 'Vercetti', 'Leonida')
-    while preserving exact start/end word timestamps.
-
-    Supports both single-word terms and multi-word phrases.
-    Works with both 'word' and 'text' keys.
-    """
-    if not words:
-        return words
-
-    effective_glossary = dict(DEFAULT_GTA_GLOSSARY)
-    if glossary_dict:
-        effective_glossary.update(glossary_dict)
-
-    clean_glossary = {
-        k.strip().lower(): v.strip()
-        for k, v in effective_glossary.items()
-        if k.strip() and v.strip()
-    }
-    if not clean_glossary:
-        return words
-
-    phrase_entries = {k: v for k, v in clean_glossary.items() if " " in k}
-    single_entries = {k: v for k, v in clean_glossary.items() if " " not in k}
-
-    # 1. Multi-word phrase replacements
-    sorted_phrases = sorted(phrase_entries.items(), key=lambda x: len(x[0].split()), reverse=True)
-
-    i = 0
-    while i < len(words):
-        matched = False
-        for phrase, replacement in sorted_phrases:
-            phrase_tokens = phrase.split()
-            k = len(phrase_tokens)
-            if i + k <= len(words):
-                window_tokens = [
-                    re.sub(r"[^\w]", "", (words[i + j].get("word") or words[i + j].get("text") or "").strip().lower())
-                    for j in range(k)
-                ]
-                if window_tokens == phrase_tokens:
-                    span_start = words[i].get("start", 0.0)
-                    span_end = words[i + k - 1].get("end", span_start + 0.5)
-                    style = words[i].get("style", "normal")
-
-                    repl_tokens = replacement.split()
-                    n_repl = len(repl_tokens)
-                    dur = max(0.1, span_end - span_start)
-                    token_dur = dur / float(n_repl)
-
-                    new_items = []
-                    for idx, t in enumerate(repl_tokens):
-                        new_items.append({
-                            "word": t,
-                            "text": t,
-                            "start": round(span_start + (idx * token_dur), 3),
-                            "end": round(span_start + ((idx + 1) * token_dur), 3),
-                            "style": style,
-                        })
-
-                    words[i : i + k] = new_items
-                    i += n_repl
-                    matched = True
-                    break
-        if not matched:
-            i += 1
-
-    # 2. Single-word replacements
-    for w in words:
-        raw_val = w.get("word") or w.get("text") or ""
-        clean_key = re.sub(r"[^\w]", "", raw_val.strip().lower())
-        if clean_key in single_entries:
-            replacement = single_entries[clean_key]
-            leading_punc = re.match(r"^[^\w]+", raw_val)
-            trailing_punc = re.search(r"[^\w]+$", raw_val)
-            prefix = leading_punc.group(0) if leading_punc else ""
-            suffix = trailing_punc.group(0) if trailing_punc else ""
-            final_val = f"{prefix}{replacement}{suffix}"
-            if "word" in w:
-                w["word"] = final_val
-            if "text" in w:
-                w["text"] = final_val
-
-    return words
+    """Delegate to clean-room Stage (c) apply_glossary preserving exact timestamps."""
+    return _apply_glossary_core(words, glossary_dict)

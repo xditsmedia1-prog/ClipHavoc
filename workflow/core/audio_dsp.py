@@ -76,10 +76,76 @@ def stream_audio_pcm_8k(
     return samples
 
 
+def extract_heatmap_curve(
+    heatmap_data: Optional[List[Dict[str, Any]]],
+    num_epochs: int,
+) -> np.ndarray:
+    """
+    Convert YouTube 'Most Replayed' heatmap entries [{start_time, end_time, value}]
+    into a 1-second epoch array normalized to [0.0, 1.0].
+    """
+    if num_epochs <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    curve = np.zeros(num_epochs, dtype=np.float32)
+    if not heatmap_data:
+        return curve
+
+    for pt in heatmap_data:
+        try:
+            s_t = max(0, int(float(pt.get("start_time", 0.0))))
+            e_t = min(num_epochs, int(np.ceil(float(pt.get("end_time", s_t + 1.0)))))
+            val = float(pt.get("value", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if e_t > s_t:
+            curve[s_t:e_t] = np.maximum(curve[s_t:e_t], val)
+
+    max_v = float(np.max(curve)) if len(curve) else 0.0
+    if max_v > 1e-6:
+        curve = np.clip(curve / max_v, 0.0, 1.0)
+    return curve
+
+
+def blend_heatmap_into_windows(
+    windows: List[Dict[str, Any]],
+    heatmap_data: Optional[List[Dict[str, Any]]],
+    weight: float = 0.25,
+) -> List[Dict[str, Any]]:
+    """
+    Blend YouTube 'Most Replayed' heatmap values into candidate window scores
+    when heatmap metadata is present.
+    """
+    if not windows or not heatmap_data:
+        return windows
+
+    weight = max(0.0, min(0.6, float(weight)))
+    out: List[Dict[str, Any]] = []
+    for w in windows:
+        item = dict(w)
+        ws = float(item.get("start", 0.0))
+        we = float(item.get("end", ws))
+        overlapping = [
+            float(pt.get("value", 0.0))
+            for pt in heatmap_data
+            if float(pt.get("start_time", 0.0)) <= we and float(pt.get("end_time", 0.0)) >= ws
+        ]
+        heat_val = float(np.mean(overlapping)) if overlapping else 0.0
+        heat_val = max(0.0, min(1.0, heat_val))
+        base_score = float(item.get("score", 0.0))
+        item["heatmap_score"] = round(heat_val, 3)
+        item["score"] = round((1.0 - weight) * base_score + weight * heat_val, 3)
+        out.append(item)
+
+    out.sort(key=lambda x: x["score"], reverse=True)
+    return out
+
+
 def compute_audio_dsp_epochs(
     samples: np.ndarray,
     sample_rate: int = SAMPLE_RATE,
     rolling_window_sec: int = 120,
+    heatmap_data: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, np.ndarray]:
     """
     Compute 1-second epochs over PCM audio:
@@ -88,7 +154,8 @@ def compute_audio_dsp_epochs(
       - z_score: 120s rolling z-score
       - z_norm: dynamic rolling z-score normalized to [0, 1]
       - bang: 30-120 Hz sub-bass + sharp onset jump impulse burst score normalized to [0, 1]
-      - composite_score: balanced highlight ranking score
+      - heatmap: YouTube 'Most Replayed' heatmap curve normalized to [0, 1] (if provided)
+      - composite_score: balanced highlight ranking score (blending heatmap when present)
     """
     total_samples = len(samples)
     num_epochs = total_samples // sample_rate
@@ -101,6 +168,7 @@ def compute_audio_dsp_epochs(
             "z_score": empty,
             "z_norm": empty,
             "bang": empty,
+            "heatmap": empty,
             "composite_score": empty,
         }
 
@@ -181,8 +249,18 @@ def compute_audio_dsp_epochs(
     z_norm = np.clip((z_arr - (-1.0)) / (3.0 - (-1.0)), 0.0, 1.0)
 
     # 5. Composite Score for High-Retention Moment Discovery
-    # Balances loudness spike (z_norm), vocal excitement (shout), and gameplay audio impact (bang)
-    composite = (z_norm * 0.40) + (shout_arr * 0.35) + (bang_norm * 0.25)
+    # Balances loudness spike (z_norm), vocal excitement (shout), gameplay audio impact (bang),
+    # and YouTube 'Most Replayed' heatmap spikes when present.
+    heatmap_curve = extract_heatmap_curve(heatmap_data, num_epochs)
+    if float(np.max(heatmap_curve)) > 0.0:
+        composite = (
+            (z_norm * 0.32)
+            + (shout_arr * 0.28)
+            + (bang_norm * 0.20)
+            + (heatmap_curve * 0.20)
+        )
+    else:
+        composite = (z_norm * 0.40) + (shout_arr * 0.35) + (bang_norm * 0.25)
 
     return {
         "rms": rms_arr,
@@ -190,6 +268,7 @@ def compute_audio_dsp_epochs(
         "z_score": z_arr,
         "z_norm": z_norm,
         "bang": bang_norm,
+        "heatmap": heatmap_curve,
         "composite_score": composite,
     }
 

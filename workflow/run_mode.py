@@ -245,6 +245,106 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--style",
+        dest="style",
+        default=None,
+        help="Caption/visual style preset (e.g. viral_pop, gaming_hype, glow_pill, minimal_bar, clean_authority, reach_zero_logo).",
+    )
+
+    parser.add_argument(
+        "--streamer",
+        dest="streamer",
+        default=None,
+        help="Creator/streamer name for profiles/creators.json crop & language lookup (e.g. Mythpat).",
+    )
+
+    parser.add_argument(
+        "--output-name",
+        dest="output_name",
+        default=None,
+        help="Output filename stem inside output_dir (writes <name>.mp4, <name>.manifest.json, <name>_sheet.jpg).",
+    )
+
+    parser.add_argument(
+        "--review-sheet",
+        dest="review_sheet",
+        action="store_true",
+        help="Generate 5-frame _sheet.jpg review sheet alongside manifest/render.",
+    )
+
+    parser.add_argument(
+        "--debug-safe-zones",
+        dest="debug_safe_zones",
+        action="store_true",
+        help="Enable debug safe-zone guides on review sheet (OFF by default on final MP4s).",
+    )
+
+    parser.add_argument(
+        "--bgm",
+        dest="bgm",
+        default=None,
+        help="Background music file path or 'none' to disable.",
+    )
+
+    parser.add_argument(
+        "--region",
+        dest="region",
+        default=None,
+        help="Region code ('in' for Hinglish, 'intl' for English).",
+    )
+
+    parser.add_argument(
+        "--spoken-language",
+        dest="spoken_language",
+        default=None,
+        help="Spoken audio language ('hi', 'en', or 'auto').",
+    )
+
+    parser.add_argument(
+        "--face-size-percent",
+        dest="face_size_percent",
+        type=int,
+        default=None,
+        help="Explicit split facecam percentage (e.g. 50 for split_50_50, 30 for split_30_70).",
+    )
+
+    parser.add_argument(
+        "--cookies-from-browser",
+        dest="cookies_from_browser",
+        default=None,
+        help="Optional browser name for yt-dlp --cookies-from-browser (e.g. chrome, edge).",
+    )
+
+    parser.add_argument(
+        "--no-ai",
+        dest="no_ai",
+        action="store_true",
+        help="Disable LLM calls and run deterministic local processing only.",
+    )
+
+    parser.add_argument(
+        "--no-sfx",
+        dest="no_sfx",
+        action="store_true",
+        help="Disable all added SFX cues (keeps original audio only).",
+    )
+
+    parser.add_argument(
+        "--window-sec",
+        dest="window_sec",
+        type=float,
+        default=35.0,
+        help="Target clip window length in seconds for auto moment selection (default: 35.0).",
+    )
+
+    parser.add_argument(
+        "--facecam-crop",
+        dest="facecam_crop",
+        default=None,
+        help="Optional explicit facecam crop y1,y2,x1,x2 in source pixels.",
+    )
+
+    parser.add_argument(
         "--render",
         action="store_true",
         help="Trigger headless Remotion MP4 export after writing manifest.",
@@ -291,6 +391,14 @@ def main() -> int:
         if mode == "stream_clip":
             preset = args.preset or "split_50_50"
             pre_effect = args.pre_effect or "none"
+            parsed_facecam = None
+            if args.facecam_crop:
+                try:
+                    parts = [int(v.strip()) for v in args.facecam_crop.split(",")]
+                    if len(parts) == 4:
+                        parsed_facecam = parts
+                except Exception:
+                    parsed_facecam = None
             result = run_stream_clip(
                 url_or_path=args.input_source,
                 output_dir=out_dir,
@@ -304,6 +412,21 @@ def main() -> int:
                 watermark=args.watermark,
                 hook_text=args.hook_text,
                 glossary_dict=glossary_dict,
+                style_name=args.style,
+                streamer_name=args.streamer,
+                output_name=args.output_name,
+                review_sheet=args.review_sheet,
+                debug_safe_zones=args.debug_safe_zones,
+                bgm_path=args.bgm,
+                region=args.region,
+                spoken_language=args.spoken_language,
+                face_size_percent=args.face_size_percent,
+                cookies_from_browser=args.cookies_from_browser,
+                no_ai=args.no_ai,
+                no_sfx=args.no_sfx,
+                window_sec=args.window_sec,
+                facecam_box=parsed_facecam,
+                explicit_game_badge=("--game-badge" in sys.argv),
             )
 
         elif mode == "npc_chaos":
@@ -382,6 +505,8 @@ def main() -> int:
         print(f" Manifest: {result.get('manifest_path')}")
         if result.get("rendered_mp4"):
             print(f" Rendered Video: {result.get('rendered_mp4')}")
+        if result.get("review_sheet"):
+            print(f" Review Sheet: {result.get('review_sheet')}")
         print("=" * 64)
         return 0
 

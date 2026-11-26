@@ -136,8 +136,10 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
   mode,
   storyBeats = [],
   comparison,
-  facecamCrop = { xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 },
-  gameplayCrop = { xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 },
+  facecamCrop = { x: 0.0, y: 0.0, w: 0.25, h: 0.28, xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 },
+  faceSizePercent,
+  facePosition = 'top',
+  gameplayCrop = { x: 0.22, y: 0.0, w: 0.56, h: 1.0, xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 },
   words = [],
   narratorTags = [],
   impacts = [],
@@ -179,14 +181,95 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
   const preset = getLayoutPreset(rawPresetKey);
 
   const isSplitLayout = preset.framing.type === 'split';
-  const splitSeamY = preset.framing.seamY ?? (preset.id === 'split_30_70' ? 576 : 960);
+  const defaultFacePct = preset.id === 'split_30_70' ? 30 : 50;
+  const resolvedFaceSizePct =
+    faceSizePercent !== undefined && faceSizePercent >= 10 && faceSizePercent <= 90
+      ? faceSizePercent
+      : preset.framing.splitPct
+      ? Math.round(preset.framing.splitPct * 100)
+      : defaultFacePct;
+  const facePaneH = Math.round(height * (resolvedFaceSizePct / 100));
+  const splitSeamY =
+    facePosition === 'bottom'
+      ? height - facePaneH
+      : preset.framing.seamY && faceSizePercent === undefined
+      ? preset.framing.seamY
+      : facePaneH;
 
-  // Hook & Caption anchors strictly locked to preset geometry (Safe zone compliant)
-  const hookAnchor = preset.hookAnchor;
-  const captionAnchor = preset.captionAnchor;
+  const srcW = 1920;
+  const srcH = 1080;
+  const normCropVal = (val: number | undefined, fallback: number, dim: number): number => {
+    if (val === undefined || Number.isNaN(val)) return fallback;
+    return val > 1.0 ? val / dim : val;
+  };
+  const resolvedFacecam = facecamCrop
+    ? {
+        x: normCropVal(facecamCrop.x ?? facecamCrop.xPct, 0.0, srcW),
+        y: normCropVal(facecamCrop.y ?? facecamCrop.yPct, 0.0, srcH),
+        w: Math.max(0.05, normCropVal(facecamCrop.w ?? facecamCrop.wPct, 0.25, srcW)),
+        h: Math.max(0.05, normCropVal(facecamCrop.h ?? facecamCrop.hPct, 0.28, srcH)),
+      }
+    : null;
+  const resolvedGameplay = {
+    x: normCropVal(gameplayCrop?.x ?? gameplayCrop?.xPct, 0.22, srcW),
+    y: normCropVal(gameplayCrop?.y ?? gameplayCrop?.yPct, 0.0, srcH),
+    w: Math.max(0.1, normCropVal(gameplayCrop?.w ?? gameplayCrop?.wPct, 0.56, srcW)),
+    h: Math.max(0.1, normCropVal(gameplayCrop?.h ?? gameplayCrop?.hPct, 1.0, srcH)),
+  };
 
-  // Narrator tag Y anchor locked relative to framing/caption
-  const narratorTagY = isSplitLayout ? splitSeamY - 140 : captionAnchor.topPx - 140;
+  // Safe vertical bounds inside 1080x1920 canvas
+  const safeMinY = SAFE.top + 60; // 348px
+  const safeMaxY = height - SAFE.bottom - 40; // 1208px
+
+  // Dynamic collision-free hookY and captionY:
+  // - Push hookY BELOW top facecams so hooks never cover streamer's face or top system bar.
+  // - Push captionY ABOVE bottom facecams so captions never collide with bottom facecam.
+  const baseHookAnchor = preset.hookAnchor;
+  const baseCaptionAnchor = preset.captionAnchor;
+
+  let dynamicCaptionY = baseCaptionAnchor.topPx;
+  let dynamicHookY = baseHookAnchor.topPx;
+
+  if (isSplitLayout) {
+    if (facePosition === 'bottom') {
+      // Bottom facecam starts at splitSeamY
+      dynamicCaptionY = Math.max(safeMinY, Math.min(splitSeamY - 100, safeMaxY));
+      dynamicHookY = Math.max(safeMinY, Math.min(390, dynamicCaptionY - 140));
+    } else {
+      // Top facecam spans 0..splitSeamY; captions lock near seam, hook sits cleanly below top facecam & seam
+      dynamicCaptionY = Math.max(safeMinY, Math.min(safeMaxY, splitSeamY));
+      dynamicHookY = Math.min(safeMaxY, Math.max(safeMinY, dynamicCaptionY + 135));
+    }
+  } else if (preset.framing.type === 'full_game') {
+    if (resolvedFacecam) {
+      const fcTopPx = resolvedFacecam.y * height;
+      const fcBottomPx = (resolvedFacecam.y + resolvedFacecam.h) * height;
+      if (resolvedFacecam.y + resolvedFacecam.h <= 0.52) {
+        dynamicHookY = Math.min(safeMaxY, Math.max(baseHookAnchor.topPx, fcBottomPx + 80));
+      } else if (resolvedFacecam.y >= 0.45) {
+        dynamicCaptionY = Math.max(safeMinY, Math.min(baseCaptionAnchor.topPx, fcTopPx - 95));
+        dynamicHookY = Math.max(safeMinY, Math.min(baseHookAnchor.topPx, dynamicCaptionY - 150));
+      }
+    }
+    dynamicHookY = Math.max(safeMinY, Math.min(safeMaxY, dynamicHookY));
+    dynamicCaptionY = Math.max(safeMinY, Math.min(height - 320, dynamicCaptionY));
+  }
+
+  const hookAnchor = {
+    topPx: hookCard?.y ?? dynamicHookY,
+    maxWidthPx: hookCard?.maxWidth ?? baseHookAnchor.maxWidthPx,
+  };
+  const captionAnchor = {
+    topPx: dynamicCaptionY,
+    maxWidthPx: baseCaptionAnchor.maxWidthPx,
+  };
+
+  // Narrator tag Y anchor stays clear of top facecam and active captions
+  const narratorTagY = isSplitLayout
+    ? facePosition === 'bottom'
+      ? Math.max(safeMinY, dynamicCaptionY - 135)
+      : Math.min(safeMaxY, dynamicCaptionY + 125)
+    : dynamicHookY;
   const narratorTagColor = styleConfig?.layout?.narratorTagColor || '#00F0FF';
 
   // Resolved textStyle with defaults
@@ -292,31 +375,32 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
   // 3. Steady Camera
   const facecamZoom = 1.0;
 
-  // 4. Compute Cropping Geometry for 50/50 Split (1080x960 each pane)
+  // 4. Compute Cropping Geometry for Split Panes (supports 50/50 and 30/70)
   const paneW = PANE_W;
   const paneH = PANE_H;
-  const srcW = 1920;
-  const srcH = 1080;
+  const actualFacePaneH = isSplitLayout ? facePaneH : paneH;
+  const actualGamePaneH = isSplitLayout ? height - facePaneH : paneH;
 
-  const fcCropW = Math.max(40, facecamCrop.wPct * srcW);
-  const fcCropH = Math.max(40, facecamCrop.hPct * srcH);
-  const fcScale = Math.max(paneW / fcCropW, paneH / fcCropH);
+  const fcRef = resolvedFacecam || { x: 0.0, y: 0.0, w: 0.25, h: 0.28 };
+  const fcCropW = Math.max(40, fcRef.w * srcW);
+  const fcCropH = Math.max(40, fcRef.h * srcH);
+  const fcScale = Math.max(paneW / fcCropW, actualFacePaneH / fcCropH);
   const fcScaledW = srcW * fcScale;
   const fcScaledH = srcH * fcScale;
-  const fcCenterSrcX = (facecamCrop.xPct + facecamCrop.wPct / 2) * fcScaledW;
-  const fcCenterSrcY = (facecamCrop.yPct + facecamCrop.hPct / 2) * fcScaledH;
+  const fcCenterSrcX = (fcRef.x + fcRef.w / 2) * fcScaledW;
+  const fcCenterSrcY = (fcRef.y + fcRef.h / 2) * fcScaledH;
   const fcLeft = paneW / 2 - fcCenterSrcX;
-  const fcTop = paneH / 2 - fcCenterSrcY;
+  const fcTop = actualFacePaneH / 2 - fcCenterSrcY;
 
-  const gpCropW = Math.max(100, gameplayCrop.wPct * srcW);
-  const gpCropH = Math.max(100, gameplayCrop.hPct * srcH);
-  const gpScale = Math.max(paneW / gpCropW, paneH / gpCropH);
+  const gpCropW = Math.max(100, resolvedGameplay.w * srcW);
+  const gpCropH = Math.max(100, resolvedGameplay.h * srcH);
+  const gpScale = Math.max(paneW / gpCropW, actualGamePaneH / gpCropH);
   const gpScaledW = srcW * gpScale;
   const gpScaledH = srcH * gpScale;
-  const gpCenterSrcX = (gameplayCrop.xPct + gameplayCrop.wPct / 2) * gpScaledW;
-  const gpCenterSrcY = (gameplayCrop.yPct + gameplayCrop.hPct / 2) * gpScaledH;
+  const gpCenterSrcX = (resolvedGameplay.x + resolvedGameplay.w / 2) * gpScaledW;
+  const gpCenterSrcY = (resolvedGameplay.y + resolvedGameplay.h / 2) * gpScaledH;
   const gpLeft = paneW / 2 - gpCenterSrcX;
-  const gpTop = paneH / 2 - gpCenterSrcY;
+  const gpTop = actualGamePaneH / 2 - gpCenterSrcY;
 
   // Resolve caption component plugin
   const CaptionComponent = getCaptionComponent(styleConfig?.caption_style || styleConfig?.name);
@@ -560,22 +644,24 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
             </>
           ) : isSplitLayout ? (
           <>
-            {/* TOP PANE: TIGHT FACECAM ONLY (1080xsplitSeamY) */}
+            {/* FACECAM PANE (Top 0..splitSeamY or Bottom splitSeamY..height) - Edge-to-edge cover, ZERO grey gap */}
             <div
               style={{
                 position: 'absolute',
-                top: 0,
+                top: facePosition === 'bottom' ? splitSeamY : 0,
                 left: 0,
                 width: paneW,
-                height: splitSeamY,
+                height: facePaneH,
                 overflow: 'hidden',
-                backgroundColor: '#0A0A0A',
+                backgroundColor: '#000000',
               }}
             >
               <div
                 style={{
+                  position: 'relative',
                   width: '100%',
                   height: '100%',
+                  overflow: 'hidden',
                   transform: `scale(${facecamZoom})`,
                   transformOrigin: 'center center',
                 }}
@@ -587,8 +673,10 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                     trimBefore={startFrameOffset}
                     objectFit="cover"
                     style={{
-                      width: paneW,
-                      height: splitSeamY,
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      display: 'block',
                     }}
                   />
                 ) : (
@@ -596,12 +684,14 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                     src={staticFile(videoSrc)}
                     volume={0}
                     trimBefore={startFrameOffset}
+                    objectFit="cover"
                     style={{
                       position: 'absolute',
                       left: `${fcLeft}px`,
                       top: `${fcTop}px`,
                       width: `${fcScaledW}px`,
                       height: `${fcScaledH}px`,
+                      objectFit: 'cover',
                       maxWidth: 'none',
                       maxHeight: 'none',
                       minWidth: 'none',
@@ -611,33 +701,18 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                   />
                 )}
               </div>
-
-              {/* Edge vignette on facecam pane */}
-              <div
-                style={{
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
-                  width: paneW,
-                  height: splitSeamY,
-                  background:
-                    'radial-gradient(ellipse at center, rgba(0,0,0,0) 65%, rgba(0,0,0,0.28) 100%)',
-                  pointerEvents: 'none',
-                  zIndex: 5,
-                }}
-              />
             </div>
 
-            {/* BOTTOM PANE: GAMEPLAY WITH SIDECHAIN DUCKING */}
+            {/* GAMEPLAY PANE WITH SIDECHAIN DUCKING */}
             <div
               style={{
                 position: 'absolute',
-                top: splitSeamY,
+                top: facePosition === 'bottom' ? 0 : splitSeamY,
                 left: 0,
                 width: paneW,
-                height: height - splitSeamY,
+                height: height - facePaneH,
                 overflow: 'hidden',
-                backgroundColor: '#050505',
+                backgroundColor: '#000000',
               }}
             >
               {bottomVideoSrc && bottomVideoSrc.trim() ? (
@@ -647,8 +722,10 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                   trimBefore={startFrameOffset}
                   objectFit="cover"
                   style={{
-                    width: paneW,
-                    height: height - splitSeamY,
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'cover',
+                    display: 'block',
                   }}
                 />
               ) : (
@@ -656,12 +733,14 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                   src={staticFile(videoSrc)}
                   volume={currentGameplayVolume}
                   trimBefore={startFrameOffset}
+                  objectFit="cover"
                   style={{
                     position: 'absolute',
                     left: `${gpLeft}px`,
                     top: `${gpTop}px`,
                     width: `${gpScaledW}px`,
                     height: `${gpScaledH}px`,
+                    objectFit: 'cover',
                     maxWidth: 'none',
                     maxHeight: 'none',
                     minWidth: 'none',
@@ -672,21 +751,7 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
               )}
             </div>
 
-            {/* Seam Dark Gradient & Divider Bar (zIndex 10 and 11 so captions at 25 sit cleanly above) */}
-            <div
-              style={{
-                position: 'absolute',
-                top: splitSeamY - 110,
-                left: 0,
-                width: paneW,
-                height: 220,
-                background:
-                  'linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,0.72) 50%, rgba(0,0,0,0) 100%)',
-                zIndex: 10,
-                pointerEvents: 'none',
-              }}
-            />
-
+            {/* Crisp Hairline Seam Divider (Zero Grey Gap Bar) */}
             <div
               style={{
                 position: 'absolute',
@@ -991,6 +1056,23 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
             {effectiveWatermark}
           </span>
         </div>
+      ) : null}
+
+      {/* ---------------- 7. DEBUG SAFE ZONES (OFF BY DEFAULT) ---------------- */}
+      {showSafeZones ? (
+        <div
+          style={{
+            position: 'absolute',
+            top: SAFE.top,
+            left: SAFE.left,
+            width: width - SAFE.left - SAFE.right,
+            height: height - SAFE.top - SAFE.bottom,
+            border: '3px dashed #00F0FF',
+            boxSizing: 'border-box',
+            pointerEvents: 'none',
+            zIndex: 100,
+          }}
+        />
       ) : null}
     </div>
   );

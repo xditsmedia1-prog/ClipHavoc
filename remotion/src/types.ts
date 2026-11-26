@@ -33,10 +33,14 @@ export const ClimaxFreezeSchema = z.object({
 });
 
 export const CropSchema = z.object({
-  xPct: z.number(),
-  yPct: z.number(),
-  wPct: z.number(),
-  hPct: z.number(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  w: z.number().optional(),
+  h: z.number().optional(),
+  xPct: z.number().optional(),
+  yPct: z.number().optional(),
+  wPct: z.number().optional(),
+  hPct: z.number().optional(),
 });
 
 export const LayoutRangeSchema = z.object({
@@ -179,8 +183,10 @@ export const ClipManifestSchema = z.object({
   fps: z.number().default(60),
   gameBadge: z.string().default('GTA 6'),
   watermark: z.string().default('CLIPHAVOC'),
-  facecamCrop: CropSchema.default({ xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 }),
-  gameplayCrop: CropSchema.default({ xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 }),
+  facecamCrop: CropSchema.nullable().optional().default({ x: 0.0, y: 0.0, w: 0.25, h: 0.28, xPct: 0.0, yPct: 0.0, wPct: 0.25, hPct: 0.28 }),
+  faceSizePercent: z.number().min(10).max(90).optional(),
+  facePosition: z.enum(['top', 'bottom']).optional().default('top'),
+  gameplayCrop: CropSchema.default({ x: 0.22, y: 0.0, w: 0.56, h: 1.0, xPct: 0.22, yPct: 0.0, wPct: 0.56, hPct: 1.0 }),
   words: z.array(WordSchema).default([]),
   narratorTags: z.array(NarratorTagSchema).default([]),
   impacts: z.array(ImpactSchema).default([]),

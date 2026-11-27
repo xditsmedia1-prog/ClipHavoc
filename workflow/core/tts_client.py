@@ -27,19 +27,20 @@ from workflow.core.fast_ingest import apply_glossary, select_safe_whisper_model
 from workflow.media_utils import FFMPEG_BIN, get_whisper_model, load_audio_pcm, probe_media
 
 DEFAULT_KOKORO_URL = os.getenv("KOKORO_TTS_URL", "http://127.0.0.1:8880/dev/captioned_speech")
-DEFAULT_QWEN_PYTHON_CANDIDATES = (
-    os.getenv("QWEN_TTS_PYTHON", ""),
-    r"C:\tools\qwen-tts-env\.venv\Scripts\python.exe",
-    r"D:\tools\qwen-tts-env\.venv\Scripts\python.exe",
-)
 
 
 def resolve_qwen_python() -> str:
     """Return configured or auto-discovered Qwen3-TTS Python executable path."""
-    for cand in DEFAULT_QWEN_PYTHON_CANDIDATES:
+    explicit = os.getenv("QWEN_TTS_PYTHON", "").strip()
+    if explicit:
+        return explicit
+    for cand in (
+        r"C:\tools\qwen-tts-env\.venv\Scripts\python.exe",
+        r"D:\tools\qwen-tts-env\.venv\Scripts\python.exe",
+    ):
         if cand and os.path.isfile(cand):
             return cand
-    return r"D:\tools\qwen-tts-env\.venv\Scripts\python.exe"
+    return ""
 
 
 DEFAULT_QWEN_PYTHON = resolve_qwen_python()
@@ -263,8 +264,8 @@ def synthesize_story_beats(
 
         # Locate external venv Python
         qwen_python = resolve_qwen_python()
-        if not os.path.isfile(qwen_python):
-            print(f"[tts_client:qwen3:warning] Qwen Python not found ({qwen_python}). Trying system python.")
+        if not qwen_python or not os.path.isfile(qwen_python):
+            print(f"[tts_client:qwen3:warning] Qwen Python not found ({qwen_python or 'unset'}). Trying system python.")
             qwen_python = sys.executable
 
         worker_script = os.path.join(os.path.dirname(__file__), "qwen_clone_worker.py")

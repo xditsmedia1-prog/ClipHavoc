@@ -13,7 +13,6 @@
     "intent": "",
     "use_when": "",
     "avoid_when": "",
-    "abs_path": "F:\\ClipHavoc\\assets\\sfx\\comedy\\pop.wav",
     "sha256": "99d73473341a83f58daa09c510a650127ea2583d65e45d75a493e99d90227953"
   },
   "26db58b6e1abcae7f3df3b98cb59a00faae866d2272aac8ca2bc805bd3dbd4cf": {
@@ -30,7 +29,6 @@
     "intent": "",
     "use_when": "",
     "avoid_when": "",
-    "abs_path": "F:\\ClipHavoc\\assets\\sfx\\impacts\\impact_boom.wav",
     "sha256": "26db58b6e1abcae7f3df3b98cb59a00faae866d2272aac8ca2bc805bd3dbd4cf"
   },
   "610e2870b60954f41a93ade308d0d972633cc6db73222934ca15256fe2346c42": {
@@ -47,7 +45,6 @@
     "intent": "",
     "use_when": "",
     "avoid_when": "",
-    "abs_path": "F:\\ClipHavoc\\assets\\sfx\\impacts\\sub_boom.wav",
     "sha256": "610e2870b60954f41a93ade308d0d972633cc6db73222934ca15256fe2346c42"
   },
   "bf5cdee713429b9603f2d609b449a532e3db88739ed4ad1a5218f52faa6b5b9f": {
@@ -64,7 +61,6 @@
     "intent": "",
     "use_when": "",
     "avoid_when": "",
-    "abs_path": "F:\\ClipHavoc\\assets\\sfx\\risers\\riser.wav",
     "sha256": "bf5cdee713429b9603f2d609b449a532e3db88739ed4ad1a5218f52faa6b5b9f"
   },
   "981c945715c108b8251063156a657477c8d6a776d4eae733aee03b25b4c8c78b": {
@@ -81,7 +77,6 @@
     "intent": "",
     "use_when": "",
     "avoid_when": "",
-    "abs_path": "F:\\ClipHavoc\\assets\\sfx\\transitions\\bell_ding.wav",
     "sha256": "981c945715c108b8251063156a657477c8d6a776d4eae733aee03b25b4c8c78b"
   },
   "d88c4255c65040858493a32be4a962e0a174094e8156d563bab30aeaf06413a1": {
@@ -98,7 +93,6 @@
     "intent": "",
     "use_when": "",
     "avoid_when": "",
-    "abs_path": "F:\\ClipHavoc\\assets\\sfx\\whooshes\\whoosh.wav",
     "sha256": "d88c4255c65040858493a32be4a962e0a174094e8156d563bab30aeaf06413a1"
   }
 }

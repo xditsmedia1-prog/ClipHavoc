@@ -7,15 +7,11 @@ export default defineConfig({
   publicDir: path.resolve(__dirname, '../remotion/public'),
   resolve: {
     alias: {
-      '@remotion-src': path.resolve(__dirname, '../remotion/src'),
       '@': path.resolve(__dirname, './src'),
-      'remotion': path.resolve(__dirname, './node_modules/remotion'),
-      '@remotion/player': path.resolve(__dirname, './node_modules/@remotion/player'),
-      '@remotion/media': path.resolve(__dirname, './node_modules/@remotion/media'),
       'react': path.resolve(__dirname, './node_modules/react'),
       'react-dom': path.resolve(__dirname, './node_modules/react-dom'),
     },
-    dedupe: ['remotion', '@remotion/player', '@remotion/media', 'react', 'react-dom'],
+    dedupe: ['react', 'react-dom'],
   },
   server: {
     port: 5173,

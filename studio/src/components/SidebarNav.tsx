@@ -87,7 +87,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
                 <motion.span
                   layoutId="studio-nav-pill"
                   transition={{ type: 'spring', stiffness: 420, damping: 34 }}
-                  className="absolute inset-0 rounded-xl bg-amber-500/12 border border-amber-500/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                  className="absolute inset-0 rounded-xl bg-amber-500/[0.12] border border-amber-500/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
                 />
               )}
               <span className="relative z-10 flex items-center gap-2.5 truncate">

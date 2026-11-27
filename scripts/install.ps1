@@ -11,6 +11,8 @@
 param(
     [switch]$NonInteractive,
     [switch]$SkipShortcut,
+    [switch]$SetUserEnv,
+    [switch]$SkipModelDownload,
     [string]$CacheRoot = ""
 )
 
@@ -29,6 +31,21 @@ function Write-Step([string]$Tag, [string]$Text, [string]$Color = "Yellow") {
     Write-Host "[$Tag] $Text" -ForegroundColor $Color
 }
 
+function Invoke-NativeLines([string]$Exe, [string[]]$NativeArgs) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $raw = & $Exe @NativeArgs 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return @{
+        Code  = $code
+        Lines = @($raw | ForEach-Object { "$_" })
+    }
+}
+
 function Resolve-CompatiblePython {
     # Prefer Python 3.12 -> 3.11 -> 3.10 via py launcher, then fall back to python on PATH.
     $candidates = @(
@@ -43,19 +60,20 @@ function Resolve-CompatiblePython {
         $cmd = Get-Command $cand.Exe -ErrorAction SilentlyContinue
         if (-not $cmd) { continue }
         try {
-            $verArgs = @($cand.Args) + @("-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
-            $verOut = (& $cand.Exe @verArgs 2>$null | Select-Object -First 1)
-            if ($LASTEXITCODE -ne 0 -or -not $verOut) { continue }
-            $verStr = $verOut.Trim()
-            $parts = $verStr.Split(".")
-            if ($parts.Length -ge 2) {
-                $maj = [int]$parts[0]
-                $min = [int]$parts[1]
+            $ver = Invoke-NativeLines -Exe $cand.Exe -NativeArgs (@($cand.Args) + @("--version"))
+            if ($ver.Code -ne 0 -or $ver.Lines.Count -eq 0) { continue }
+            $firstLine = "$($ver.Lines[0])".Trim()
+            if ($firstLine -match "(\d+)\.(\d+)(?:\.\d+)?") {
+                $maj = [int]$matches[1]
+                $min = [int]$matches[2]
                 if ($maj -eq 3 -and $min -ge 10 -and $min -le 12) {
-                    $exePathArgs = @($cand.Args) + @("-c", "import sys; print(sys.executable)")
-                    $resolvedPath = (& $cand.Exe @exePathArgs 2>$null | Select-Object -First 1).Trim()
+                    $verStr = "$maj.$min"
+                    $exeRes = Invoke-NativeLines -Exe $cand.Exe -NativeArgs (@($cand.Args) + @("-c", "import sys; print(sys.executable)"))
+                    if ($exeRes.Code -ne 0 -or $exeRes.Lines.Count -eq 0) { continue }
+                    $resolvedPath = "$($exeRes.Lines[0])".Trim()
+                    if (-not $resolvedPath) { continue }
                     return @{
-                        Display = "$($cand.Exe) $($cand.Args -join ' ') (Python $verStr)"
+                        Display = "$($cand.Exe) $($cand.Args -join ' ') (Python $verStr)".Trim()
                         ExePath = $resolvedPath
                         Version = $verStr
                     }
@@ -135,11 +153,14 @@ Write-Step "OK" "Python detected: $($pyInfo.Display) -> $($pyInfo.ExePath)" "Gre
 $nodeOk = $false
 $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
 if ($nodeCmd) {
-    $nodeVerRaw = (& node -v 2>$null | Select-Object -First 1).Trim().TrimStart("v")
-    $nodeMajor = [int]($nodeVerRaw.Split(".")[0])
-    if ($nodeMajor -ge 18) {
-        $nodeOk = $true
-        Write-Step "OK" "Node.js detected: v$nodeVerRaw" "Green"
+    $nodeRes = Invoke-NativeLines -Exe "node" -NativeArgs @("-v")
+    if ($nodeRes.Code -eq 0 -and $nodeRes.Lines.Count -gt 0) {
+        $nodeVerRaw = "$($nodeRes.Lines[0])".Trim().TrimStart("v")
+        $nodeMajor = [int]($nodeVerRaw.Split(".")[0])
+        if ($nodeMajor -ge 18) {
+            $nodeOk = $true
+            Write-Step "OK" "Node.js detected: v$nodeVerRaw" "Green"
+        }
     }
 }
 if (-not $nodeOk) {
@@ -147,9 +168,12 @@ if (-not $nodeOk) {
     if ($installed) {
         $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
         if ($nodeCmd) {
-            $nodeVerRaw = (& node -v 2>$null | Select-Object -First 1).Trim().TrimStart("v")
-            $nodeMajor = [int]($nodeVerRaw.Split(".")[0])
-            if ($nodeMajor -ge 18) { $nodeOk = $true }
+            $nodeRes = Invoke-NativeLines -Exe "node" -NativeArgs @("-v")
+            if ($nodeRes.Code -eq 0 -and $nodeRes.Lines.Count -gt 0) {
+                $nodeVerRaw = "$($nodeRes.Lines[0])".Trim().TrimStart("v")
+                $nodeMajor = [int]($nodeVerRaw.Split(".")[0])
+                if ($nodeMajor -ge 18) { $nodeOk = $true }
+            }
         }
     }
     if (-not $nodeOk) {
@@ -165,6 +189,14 @@ if (-not $npmCmd) {
     throw "npm was not found on PATH. Ensure Node.js is installed correctly."
 }
 
+$npxCmd = Get-Command npx.cmd -ErrorAction SilentlyContinue
+if (-not $npxCmd) {
+    $npxCmd = Get-Command npx -ErrorAction SilentlyContinue
+}
+if (-not $npxCmd) {
+    throw "npx was not found on PATH. Ensure Node.js is installed correctly."
+}
+
 $ffmpegOk = [bool](Get-Command ffmpeg -ErrorAction SilentlyContinue)
 if (-not $ffmpegOk) {
     $installed = Invoke-WingetPrompt -ToolName "FFmpeg" -WingetId "Gyan.FFmpeg" -DownloadUrl "https://www.gyan.dev/ffmpeg/builds/"
@@ -176,6 +208,19 @@ if (-not $ffmpegOk) {
     }
 }
 Write-Step "OK" "FFmpeg detected on PATH." "Green"
+
+$nvidiaSmiCmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if ($nvidiaSmiCmd) {
+    $gpuRes = Invoke-NativeLines -Exe $nvidiaSmiCmd.Source -NativeArgs @("--query-gpu=name,memory.total", "--format=csv,noheader")
+    if ($gpuRes.Code -eq 0 -and $gpuRes.Lines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace("$($gpuRes.Lines[0])")) {
+        $gpuLabel = "$($gpuRes.Lines[0])".Trim()
+        Write-Step "OK" "NVIDIA GPU detected: $gpuLabel (CUDA Whisper + h264_nvenc supported)." "Green"
+    } else {
+        Write-Step "INFO" "nvidia-smi returned no active GPU -> ClipHavoc will run cleanly in CPU fallback mode (base/small Whisper + libx264)." "Yellow"
+    }
+} else {
+    Write-Step "INFO" "nvidia-smi not found -> ClipHavoc will run cleanly in CPU fallback mode (base/small Whisper + libx264)." "Yellow"
+}
 
 # ------------------------------------------------------------------
 # 2. Configure AI Cache Location (HF_HOME & TORCH_HOME)
@@ -202,9 +247,22 @@ New-Item -ItemType Directory -Force -Path $torchCacheDir | Out-Null
 
 $env:HF_HOME = $hfCacheDir
 $env:TORCH_HOME = $torchCacheDir
-[Environment]::SetEnvironmentVariable("HF_HOME", $hfCacheDir, "User")
-[Environment]::SetEnvironmentVariable("TORCH_HOME", $torchCacheDir, "User")
-Write-Step "OK" "AI cache set -> HF_HOME=$hfCacheDir | TORCH_HOME=$torchCacheDir" "Green"
+$shouldSetUserEnv = $false
+if ($SetUserEnv) {
+    $shouldSetUserEnv = $true
+} elseif (-not $NonInteractive) {
+    $ansUserEnv = Read-Host "  Also save HF_HOME & TORCH_HOME to Windows User environment variables? [y/N]"
+    if ($ansUserEnv -match "^(?i)y(es)?$") {
+        $shouldSetUserEnv = $true
+    }
+}
+if ($shouldSetUserEnv) {
+    [Environment]::SetEnvironmentVariable("HF_HOME", $hfCacheDir, "User")
+    [Environment]::SetEnvironmentVariable("TORCH_HOME", $torchCacheDir, "User")
+    Write-Step "OK" "AI cache persisted (User env + .env) -> HF_HOME=$hfCacheDir | TORCH_HOME=$torchCacheDir" "Green"
+} else {
+    Write-Step "OK" "AI cache configured (local .env only) -> HF_HOME=$hfCacheDir | TORCH_HOME=$torchCacheDir" "Green"
+}
 
 # ------------------------------------------------------------------
 # 3. Create .env from .env.example & inject cache vars cleanly
@@ -246,6 +304,22 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to upgrade pip inside .venv." }
 if ($LASTEXITCODE -ne 0) { throw "Failed to install Python requirements." }
 Write-Step "OK" "Python dependencies installed in .venv." "Green"
 
+if ($SkipModelDownload) {
+    Write-Step "SKIP" "Skipping faster-whisper base pre-download (-SkipModelDownload)." "Yellow"
+} else {
+    Write-Step "MODEL" "Pre-downloading faster-whisper 'base' into $hfCacheDir (non-fatal)..."
+    try {
+        & $venvPython -c "import os; os.environ['HF_HOME'] = r'$hfCacheDir'; from faster_whisper.utils import download_model; path = download_model('base'); print('Cached base model:', path)"
+        if ($LASTEXITCODE -eq 0) {
+            Write-Step "OK" "faster-whisper 'base' ready in $hfCacheDir." "Green"
+        } else {
+            Write-Step "WARN" "Optional faster-whisper 'base' pre-download returned exit code $LASTEXITCODE (non-fatal; will download on first run)." "Yellow"
+        }
+    } catch {
+        Write-Step "WARN" "Optional faster-whisper 'base' pre-download failed (non-fatal): $_" "Yellow"
+    }
+}
+
 # ------------------------------------------------------------------
 # 5. Install Node Dependencies & Build Studio Frontend
 # ------------------------------------------------------------------
@@ -254,12 +328,28 @@ Write-Step "5/6" "Installing Remotion & Studio Node dependencies..."
 $remotionDir = Join-Path $RepoRoot "remotion"
 Push-Location $remotionDir
 try {
-    if (Test-Path (Join-Path $remotionDir "package-lock.json")) {
-        & $npmCmd.Source ci
-    } else {
+    Write-Step "NPM" "Installing Remotion dependencies (npm.cmd install)..."
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
         & $npmCmd.Source install
+        $npmExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
-    if ($LASTEXITCODE -ne 0) { throw "npm install failed in remotion/." }
+    if ($npmExit -ne 0) { throw "npm.cmd install failed in remotion/." }
+
+    Write-Step "BROWSER" "Ensuring Remotion Chrome Headless Shell (npx.cmd remotion browser ensure)..."
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $npxCmd.Source remotion browser ensure
+        $browserExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($browserExit -ne 0) { throw "npx.cmd remotion browser ensure failed in remotion/." }
+    Write-Step "OK" "Remotion Chrome Headless Shell ready." "Green"
 } finally {
     Pop-Location
 }

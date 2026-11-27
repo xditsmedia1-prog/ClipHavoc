@@ -123,7 +123,7 @@ const SpotlightCard = ({
 
   useEffect(() => {
     wakeRef.current?.();
-  });
+  }, [ambient, spotlightColor, intensity, spotlightSize, softness, shape, borderGlow, grain, theme]);
 
   useEffect(() => {
     const root = rootRef.current;

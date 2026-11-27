@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -37,7 +37,8 @@ interface CreateClipsViewProps {
   settings: StudioSettingsResponse | null;
   showSafeZones: boolean;
   onToggleSafeZones: () => void;
-  prefillInput?: { url: string; streamer?: string; ts: number } | null;
+  prefillInput?: { url: string; streamer?: string; gameTag?: string; ts: number } | null;
+  onPrefillConsumed?: () => void;
   onSubmitJob: (payload: CreateJobPayload) => Promise<void>;
 }
 
@@ -84,6 +85,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   showSafeZones,
   onToggleSafeZones,
   prefillInput,
+  onPrefillConsumed,
   onSubmitJob,
 }) => {
   const [mode, setMode] = useState<ModeId>('stream_clip');
@@ -95,6 +97,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   const [topic, setTopic] = useState<string>('');
   const [streamer, setStreamer] = useState<string>('');
   const [hookText, setHookText] = useState<string>('');
+  const [gameBadge, setGameBadge] = useState<string>('');
 
   // Draft-first & multi-clip count controls
   const [clipCount, setClipCount] = useState<number>(3);
@@ -111,6 +114,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
 
   const [captionStyle, setCaptionStyle] = useState<CaptionStyleId>('viral_pop');
   const [layoutPreset, setLayoutPreset] = useState<LayoutPresetId>('split_50_50');
+  const [spokenLanguage, setSpokenLanguage] = useState<'auto' | 'en' | 'hinglish'>('auto');
   const [isRailCollapsed, setIsRailCollapsed] = useState<boolean>(false);
   const [isAdvancedOpen, setIsAdvancedOpen] = useState<boolean>(false);
 
@@ -131,13 +135,38 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   const [isUploading, setIsUploading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const dirtySettingsRef = useRef<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const s = settings?.settings;
+    if (!s) return;
+    if (!dirtySettingsRef.current.cookiesFromBrowser) {
+      setCookiesFromBrowser(s.default_cookie_browser || 'none');
+    }
+    if (!dirtySettingsRef.current.wordsToAvoid) {
+      setWordsToAvoid(s.words_to_avoid || '');
+    }
+    if (!dirtySettingsRef.current.ttsEngine) {
+      setTtsEngine(s.default_tts_engine || 'qwen3');
+    }
+    if (!dirtySettingsRef.current.voiceRef) {
+      setVoiceRef(s.default_voice_ref || '');
+    }
+    if (!dirtySettingsRef.current.qwenModel) {
+      setQwenModel(s.default_qwen_model || '1.7b');
+    }
+  }, [settings]);
 
   useEffect(() => {
     if (prefillInput?.url) {
+      setMode('stream_clip');
+      setLayoutPreset('split_50_50');
       setInputSource(prefillInput.url);
       if (prefillInput.streamer) setStreamer(prefillInput.streamer);
+      setGameBadge(prefillInput.gameTag || '');
+      onPrefillConsumed?.();
     }
-  }, [prefillInput]);
+  }, [prefillInput, onPrefillConsumed]);
 
   const creatorNames = Object.keys(creators);
 
@@ -159,7 +188,13 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   };
 
   const toggleFeature = (key: keyof CreateFeatureFlags) => {
-    setFeatures((prev) => ({ ...prev, [key]: !prev[key] }));
+    setFeatures((prev) => {
+      const nextVal = !prev[key];
+      if (key === 'hinglish_captions') {
+        setSpokenLanguage(nextVal ? 'auto' : 'en');
+      }
+      return { ...prev, [key]: nextVal };
+    });
   };
 
   const handleLocalUpload = async (e: React.ChangeEvent<HTMLInputElement>, target: 'a' | 'b') => {
@@ -199,6 +234,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         clip_count: safeCount,
         streamer: streamer.trim() || undefined,
         hook_text: hookText.trim() || undefined,
+        game_badge: gameBadge.trim() || undefined,
         start: startSec ? Number(startSec) : undefined,
         end: endSec ? Number(endSec) : undefined,
         window_sec: windowSec ? Number(windowSec) : 35,
@@ -210,7 +246,8 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         audio_source: mode === 'comparison_split' ? audioSource : undefined,
         topic: mode === 'faceless_guide' ? topic.trim() || undefined : undefined,
         words_to_avoid: wordsToAvoid.trim() || undefined,
-        cookies_from_browser: cookiesFromBrowser !== 'none' ? cookiesFromBrowser : undefined,
+        spoken_language: features.hinglish_captions ? spokenLanguage : 'en',
+        cookies_from_browser: cookiesFromBrowser || 'none',
         tts_engine: mode === 'faceless_guide' || mode === 'comparison_split' ? ttsEngine : undefined,
         voice_ref: voiceRef.trim() || undefined,
         qwen_model: qwenModel,
@@ -302,7 +339,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
             </label>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
               <label className="block text-[11px] font-medium text-zinc-400 mb-1">
                 Streamer / Creator Profile (optional)
@@ -311,7 +348,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                 list="cliphavoc-creators"
                 value={streamer}
                 onChange={(e) => setStreamer(e.target.value)}
-                placeholder="Auto-detect or choose (e.g. Mythpat, IShowSpeed)"
+                placeholder="Auto-detect or choose (e.g. Mythpat)"
                 className="w-full px-3 py-2 rounded-xl bg-dark-control border border-white/10 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-500/60"
               />
               <datalist id="cliphavoc-creators">
@@ -346,6 +383,25 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                 />
               </div>
             )}
+
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                Spoken Language Route
+              </label>
+              <select
+                value={spokenLanguage}
+                onChange={(e) => {
+                  const val = e.target.value as 'auto' | 'en' | 'hinglish';
+                  setSpokenLanguage(val);
+                  setFeatures((prev) => ({ ...prev, hinglish_captions: val !== 'en' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl bg-dark-control border border-white/10 text-sm text-white focus:outline-none focus:border-amber-500/60"
+              >
+                <option value="auto">Auto-Detect (English / Hinglish)</option>
+                <option value="en">English only</option>
+                <option value="hinglish">Hindi -&gt; Hinglish</option>
+              </select>
+            </div>
           </div>
 
           {mode === 'comparison_split' && (
@@ -484,7 +540,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                   onClick={() => handleQualitySelect(qp.id)}
                   className={`text-left p-3 rounded-xl border transition ${
                     active
-                      ? 'bg-amber-500/12 border-amber-500/55 text-white'
+                      ? 'bg-amber-500/[0.12] border-amber-500/55 text-white'
                       : 'bg-dark-control border-white/[0.08] text-zinc-300 hover:border-white/[0.18]'
                   }`}
                 >
@@ -545,7 +601,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                 <label className="block text-zinc-400 mb-1">Cookie Browser (yt-dlp)</label>
                 <select
                   value={cookiesFromBrowser}
-                  onChange={(e) => setCookiesFromBrowser(e.target.value)}
+                  onChange={(e) => {
+                    dirtySettingsRef.current.cookiesFromBrowser = true;
+                    setCookiesFromBrowser(e.target.value);
+                  }}
                   className="w-full px-3 py-2 rounded-xl bg-dark-control border border-white/10 text-white"
                 >
                   <option value="none">None / cookies.txt</option>
@@ -561,7 +620,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                 <input
                   type="text"
                   value={wordsToAvoid}
-                  onChange={(e) => setWordsToAvoid(e.target.value)}
+                  onChange={(e) => {
+                    dirtySettingsRef.current.wordsToAvoid = true;
+                    setWordsToAvoid(e.target.value);
+                  }}
                   placeholder="sponsor, subscribe, ad"
                   className="w-full px-3 py-2 rounded-xl bg-dark-control border border-white/10 text-white"
                 />
@@ -635,7 +697,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                     <label className="block text-zinc-400 mb-1">TTS Voice Engine</label>
                     <select
                       value={ttsEngine}
-                      onChange={(e) => setTtsEngine(e.target.value)}
+                      onChange={(e) => {
+                        dirtySettingsRef.current.ttsEngine = true;
+                        setTtsEngine(e.target.value);
+                      }}
                       className="w-full px-3 py-2 rounded-xl bg-dark-control border border-white/10 text-white"
                     >
                       <option value="qwen3">Qwen3-TTS (Cloned Voice)</option>
@@ -648,7 +713,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                     <div className="flex gap-2">
                       <select
                         value={qwenModel}
-                        onChange={(e) => setQwenModel(e.target.value)}
+                        onChange={(e) => {
+                          dirtySettingsRef.current.qwenModel = true;
+                          setQwenModel(e.target.value);
+                        }}
                         className="w-24 px-2 py-2 rounded-xl bg-dark-control border border-white/10 text-white"
                       >
                         <option value="1.7b">1.7B</option>
@@ -657,7 +725,10 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
                       <input
                         type="text"
                         value={voiceRef}
-                        onChange={(e) => setVoiceRef(e.target.value)}
+                        onChange={(e) => {
+                          dirtySettingsRef.current.voiceRef = true;
+                          setVoiceRef(e.target.value);
+                        }}
                         placeholder="assets/voices/narrator.wav"
                         className="flex-1 px-2.5 py-2 rounded-xl bg-dark-control border border-white/10 text-white"
                       />
@@ -716,6 +787,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
             layoutPreset={layoutPreset}
             mode={mode}
             hookText={hookText}
+            gameBadge={gameBadge || 'GTA 6'}
             labelA={labelA}
             labelB={labelB}
             showSafeZones={showSafeZones}

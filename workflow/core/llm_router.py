@@ -12,7 +12,10 @@ Logs provider, model, prompt_tokens, and completion_tokens on every call.
 import os
 import sys
 import json
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 import time
 import urllib.request
 import urllib.error
@@ -27,11 +30,29 @@ dotenv.load_dotenv(os.path.join(_REPO_ROOT, ".env"))
 
 # Model defaults by task
 DEFAULT_MODELS = {
-    "director": os.getenv("DIRECTOR_MODEL", "gemini-3.8-flash"),
+    "director": os.getenv("DIRECTOR_MODEL", "gemini-2.5-flash"),
     "fast_json": os.getenv("FAST_JSON_MODEL", "gemini-2.5-flash"),
     "vision": os.getenv("VISION_MODEL", "gemini-2.5-flash"),
     "fallback": os.getenv("FALLBACK_MODEL", "llama3.1"),
 }
+
+_STABLE_GEMINI_MODELS = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash")
+
+
+def _load_preferred_llm_provider() -> str:
+    """Read default_llm_provider from profiles/studio_settings.json if configured."""
+    settings_path = os.path.join(_REPO_ROOT, "profiles", "studio_settings.json")
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                pref = str(data.get("default_llm_provider") or "auto").strip().lower()
+                if pref in ("auto", "gemini", "groq", "openai", "ollama"):
+                    return pref
+        except Exception as exc:
+            logger.warning("Failed reading LLM provider preference from %s: %s", settings_path, exc)
+    return "auto"
 
 # Optional genai import
 try:
@@ -61,7 +82,7 @@ def _call_gemini_rest(
 ) -> Tuple[str, int, int]:
     """Pure-stdlib REST fallback when google.genai SDK is unavailable."""
     candidates = [model]
-    for alt in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+    for alt in _STABLE_GEMINI_MODELS:
         if alt not in candidates:
             candidates.append(alt)
 
@@ -141,9 +162,9 @@ def _call_gemini(
 
     config = types.GenerateContentConfig(**cfg_kwargs)
 
-    # Try requested model, and if 404/deprecated, try gemini-3.8-flash / gemini-flash-latest
+    # Try requested model, and if 404/deprecated, fall back to standard stable Gemini models
     candidates = [model]
-    for alt in ["gemini-3.8-flash", "gemini-flash-latest"]:
+    for alt in _STABLE_GEMINI_MODELS:
         if alt not in candidates:
             candidates.append(alt)
 
@@ -293,90 +314,103 @@ def complete(
     max_tokens: int = 2048
 ) -> str:
     """
-    Task-based LLM completion with automatic multi-provider failover:
-    Gemini -> Groq / OpenAI -> local Ollama.
+    Task-based LLM completion with automatic multi-provider failover,
+    honoring default_llm_provider in profiles/studio_settings.json.
     """
     target_model = os.getenv(
         f"{task.upper()}_MODEL",
         DEFAULT_MODELS.get(task, DEFAULT_MODELS["director"])
     )
 
+    pref = _load_preferred_llm_provider()
+    base_order = ["gemini", "groq", "openai", "ollama"]
+    provider_order = (
+        [pref] + [p for p in base_order if p != pref]
+        if pref in base_order
+        else base_order
+    )
+
     errors: List[str] = []
 
-    # 1. Attempt Gemini
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    if gemini_key:
-        try:
-            text, p_tok, c_tok = _call_gemini(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                model=target_model,
-                response_json=response_json,
-                temperature=temperature,
-                max_tokens=max_tokens
-            )
-            _log_usage("gemini", target_model, p_tok, c_tok)
-            return text
-        except Exception as e:
-            errors.append(f"gemini({target_model}): {e}")
-            print(f"[llm_router:warning] Gemini call failed ({e}); failing over to next provider...")
+    for provider in provider_order:
+        if provider == "gemini":
+            gemini_key = os.getenv("GEMINI_API_KEY")
+            if not gemini_key:
+                continue
+            try:
+                text, p_tok, c_tok = _call_gemini(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    model=target_model,
+                    response_json=response_json,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
+                _log_usage("gemini", target_model, p_tok, c_tok)
+                return text
+            except Exception as e:
+                errors.append(f"gemini({target_model}): {e}")
+                print(f"[llm_router:warning] Gemini call failed ({e}); failing over to next provider...")
 
-    # 2. Attempt Groq / OpenAI-compatible
-    groq_key = os.getenv("GROQ_API_KEY")
-    if groq_key:
-        try:
-            groq_m = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-            text, p_tok, c_tok = _call_groq(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                model=groq_m,
-                response_json=response_json,
-                temperature=temperature,
-                max_tokens=max_tokens
-            )
-            _log_usage("groq", groq_m, p_tok, c_tok)
-            return text
-        except Exception as e:
-            errors.append(f"groq: {e}")
-            print(f"[llm_router:warning] Groq call failed ({e}); failing over to next provider...")
+        elif provider == "groq":
+            groq_key = os.getenv("GROQ_API_KEY")
+            if not groq_key:
+                continue
+            try:
+                groq_m = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+                text, p_tok, c_tok = _call_groq(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    model=groq_m,
+                    response_json=response_json,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
+                _log_usage("groq", groq_m, p_tok, c_tok)
+                return text
+            except Exception as e:
+                errors.append(f"groq: {e}")
+                print(f"[llm_router:warning] Groq call failed ({e}); failing over to next provider...")
 
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        try:
-            endpoint = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
-            oai_m = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-            text, p_tok, c_tok = _call_openai_compatible(
-                prompt=prompt,
-                system_prompt=system_prompt,
-                model=oai_m,
-                response_json=response_json,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                endpoint=endpoint,
-                api_key=openai_key,
-                provider_name="openai"
-            )
-            _log_usage("openai", oai_m, p_tok, c_tok)
-            return text
-        except Exception as e:
-            errors.append(f"openai: {e}")
-            print(f"[llm_router:warning] OpenAI call failed ({e}); failing over to Ollama...")
+        elif provider == "openai":
+            openai_key = os.getenv("OPENAI_API_KEY")
+            if not openai_key:
+                continue
+            try:
+                endpoint = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+                oai_m = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+                text, p_tok, c_tok = _call_openai_compatible(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    model=oai_m,
+                    response_json=response_json,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    endpoint=endpoint,
+                    api_key=openai_key,
+                    provider_name="openai"
+                )
+                _log_usage("openai", oai_m, p_tok, c_tok)
+                return text
+            except Exception as e:
+                errors.append(f"openai: {e}")
+                print(f"[llm_router:warning] OpenAI call failed ({e}); failing over to next provider...")
 
-    # 3. Attempt Ollama (Local)
-    try:
-        ollama_m = os.getenv("OLLAMA_MODEL", DEFAULT_MODELS.get("fallback", "llama3.1"))
-        text, p_tok, c_tok = _call_ollama(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            model=ollama_m,
-            response_json=response_json,
-            temperature=temperature,
-            max_tokens=max_tokens
-        )
-        _log_usage("ollama", ollama_m, p_tok, c_tok)
-        return text
-    except Exception as e:
-        errors.append(f"ollama: {e}")
+        elif provider == "ollama":
+            try:
+                ollama_m = os.getenv("OLLAMA_MODEL", DEFAULT_MODELS.get("fallback", "llama3.1"))
+                text, p_tok, c_tok = _call_ollama(
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    model=ollama_m,
+                    response_json=response_json,
+                    temperature=temperature,
+                    max_tokens=max_tokens
+                )
+                _log_usage("ollama", ollama_m, p_tok, c_tok)
+                return text
+            except Exception as e:
+                errors.append(f"ollama: {e}")
 
     raise RuntimeError(f"All LLM providers failed. Errors: {'; '.join(errors)}")
 
@@ -677,10 +711,12 @@ def generate_verified_hook(
     game_hint: str = "",
     llm_fn: Optional[Any] = None,
     no_ai: bool = False,
+    route: str = "hinglish",
 ) -> Dict[str, Any]:
     """
     Generate a punchy short-form hook + highlight words via llm_router and enforce
     the anti-hallucination gate before returning.
+    Adapts prompt tone to English vs Romanized Hinglish based on resolved route.
     """
     if not clip_words:
         return {
@@ -696,14 +732,24 @@ def generate_verified_hook(
         fallback = _extract_real_spoken_line(clip_words)
         return verify_hook_and_highlights(fallback, fallback, [], clip_words)
 
-    system_prompt = (
-        "You write punchy 3-7 word hooks for gaming Shorts based STRICTLY on the spoken clip transcript. "
-        "NEVER invent events, names, or numbers not present in the transcript. "
-        "Return strict JSON: {\"hook\": \"...\", \"evidence\": \"verbatim quote from transcript\", \"highlight_words\": [\"word1\", \"word2\"]}."
-    )
+    eff_route = (route or "hinglish").strip().lower()
+    if eff_route == "english":
+        system_prompt = (
+            "You write crisp, punchy 3-7 word native English hooks for gaming Shorts based STRICTLY on the spoken clip transcript. "
+            "Use sharp native English gamer phrasing without adding Hindi slang or translating words. "
+            "NEVER invent events, names, or numbers not present in the transcript. "
+            "Return strict JSON: {\"hook\": \"...\", \"evidence\": \"verbatim quote from transcript\", \"highlight_words\": [\"word1\", \"word2\"]}."
+        )
+    else:
+        system_prompt = (
+            "You write punchy 3-7 word Romanized Hinglish chat-style hooks for gaming Shorts based STRICTLY on the spoken clip transcript. "
+            "Match natural Hinglish creator energy (Latin script only, zero Devanagari) without inventing events, names, or numbers not in the transcript. "
+            "Return strict JSON: {\"hook\": \"...\", \"evidence\": \"verbatim quote from transcript\", \"highlight_words\": [\"word1\", \"word2\"]}."
+        )
     hint_line = f"Game Context: {game_hint}\n" if game_hint else ""
     user_prompt = (
         f"{hint_line}"
+        f"Caption Route: {eff_route}\n"
         f"Clip Transcript:\n\"{norm_roman[:1200]}\"\n\n"
         "Return JSON with hook, verbatim evidence quote from the transcript above, and up to 4 highlight_words spoken in the clip."
     )

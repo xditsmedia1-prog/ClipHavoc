@@ -31,6 +31,58 @@ import {
   StudioView,
 } from './types';
 
+interface ErrorBoundaryProps {
+  resetKey: string;
+  children: React.ReactNode;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string;
+}
+
+class ViewErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  constructor(props: ErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, errorMessage: error?.message || 'Unexpected view error' };
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, errorMessage: '' });
+    }
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo) {
+    console.error('Studio view boundary caught error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="h-full w-full flex items-center justify-center p-6">
+          <div className="max-w-md w-full rounded-2xl bg-[#111114] border border-red-500/35 p-6 text-center space-y-3 shadow-2xl">
+            <div className="text-sm font-bold text-red-300">This panel hit a rendering error</div>
+            <p className="text-xs text-zinc-400 break-words">{this.state.errorMessage}</p>
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+              className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold transition"
+            >
+              Reload View
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export const App: React.FC = () => {
   const [activeView, setActiveView] = useState<StudioView>('create');
   const [health, setHealth] = useState<HealthSnapshot | null>(null);
@@ -45,7 +97,14 @@ export const App: React.FC = () => {
   const [publishClipId, setPublishClipId] = useState<string>('');
 
   const [selectedClipId, setSelectedClipId] = useState<string>('');
-  const [prefillInput, setPrefillInput] = useState<{ url: string; streamer?: string; ts: number } | null>(null);
+  const selectedClipIdRef = useRef<string>('');
+  selectedClipIdRef.current = selectedClipId;
+  const [prefillInput, setPrefillInput] = useState<{
+    url: string;
+    streamer?: string;
+    gameTag?: string;
+    ts: number;
+  } | null>(null);
   const [showSafeZones, setShowSafeZones] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
 
@@ -77,13 +136,16 @@ export const App: React.FC = () => {
       setCreators(creatorsRes);
       setSettings(settingsRes);
       setScheduledPublishCount(pubRes.scheduled_count || 0);
-      if (clipsRes.length > 0 && (!selectedClipId || !clipsRes.some((c) => c.id === selectedClipId))) {
+      const curSel = selectedClipIdRef.current;
+      if (clipsRes.length > 0 && (!curSel || !clipsRes.some((c) => c.id === curSel))) {
         setSelectedClipId(clipsRes[0].id);
+      } else if (clipsRes.length === 0 && curSel) {
+        setSelectedClipId('');
       }
     } catch (err) {
       console.error('Failed loading studio state:', err);
     }
-  }, [selectedClipId]);
+  }, []);
 
   const attachJobSSE = useCallback(
     (jobId: string) => {
@@ -98,15 +160,22 @@ export const App: React.FC = () => {
           });
           if (updatedJob.done) {
             delete sseMapRef.current[jobId];
-            listClips()
-              .then((nextClips) => {
+            Promise.all([
+              listClips().catch(() => null),
+              getPublishQueue(50).catch(() => null),
+            ]).then(([nextClips, pubRes]) => {
+              if (nextClips) {
                 setClips(nextClips);
                 const newCid = updatedJob.result?.clip_ids?.[0] || updatedJob.clip_id;
                 if (newCid && nextClips.some((c) => c.id === newCid)) {
                   setSelectedClipId(newCid);
                 }
-              })
-              .catch(() => {});
+              }
+              if (pubRes) {
+                setScheduledPublishCount(pubRes.scheduled_count || 0);
+              }
+            });
+            refreshHealth(false);
           }
         },
         () => {
@@ -115,7 +184,7 @@ export const App: React.FC = () => {
       );
       sseMapRef.current[jobId] = close;
     },
-    []
+    [refreshHealth]
   );
 
   useEffect(() => {
@@ -163,7 +232,15 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleOpenClipEditor = (clipId: string) => {
+  const handleOpenClipEditor = async (clipId: string) => {
+    if (clipId && !clips.some((c) => c.id === clipId)) {
+      try {
+        const fresh = await listClips();
+        setClips(fresh);
+      } catch {
+        // non-fatal
+      }
+    }
     setSelectedClipId(clipId);
     setActiveView('editor');
   };
@@ -174,22 +251,37 @@ export const App: React.FC = () => {
   };
 
   const handleSendStreamToCreate = (stream: LiveStreamItem) => {
-    setPrefillInput({ url: stream.url, streamer: stream.channel, ts: Date.now() });
+    setPrefillInput({
+      url: stream.url,
+      streamer: stream.channel,
+      gameTag: stream.game_tag,
+      ts: Date.now(),
+    });
     setActiveView('create');
   };
 
   const handleSendToPublish = (clipId: string) => {
+    const target = clips.find((c) => c.id === clipId);
+    if (!target || !target.has_mp4) {
+      return;
+    }
     setPublishClipId(clipId);
     setActiveView('publish');
   };
 
-  const handleClipDeleted = (deletedId: string) => {
+  const handleClipsDeleted = (deletedIds: string[]) => {
+    if (!deletedIds || deletedIds.length === 0) {
+      refreshHealth(true);
+      refreshData();
+      return;
+    }
+    const delSet = new Set(deletedIds);
     setClips((prev) => {
-      const next = prev.filter((c) => c.id !== deletedId);
-      setSelectedClipId((cur) => (cur === deletedId ? (next[0]?.id || '') : cur));
+      const next = prev.filter((c) => !delSet.has(c.id));
+      setSelectedClipId((cur) => (cur && delSet.has(cur) ? next[0]?.id || '' : cur));
       return next;
     });
-    if (publishClipId === deletedId) {
+    if (publishClipId && delSet.has(publishClipId)) {
       setPublishClipId('');
     }
     refreshHealth(true);
@@ -221,6 +313,7 @@ export const App: React.FC = () => {
         />
 
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden studio-canvas-bg">
+          <ViewErrorBoundary resetKey={activeView}>
           {activeView === 'editor' ? (
             <ClipEditorView
               clips={clips}
@@ -233,7 +326,7 @@ export const App: React.FC = () => {
               onReexportQueued={handleReexportQueued}
               onCreatorsUpdated={() => listCreators().then(setCreators).catch(() => {})}
               onSendToPublish={handleSendToPublish}
-              onClipDeleted={handleClipDeleted}
+              onClipDeleted={(deletedId) => handleClipsDeleted([deletedId])}
             />
           ) : (
             <motion.div
@@ -250,6 +343,7 @@ export const App: React.FC = () => {
                   showSafeZones={showSafeZones}
                   onToggleSafeZones={() => setShowSafeZones((s) => !s)}
                   prefillInput={prefillInput}
+                  onPrefillConsumed={() => setPrefillInput(null)}
                   onSubmitJob={handleSubmitJob}
                 />
               )}
@@ -262,6 +356,7 @@ export const App: React.FC = () => {
                   onRetryJob={handleRetryJob}
                   onEditClip={handleOpenClipEditor}
                   onSendToPublish={handleSendToPublish}
+                  onClipsDeleted={handleClipsDeleted}
                   onStorageChanged={() => {
                     refreshHealth(true);
                     refreshData();
@@ -287,6 +382,7 @@ export const App: React.FC = () => {
               )}
             </motion.div>
           )}
+          </ViewErrorBoundary>
         </main>
       </div>
 

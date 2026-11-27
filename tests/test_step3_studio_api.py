@@ -184,9 +184,9 @@ class TestStep3JobQueueAndAPI(unittest.TestCase):
                     r_health = client.get("/api/health")
                     self.assertEqual(r_health.status_code, 200)
                     h = r_health.json()
-                    for k in ("ffmpeg", "h264_nvenc", "remotion_node", "qwen3_tts", "llm", "disk"):
+                    for k in ("ffmpeg", "h264_nvenc", "remotion_node", "qwen3_tts", "llm", "disk", "workspace_drive", "workspace_free_gb", "cache_drive"):
                         self.assertIn(k, h)
-                    self.assertIn("F:", h["disk"])
+                    self.assertIn(h["workspace_drive"], h["disk"])
 
                     # 2. /api/glossary/add
                     r_gl = client.post("/api/glossary/add", json={"wrong": "enapisi", "right": "NPC"})

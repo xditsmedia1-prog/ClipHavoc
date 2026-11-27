@@ -13,10 +13,12 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
+from workflow.audio_master import master_and_remux
 from workflow.core.fast_ingest import (
     apply_glossary,
     download_youtube_video_slice_resilient,
     probe_youtube_metadata,
+    run_ytdlp_resilient,
 )
 from workflow.core.hinglish_captions import derive_video_id
 from workflow.core.llm_router import complete_json
@@ -26,6 +28,7 @@ from workflow.core.media_guard import (
     probe_best_h264_encoder,
 )
 from workflow.core.tts_client import generate_voiceover, synthesize_story_beats
+from workflow.core.hinglish_captions import export_srt
 from workflow.media_utils import (
     FFMPEG_BIN,
     is_youtube_url,
@@ -34,39 +37,33 @@ from workflow.media_utils import (
 from workflow.remotion_bridge import (
     build_clip_manifest,
     extract_preview_frame,
+    render_still_review_sheet,
     render_with_remotion,
 )
+from workflow.style_registry import load_preset, resolve_text_style_colors
 
 
-def _fetch_metadata(url_or_path: str) -> Dict[str, Any]:
-    """Pull title, description, duration, and chapters via yt-dlp or probe."""
+def _fetch_metadata(url_or_path: str, cookies_from_browser: Optional[str] = None) -> Dict[str, Any]:
+    """Pull title, description, duration, and chapters via resilient yt-dlp wrapper or probe."""
     if is_youtube_url(url_or_path):
-        cmd = [
-            sys.executable,
-            "-m",
-            "yt_dlp",
-            "--dump-json",
-            "--skip-download",
-            "--no-playlist",
-            url_or_path,
-        ]
         try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=45,
+            rc, out, err, _ = run_ytdlp_resilient(
+                ["--dump-json", "--skip-download", "--no-playlist"],
+                url_or_path,
+                cookies_from_browser=cookies_from_browser,
+                stall_timeout_sec=45.0,
+                max_total_sec=90.0,
             )
-            if res.returncode == 0 and res.stdout.strip():
-                data = json.loads(res.stdout)
+            if rc == 0 and out.strip():
+                data = json.loads(out)
                 return {
                     "title": data.get("title", "GTA Guide"),
                     "description": (data.get("description") or "")[:600],
                     "duration": float(data.get("duration", 60.0)),
                     "chapters": data.get("chapters", []) or [],
                 }
+            elif err.strip():
+                print(f"[faceless_guide] yt-dlp metadata dump warning: {err.strip()[:240]}")
         except Exception as e:
             print(f"[faceless_guide] yt-dlp metadata dump warning: {e}")
 
@@ -88,6 +85,7 @@ def _generate_story_plan(
     meta: Dict[str, Any],
     topic: Optional[str] = None,
     words_to_avoid: Optional[List[str]] = None,
+    no_ai: bool = False,
 ) -> List[Dict[str, Any]]:
     """Use llm_router to generate a 4-beat guide plan (hook -> step1 -> step2 -> payoff)."""
     title = meta.get("title", "GTA Guide")
@@ -149,14 +147,15 @@ Return a JSON object with:
   ]
 }}"""
 
-    print("[faceless_guide] Querying llm_router for story beats...")
-    try:
-        data = complete_json(user_prompt, system_prompt=system_prompt, task="director")
-        if data and isinstance(data.get("beats"), list) and len(data["beats"]) >= 3:
-            print(f"[faceless_guide] Generated {len(data['beats'])} story beats from LLM router.")
-            return data["beats"]
-    except Exception as e:
-        print(f"[faceless_guide] LLM planning failed ({e}). Using deterministic fallback.")
+    if not no_ai:
+        print("[faceless_guide] Querying llm_router for story beats...")
+        try:
+            data = complete_json(user_prompt, system_prompt=system_prompt, task="director")
+            if data and isinstance(data.get("beats"), list) and len(data["beats"]) >= 3:
+                print(f"[faceless_guide] Generated {len(data['beats'])} story beats from LLM router.")
+                return data["beats"]
+        except Exception as e:
+            print(f"[faceless_guide] LLM planning failed ({e}). Using deterministic fallback.")
 
     # High-retention deterministic fallback
     step_span = max(5.0, dur / 5.0)
@@ -198,6 +197,7 @@ def _slice_gameplay_beat(
     needed_dur: float,
     out_path: str,
     encoder: str,
+    cookies_from_browser: Optional[str] = None,
 ) -> None:
     """Slice a beat section from YouTube or local file."""
     if is_youtube_url(url_or_path):
@@ -206,6 +206,7 @@ def _slice_gameplay_beat(
             src_start,
             src_start + needed_dur,
             out_path,
+            cookies_from_browser=cookies_from_browser,
             temp_dir=os.path.dirname(os.path.abspath(out_path)),
         )
     else:
@@ -248,17 +249,28 @@ def run_faceless_guide(
     """Execute Faceless Guide pipeline with LLM story beats, TTS, and video slicing."""
     os.makedirs(output_dir, exist_ok=True)
     encoder = probe_best_h264_encoder()
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    default_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    repo_root = os.path.abspath(str(kwargs.get("repo_root") or default_root))
     tmp_dir = os.path.join(repo_root, "output", "tmp", derive_video_id(url_or_path))
     os.makedirs(tmp_dir, exist_ok=True)
 
+    cookies_from_browser = kwargs.get("cookies_from_browser")
+    no_ai = bool(kwargs.get("no_ai", False))
+    no_sfx = bool(kwargs.get("no_sfx", False))
+    bgm_path = kwargs.get("bgm_path")
+    style_name = kwargs.get("style_name")
+    hook_text = kwargs.get("hook_text")
+    face_size_percent = kwargs.get("face_size_percent")
+    review_sheet = bool(kwargs.get("review_sheet", False))
+    debug_safe_zones = bool(kwargs.get("debug_safe_zones", False))
+
     # 1. Fetch metadata
-    meta = _fetch_metadata(url_or_path)
+    meta = _fetch_metadata(url_or_path, cookies_from_browser=cookies_from_browser)
     total_dur = meta.get("duration", 60.0)
     print(f"[faceless_guide] Title: {meta.get('title')}")
 
     # 2. Plan Story Beats
-    raw_beats = _generate_story_plan(meta, topic=topic, words_to_avoid=words_to_avoid)
+    raw_beats = _generate_story_plan(meta, topic=topic, words_to_avoid=words_to_avoid, no_ai=no_ai)
 
     # 3. Batch Voiceover Synthesis (Qwen3 voice cloning, Kokoro, or dry-run)
     tts_engine = kwargs.get("tts_engine")
@@ -289,14 +301,14 @@ def run_faceless_guide(
 
         beat_video_path = os.path.join(tmp_dir, f"{b_id}_video.mp4")
         print(f"[faceless_guide] Slicing video for {b_id} ({src_start:.1f}s - {src_start + needed_dur:.1f}s)...")
-        _slice_gameplay_beat(url_or_path, src_start, needed_dur, beat_video_path, encoder)
+        _slice_gameplay_beat(url_or_path, src_start, needed_dur, beat_video_path, encoder, cookies_from_browser=cookies_from_browser)
 
         # Frozen-frame guard: if pause menu / loading screen is detected, skip ahead by 6s
         if is_frozen_clip(beat_video_path):
             alt_start = min(total_dur - needed_dur - 1.0, src_start + 6.0)
             if alt_start > src_start and alt_start >= 0.0:
                 print(f"[faceless_guide:frozen_guard] {b_id} is frozen; retrying at {alt_start:.1f}s...")
-                _slice_gameplay_beat(url_or_path, alt_start, needed_dur, beat_video_path, encoder)
+                _slice_gameplay_beat(url_or_path, alt_start, needed_dur, beat_video_path, encoder, cookies_from_browser=cookies_from_browser)
 
         item = dict(beat)
         item["sourceSrc"] = beat_video_path
@@ -313,7 +325,7 @@ def run_faceless_guide(
         "sourceOffsetSec": 0.0,
         "zoomFrom": 1.05,
         "zoomTo": 1.24,
-        "hookText": story_beats[0]["line"] if story_beats else "PRO GUIDE",
+        "hookText": hook_text or (story_beats[0]["line"] if story_beats else "PRO GUIDE"),
         "sfx": "",
     }
 
@@ -334,31 +346,71 @@ def run_faceless_guide(
     ) if primary_src else None
     clip_status = "exported" if eff_render else "draft"
 
+    style_config = None
+    eff_text_style = None
+    if style_name:
+        style_config = load_preset(style_name)
+        style_config.setdefault("layout", {})
+        style_config["layout"]["name"] = preset
+        eff_text_style = resolve_text_style_colors(style_name, style_config)
+
     manifest = build_clip_manifest(
         source_clip_path=primary_src,
         raw_words=[],
         output_manifest_path=manifest_path,
+        hook_text=hook_text,
         game_badge=game_badge,
         watermark=watermark,
+        bgm_path=bgm_path,
+        bgm_volume=0.045 if bgm_path and str(bgm_path).lower() != "none" else 0.0,
+        style_config=style_config,
         layout_preset=preset,  # defaults to "full_game"
+        text_style=eff_text_style,
         pre_effect=pre_effect_dict,
+        sfx_cues=[] if no_sfx else None,
         mode="faceless_guide",
+        face_size_percent=face_size_percent,
         story_beats=story_beats,
         status=clip_status,
         source_clip_path_meta=os.path.abspath(primary_src) if primary_src else None,
         source_frame_path=frame_jpg,
         skip_panes=eff_prepare_only,
+        repo_root=repo_root,
+        caption_route="hinglish" if str(kwargs.get("spoken_language") or "").lower() in ("hi", "hinglish") else "english",
+        detected_language="hi" if str(kwargs.get("spoken_language") or "").lower() in ("hi", "hinglish") else "en",
     )
     print(f"[faceless_guide] Manifest ({clip_status}) written with {len(story_beats)} story beats: {manifest_path}")
 
-    # 7. Headless Render if requested
+    # 7. Headless Render + Audio Mastering if requested
     rendered_mp4: Optional[str] = None
+    sheet_jpg: Optional[str] = None
     if eff_render:
+        os.makedirs(clip_tmp_dir, exist_ok=True)
         mp4_filename = f"{manifest_stem}.mp4" if clean_stem else "rendered_short.mp4"
         rendered_mp4 = os.path.join(output_dir, mp4_filename)
+        raw_rendered = os.path.join(clip_tmp_dir, f"{manifest_stem}_remotion_raw.mp4")
         print(f"[faceless_guide] Triggering headless Remotion render: {rendered_mp4}...")
-        render_with_remotion(manifest_path, rendered_mp4)
-        print(f"[faceless_guide] Render complete: {rendered_mp4}")
+        render_with_remotion(manifest_path, raw_rendered)
+        master_and_remux(raw_rendered, rendered_mp4, target_lufs=-14.0)
+        srt_path = os.path.splitext(rendered_mp4)[0] + ".srt"
+        srt_words = list(manifest.get("words") or [])
+        if not srt_words and story_beats:
+            cur_t = 0.0
+            for beat in story_beats:
+                b_dur = max(0.2, float(beat.get("ttsDurationSec", 2.0)))
+                b_words = beat.get("words") or []
+                if b_words:
+                    srt_words.extend(b_words)
+                elif beat.get("line"):
+                    srt_words.append({"word": str(beat["line"]), "start": cur_t, "end": cur_t + b_dur})
+                cur_t += b_dur
+        export_srt(srt_words, srt_path)
+        print(f"[faceless_guide] Mastered render complete: {rendered_mp4} (SRT: {srt_path})")
+
+    if review_sheet and not eff_prepare_only:
+        sheet_filename = f"{manifest_stem}_sheet.jpg" if clean_stem else "review_sheet.jpg"
+        sheet_jpg = os.path.join(output_dir, sheet_filename)
+        render_still_review_sheet(manifest_path, sheet_jpg, show_safe_zones=debug_safe_zones)
 
     print(f"CLIPHAVOC_CLIPS_JSON:{json.dumps([manifest_stem])}")
     return {
@@ -368,6 +420,7 @@ def run_faceless_guide(
         "manifest_path": manifest_path,
         "manifest": manifest,
         "rendered_mp4": rendered_mp4,
+        "review_sheet": sheet_jpg,
         "story_beats_count": len(story_beats),
         "total_duration_sec": sum(b["ttsDurationSec"] for b in story_beats),
     }

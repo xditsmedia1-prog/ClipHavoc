@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Calendar,
@@ -123,6 +123,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
   const [cfgWebhookToken, setCfgWebhookToken] = useState('');
   const [cfgWebhookMode, setCfgWebhookMode] = useState<'multipart' | 'json'>('multipart');
   const [savingConfig, setSavingConfig] = useState(false);
+  const lastAppliedInitialRef = useRef<string>('');
 
   const loadAll = useCallback(async () => {
     try {
@@ -154,14 +155,32 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
     return () => window.removeEventListener('message', onMsg);
   }, [loadAll]);
 
-  // Auto-select clip from props or first exported clip
+  // Pre-select clip from props once per initialClipId change, without snapping back user dropdown edits
   useEffect(() => {
-    if (initialClipId && exportedClips.some((c) => c.id === initialClipId)) {
+    if (
+      initialClipId &&
+      initialClipId !== lastAppliedInitialRef.current &&
+      exportedClips.some((c) => c.id === initialClipId)
+    ) {
+      lastAppliedInitialRef.current = initialClipId;
       setSelectedClipId(initialClipId);
-    } else if (!selectedClipId && exportedClips.length > 0) {
+    } else if (!initialClipId) {
+      lastAppliedInitialRef.current = '';
+    }
+  }, [initialClipId, exportedClips]);
+
+  // Keep selectedClipId valid if clips are added or deleted
+  useEffect(() => {
+    if (exportedClips.length === 0) {
+      if (selectedClipId) setSelectedClipId('');
+      setTitle('');
+      setCaption('');
+      return;
+    }
+    if (!selectedClipId || !exportedClips.some((c) => c.id === selectedClipId)) {
       setSelectedClipId(exportedClips[0].id);
     }
-  }, [initialClipId, exportedClips, selectedClipId]);
+  }, [exportedClips, selectedClipId]);
 
   // Auto-fill title, caption & hashtags from selected clip's manifest.json
   useEffect(() => {
@@ -169,7 +188,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
     const ac = new AbortController();
     getClip(selectedClipId, ac.signal)
       .then((detail) => {
-        if (!detail.available || !detail.manifest) return;
+        if (ac.signal.aborted || !detail.available || !detail.manifest) return;
         const m = detail.manifest;
         const sum = detail.summary;
         const autoTitle = (m.hookCard?.text || sum?.title || selectedClipId).trim();
@@ -370,7 +389,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
             Multi-Platform Publish Portal
           </h1>
           <p className="text-xs text-zinc-400 mt-0.5">
-            Local-only OAuth tokens (`output/tmp/tokens/`) • Scheduled upload queue with rate-limit spacing & daily caps.
+            Local-only OAuth tokens (`output/tmp/tokens/`) • Scheduled upload queue with rate-limit spacing & daily caps • Publish only content you own or have explicit creator rights to upload.
           </p>
         </div>
         <button
@@ -425,7 +444,7 @@ export const PublishPortalView: React.FC<PublishPortalViewProps> = ({
                     <span>{meta.name}</span>
                   </div>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border uppercase ${
+                    className={`shrink-0 whitespace-nowrap px-2 py-0.5 rounded-full text-[10px] font-bold border uppercase ${
                       acc?.connected
                         ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
                         : acc?.configured

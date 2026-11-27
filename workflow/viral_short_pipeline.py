@@ -84,20 +84,34 @@ from workflow.remotion_bridge import (
 # Dynamic Streamer Facecam Detector (Cross-Streamer Auto Crop)
 # ---------------------------------------------------------------------------
 
+def _resolve_default_haarcascade() -> str:
+    """Resolve Haar cascade path from OpenCV package data with repo-relative fallback."""
+    try:
+        if hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+            pkg_cand = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            if os.path.isfile(pkg_cand):
+                return pkg_cand
+    except Exception:
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(repo_root, "assets", "haarcascade_frontalface_default.xml")
+
+
 def detect_streamer_facecam_crop(
     video_path: str,
     target_aspect: float = 1.40625,
-    cascade_path: str = r"c:\gta clip\assets\haarcascade_frontalface_default.xml"
+    cascade_path: Optional[str] = None,
 ) -> Optional[List[int]]:
     """
     Dynamically scan video keyframes using Haar Cascade to detect the streamer's
     facecam location on any source frame (1080p, 1440p, 4K) and compute an optimal headroom-safe 1.406 crop [y1, y2, x1, x2].
     Uses FFmpeg frame extraction for 100% universal codec compatibility (AV1, VP9, HEVC, H.264).
     """
-    if not os.path.isfile(cascade_path) or not os.path.isfile(video_path):
+    eff_cascade = cascade_path or _resolve_default_haarcascade()
+    if not os.path.isfile(eff_cascade) or not os.path.isfile(video_path):
         return None
 
-    face_cascade = cv2.CascadeClassifier(cascade_path)
+    face_cascade = cv2.CascadeClassifier(eff_cascade)
     if face_cascade.empty():
         return None
 
@@ -1311,7 +1325,7 @@ def render_viral_short(
     av_sync_offset = out_probe["av_sync_offset_ms"]
     print(f"[pipeline] Render Complete! Resolution: {out_probe['width']}x{out_probe['height']}, Dur: {out_probe['duration']}s, A/V offset: {av_sync_offset}ms")
 
-    # 7b. Pure-FFmpeg Broadcast Audio Mastering & Audio QA Gate
+    # 7b. Pure-FFmpeg Broadcast Audio Mastering & Audio QA Gate + Companion SRT Export
     qa_res = None
     if not dry_run and os.path.isfile(output_path):
         if not skip_master:
@@ -1320,6 +1334,15 @@ def render_viral_short(
                 master_and_remux(output_path, output_path, target_lufs=-14.0)
             except Exception as e:
                 print(f"[pipeline:master:warning] Broadcast mastering error: {e}")
+
+        try:
+            from workflow.core.hinglish_captions import export_srt
+            srt_words = (manifest.get("words") if engine == "remotion" else words_data) or []
+            srt_path = f"{os.path.splitext(output_path)[0]}.srt"
+            export_srt(srt_words, srt_path)
+            print(f"[pipeline] Exported companion captions: {srt_path}")
+        except Exception as e:
+            print(f"[pipeline:srt:warning] Companion SRT export error: {e}")
 
         from workflow.audio_qa import measure_audio_qa
         try:

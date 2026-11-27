@@ -7,10 +7,19 @@ import os
 import sys
 import re
 import json
+import logging
 import shutil
 import subprocess
 from typing import List, Dict, Any, Optional
 import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_npx_executable() -> str:
+    """Resolve the cross-platform `npx` executable (`npx.cmd` on Windows, `npx` on POSIX)."""
+    preferred = "npx.cmd" if os.name == "nt" else "npx"
+    return shutil.which(preferred) or shutil.which("npx") or preferred
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
@@ -41,11 +50,14 @@ REMOTION_JOB_DIR = os.path.join(REMOTION_PUBLIC_DIR, "job")
 REMOTION_SFX_DIR = os.path.join(REMOTION_PUBLIC_DIR, "sfx")
 
 
-def sync_assets_to_remotion():
+def sync_assets_to_remotion(repo_root: Optional[str] = None):
     """Ensure essential SFX and overlay assets exist in Remotion public folder."""
-    os.makedirs(REMOTION_SFX_DIR, exist_ok=True)
-    os.makedirs(REMOTION_JOB_DIR, exist_ok=True)
-    sync_sfx_to_remotion()
+    eff_root = os.path.abspath(repo_root) if repo_root else _REPO_ROOT
+    sfx_dir = os.path.join(eff_root, "remotion", "public", "sfx")
+    job_dir = os.path.join(eff_root, "remotion", "public", "job")
+    os.makedirs(sfx_dir, exist_ok=True)
+    os.makedirs(job_dir, exist_ok=True)
+    sync_sfx_to_remotion(dst_dir=sfx_dir)
 
 
 def snap_sfx_cues_to_transients(
@@ -557,13 +569,20 @@ def build_clip_manifest(
     source_clip_path_meta: Optional[str] = None,
     source_frame_path: Optional[str] = None,
     skip_panes: bool = False,
+    repo_root: Optional[str] = None,
+    caption_route: Optional[str] = None,
+    detected_language: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
     Applies exact streamer crop lookup from profiles/creators.json, zero sub counter clutter,
     Frame 0 flash/shake guards, and center-seam kinetic caption formatting.
     """
-    sync_assets_to_remotion()
+    eff_root = os.path.abspath(repo_root) if repo_root else _REPO_ROOT
+    eff_job_dir = os.path.join(eff_root, "remotion", "public", "job")
+    os.makedirs(eff_job_dir, exist_ok=True)
+    if not skip_panes:
+        sync_assets_to_remotion(repo_root=eff_root)
 
     # Reach Campaign mode checks
     is_lacy = (campaign.lower() == "lacy" or (streamer_name and streamer_name.lower() == "lacy"))
@@ -592,7 +611,7 @@ def build_clip_manifest(
 
     # 1. Copy source video into remotion/public/job/{clean_stem}_source.mp4 (skipped on draft prepare-only)
     target_video_name = f"{clean_stem}_source.mp4"
-    dest_video_path = os.path.join(REMOTION_JOB_DIR, target_video_name)
+    dest_video_path = os.path.join(eff_job_dir, target_video_name)
     if not skip_panes:
         shutil.copy2(source_clip_path, dest_video_path)
 
@@ -602,13 +621,13 @@ def build_clip_manifest(
     if bgm_path and str(bgm_path).lower() != "none" and bgm_volume > 0:
         if os.path.isfile(bgm_path):
             bgm_ext = os.path.splitext(bgm_path)[1].lower() or ".mp3"
-            dest_bgm = os.path.join(REMOTION_JOB_DIR, f"{clean_stem}_bgm{bgm_ext}")
+            dest_bgm = os.path.join(eff_job_dir, f"{clean_stem}_bgm{bgm_ext}")
             shutil.copy2(bgm_path, dest_bgm)
             rel_bgm_src = f"job/{clean_stem}_bgm{bgm_ext}"
         else:
             default_bgm = os.path.join(_REPO_ROOT, "assets", "bgm", "trending_groove.wav")
             if os.path.isfile(default_bgm):
-                dest_bgm = os.path.join(REMOTION_JOB_DIR, f"{clean_stem}_bgm.wav")
+                dest_bgm = os.path.join(eff_job_dir, f"{clean_stem}_bgm.wav")
                 shutil.copy2(default_bgm, dest_bgm)
                 rel_bgm_src = f"job/{clean_stem}_bgm.wav"
     else:
@@ -663,7 +682,7 @@ def build_clip_manifest(
         top_video_src, bottom_video_src = preprocess_intermediate_panes(
             source_clip_path=source_clip_path,
             facecam_crop=facecam_crop,
-            dest_dir=REMOTION_JOB_DIR,
+            dest_dir=eff_job_dir,
             is_lacy=is_lacy,
             job_stem=clean_stem,
             layout_preset=eff_layout_preset,
@@ -935,13 +954,13 @@ def build_clip_manifest(
             tts_f = beat_item.get("ttsAudio")
             if tts_f and os.path.isfile(tts_f):
                 dest_tts_name = f"{clean_stem}_beat_{b_idx}.wav"
-                dest_tts = os.path.join(REMOTION_JOB_DIR, dest_tts_name)
+                dest_tts = os.path.join(eff_job_dir, dest_tts_name)
                 shutil.copy2(tts_f, dest_tts)
                 beat_item["ttsAudio"] = f"job/{dest_tts_name}"
             beat_v = beat_item.get("sourceSrc")
             if beat_v and os.path.isfile(beat_v):
                 dest_bv_name = f"{clean_stem}_beat_{b_idx}.mp4"
-                dest_bv = os.path.join(REMOTION_JOB_DIR, dest_bv_name)
+                dest_bv = os.path.join(eff_job_dir, dest_bv_name)
                 shutil.copy2(beat_v, dest_bv)
                 beat_item["sourceSrc"] = f"job/{dest_bv_name}"
             processed_story_beats.append(beat_item)
@@ -956,14 +975,14 @@ def build_clip_manifest(
         top_s = processed_comparison.get("topSrc")
         if top_s and os.path.isfile(top_s):
             dest_t_name = f"{clean_stem}_comp_top.mp4"
-            dest_t = os.path.join(REMOTION_JOB_DIR, dest_t_name)
+            dest_t = os.path.join(eff_job_dir, dest_t_name)
             shutil.copy2(top_s, dest_t)
             processed_comparison["topSrc"] = f"job/{dest_t_name}"
 
         bottom_s = processed_comparison.get("bottomSrc")
         if bottom_s and os.path.isfile(bottom_s):
             dest_b_name = f"{clean_stem}_comp_bottom.mp4"
-            dest_b = os.path.join(REMOTION_JOB_DIR, dest_b_name)
+            dest_b = os.path.join(eff_job_dir, dest_b_name)
             shutil.copy2(bottom_s, dest_b)
             processed_comparison["bottomSrc"] = f"job/{dest_b_name}"
 
@@ -972,6 +991,8 @@ def build_clip_manifest(
     eff_pacing = pacing_mode if pacing_mode in ("raw", "normal", "tight") else "normal"
     eff_speed = round(max(1.0, min(1.25, float(playback_speed or 1.0))), 2)
     eff_status = status if status in ("draft", "exported") else "exported"
+    eff_route = str(caption_route or ("hinglish" if region == "in" else "english")).strip().lower()
+    eff_det_lang = str(detected_language or ("hi" if eff_route == "hinglish" else "en")).strip().lower()
 
     manifest = {
         "videoSrc": f"job/{target_video_name}",
@@ -980,6 +1001,8 @@ def build_clip_manifest(
         "durationSec": round(dur, 2),
         "fps": 60,
         "status": eff_status,
+        "captionRoute": eff_route,
+        "detectedLanguage": eff_det_lang,
         "sourceClipPath": source_clip_path_meta or os.path.abspath(source_clip_path),
         "sourceFramePath": source_frame_path or "",
         "trimStartSec": eff_trim_in,
@@ -1015,7 +1038,7 @@ def build_clip_manifest(
     }
 
     if output_manifest_path is None:
-        output_manifest_path = os.path.join(REMOTION_JOB_DIR, "clip_manifest.json")
+        output_manifest_path = os.path.join(eff_job_dir, "clip_manifest.json")
 
     os.makedirs(os.path.dirname(os.path.abspath(output_manifest_path)), exist_ok=True)
     with open(output_manifest_path, "w", encoding="utf-8") as f:
@@ -1040,30 +1063,37 @@ def render_with_remotion(
     os.makedirs(os.path.dirname(abs_output_mp4), exist_ok=True)
 
     concurrency = 1
-    ps_command = (
-        f"$env:NODE_OPTIONS = '--max-old-space-size=8192'; "
-        f"npx.cmd remotion render {composition_id} '{abs_output_mp4}' "
-        f"--props='{abs_manifest_path}' --gl=swangle --disable-shared-memory-capture "
-        f"--concurrency={concurrency} --crf=15 --pixel-format=yuv420p --x264-preset=fast --jpeg-quality=95 --timeout=120000"
-    )
+    npx_bin = resolve_npx_executable()
     cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy", "Bypass",
-        "-Command",
-        ps_command
+        npx_bin,
+        "remotion",
+        "render",
+        composition_id,
+        abs_output_mp4,
+        f"--props={abs_manifest_path}",
+        "--gl=swangle",
+        "--disable-shared-memory-capture",
+        f"--concurrency={concurrency}",
+        "--crf=15",
+        "--pixel-format=yuv420p",
+        "--x264-preset=fast",
+        "--jpeg-quality=95",
+        "--timeout=120000",
     ]
+    render_env = os.environ.copy()
+    render_env["NODE_OPTIONS"] = "--max-old-space-size=8192"
 
-    print(f"\n[remotion:render] Executing Remotion render command:\n{ps_command}")
+    print(f"\n[remotion:render] Executing Remotion render command:\n{' '.join(cmd)}")
     proc = subprocess.Popen(
         cmd,
         cwd=REMOTION_DIR,
+        env=render_env,
         shell=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
-        errors="replace"
+        errors="replace",
     )
     collected_output = []
     try:
@@ -1118,7 +1148,7 @@ def render_still_review_sheet(
         except Exception:
             props_path = abs_manifest_path
 
-    remotion_cli = "npx.cmd"
+    remotion_cli = resolve_npx_executable()
     cmd = [
         remotion_cli,
         "remotion", "still",
@@ -1134,7 +1164,7 @@ def render_still_review_sheet(
         result = subprocess.run(
             cmd,
             cwd=REMOTION_DIR,
-            shell=True,
+            shell=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1144,8 +1174,8 @@ def render_still_review_sheet(
         if temp_props_path and os.path.isfile(temp_props_path):
             try:
                 os.remove(temp_props_path)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed removing temp review props %s: %s", temp_props_path, exc)
 
     if result.returncode != 0:
         print(f"[remotion:still] Error during ReviewSheet render:\n{result.stdout[-1000:]}")

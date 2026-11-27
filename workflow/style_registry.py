@@ -24,6 +24,7 @@ VALID_CAPTION_STYLES = {
     "reach_default",
     "reach_zero_logo",
     "viral_pop",
+    "gaming_hype",
     "glow_pill",
     "minimal_bar",
     "clean_authority",
@@ -31,7 +32,10 @@ VALID_CAPTION_STYLES = {
 
 VALID_LAYOUTS = {
     "split_50_50",
+    "split_30_70",
     "split_42_58",
+    "full_game",
+    "full_cam",
     "fullscreen",
     "blurred_pillarbox",
     "smart_switch",
@@ -276,6 +280,41 @@ def apply_overrides_to_preset(base_preset: Dict[str, Any], overrides: Dict[str, 
         preset["layout"]["splitRatio"] = overrides["split_ratio"]
 
     return preset
+
+
+def resolve_highlight_color(
+    style_name: Optional[str] = None,
+    style_config: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve active highlight hex color cleanly, ensuring gaming_hype defaults to gold #FFD400."""
+    typo = (style_config or {}).get("typography") or {}
+    eff_name = str(
+        style_name
+        or (style_config or {}).get("caption_style")
+        or (style_config or {}).get("name")
+        or ""
+    ).strip().lower()
+    accent = typo.get("accentColor")
+    if accent:
+        return str(accent)
+    active = typo.get("activeWordColor")
+    if eff_name == "gaming_hype" and (not active or str(active).strip().upper() == "#FFFFFF"):
+        return "#FFD400"
+    return str(active or "#FFD400")
+
+
+def resolve_text_style_colors(
+    style_name: Optional[str] = None,
+    style_config: Optional[Dict[str, Any]] = None,
+    effect: str = "normal",
+) -> Dict[str, Any]:
+    """Build manifest textStyle dict from preset typography cleanly."""
+    typo = (style_config or {}).get("typography") or {}
+    return {
+        "baseColor": str(typo.get("inactiveWordColor") or "#FFFFFF"),
+        "highlightColor": resolve_highlight_color(style_name, style_config),
+        "effect": effect or "normal",
+    }
 
 
 def load_preset(preset_name: str = "reach_zero_logo", brand_kit_path: Optional[str] = None) -> Dict[str, Any]:

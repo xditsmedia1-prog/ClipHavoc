@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw, Shield } from 'lucide-react';
-import { CAPTION_STYLES, SAMPLE_PREVIEW_WORDS } from '../presets';
+import { CAPTION_STYLES, SAMPLE_PREVIEW_WORDS, normalizeCaptionStyleId } from '../presets';
 import { CaptionStyleId, CropBox, LayoutPresetId, ModeId, Word } from '../types';
 
 interface CanvasPreviewProps {
@@ -13,6 +13,7 @@ interface CanvasPreviewProps {
   words?: Word[];
   mode?: ModeId | string;
   hookText?: string;
+  gameBadge?: string;
   labelA?: string;
   labelB?: string;
   sourceFrameUrl?: string | null;
@@ -92,6 +93,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
   words,
   mode = 'stream_clip',
   hookText = '',
+  gameBadge = 'GTA 6',
   labelA = 'BEFORE',
   labelB = 'AFTER',
   sourceFrameUrl,
@@ -121,6 +123,15 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     const last = activeWords[activeWords.length - 1];
     return Math.max(4.0, Math.min(20.0, last.end + 0.6));
   }, [activeWords]);
+
+  // Keep scrubber bounded cleanly whenever trim/speed shrinks totalDur while paused
+  useEffect(() => {
+    if (playTimeRef.current > totalDur) {
+      const clamped = activeWords[0]?.start ?? 0;
+      playTimeRef.current = clamped;
+      setCurrentTime(clamped);
+    }
+  }, [totalDur, activeWords]);
 
   useEffect(() => {
     if (!sourceFrameUrl) {
@@ -183,13 +194,14 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     const facePaneH = Math.round(CANVAS_H * (effFacePct / 100));
     const seamY =
       mode === 'comparison_split'
-        ? Math.round(CANVAS_H * 0.5)
+        ? (faceSizePercent !== undefined ? facePaneH : Math.round(CANVAS_H * 0.5))
         : facePosition === 'bottom'
         ? CANVAS_H - facePaneH
         : facePaneH;
 
+    const normStyleId = normalizeCaptionStyleId(captionStyle);
     const styleSpec =
-      CAPTION_STYLES.find((s) => s.id === captionStyle) || CAPTION_STYLES[0];
+      CAPTION_STYLES.find((s) => s.id === normStyleId) || CAPTION_STYLES[0];
 
     ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
     ctx.fillStyle = '#07080D';
@@ -545,14 +557,14 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     }
 
     // 5. Optional Gaming Hype badge preview (matching gaming_hype preset)
-    if (styleSpec.badges) {
+    if (styleSpec.badges && gameBadge.trim()) {
       ctx.save();
       ctx.font = '900 32px Montserrat, Inter, sans-serif';
       ctx.fillStyle = '#FF66C4';
       ctx.shadowColor = '#FF66C4';
       ctx.shadowBlur = 18;
       ctx.textAlign = 'center';
-      ctx.fillText('GTA 6', CANVAS_W / 2, 1730);
+      ctx.fillText(gameBadge.trim().toUpperCase(), CANVAS_W / 2, 1730);
       ctx.restore();
     }
 
@@ -597,6 +609,7 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
     activeWords,
     mode,
     hookText,
+    gameBadge,
     labelA,
     labelB,
     imgLoaded,

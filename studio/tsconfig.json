@@ -17,9 +17,8 @@
     "noFallthroughCasesInSwitch": true,
     "baseUrl": ".",
     "paths": {
-      "@remotion-src/*": ["../remotion/src/*"],
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src", "../remotion/src"]
+  "include": ["src"]
 }

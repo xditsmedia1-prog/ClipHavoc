@@ -172,7 +172,7 @@ def scan_sfx_catalog(
     if not os.path.isdir(target_dir):
         return []
 
-    catalog_cache_file = os.path.join(target_dir, "catalog.json") if target_dir == DEFAULT_SFX_SRC else CATALOG_JSON_PATH
+    catalog_cache_file = os.path.join(target_dir, "catalog.json")
 
     # Load existing cache
     cache: Dict[str, Dict[str, Any]] = {}
@@ -281,15 +281,23 @@ def scan_sfx_catalog(
     final_catalog = list(deduped.values())
     final_catalog.sort(key=lambda x: (x["category"], x["rel_path"]))
 
-    # Update cache dictionary keyed by SHA-256
+    # Update cache dictionary keyed by SHA-256 (store only portable rel_path on disk)
     cache_dict: Dict[str, Dict[str, Any]] = {}
     for item in final_catalog:
-        cache_dict[item["sha256"]] = item
+        cache_dict[item["sha256"]] = {k: v for k, v in item.items() if k != "abs_path"}
 
     try:
-        os.makedirs(os.path.dirname(os.path.abspath(catalog_cache_file)), exist_ok=True)
-        with open(catalog_cache_file, "w", encoding="utf-8") as f:
-            json.dump(cache_dict, f, indent=2)
+        existing_on_disk: Any = None
+        if os.path.isfile(catalog_cache_file):
+            try:
+                with open(catalog_cache_file, "r", encoding="utf-8") as ef:
+                    existing_on_disk = json.load(ef)
+            except Exception:
+                existing_on_disk = None
+        if existing_on_disk != cache_dict:
+            os.makedirs(os.path.dirname(os.path.abspath(catalog_cache_file)), exist_ok=True)
+            with open(catalog_cache_file, "w", encoding="utf-8") as f:
+                json.dump(cache_dict, f, indent=2)
     except Exception as e:
         print(f"[sfx_scanner:save:warning] Failed to save catalog cache: {e}")
 
@@ -348,6 +356,15 @@ def find_sfx_match(
     return valid_candidates[0][1]
 
 
+def resolve_sfx_abs_path(item: Dict[str, Any], sfx_dir: Optional[str] = None) -> str:
+    """Resolve an SFX catalog item's portable rel_path against REPO_ROOT / sfx_dir."""
+    base = sfx_dir or DEFAULT_SFX_SRC
+    rel = str(item.get("rel_path") or "").strip()
+    if rel:
+        return os.path.join(base, rel.replace("/", os.sep))
+    return str(item.get("abs_path") or "")
+
+
 def sync_sfx_to_remotion(
     src_dir: Optional[str] = None,
     dst_dir: Optional[str] = None
@@ -372,7 +389,7 @@ def sync_sfx_to_remotion(
         target_path = os.path.join(dest, rel.replace("/", os.sep))
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
 
-        src_path = item["abs_path"]
+        src_path = resolve_sfx_abs_path(item, source)
         if not os.path.exists(target_path) or os.path.getmtime(src_path) > os.path.getmtime(target_path):
             shutil.copy2(src_path, target_path)
             synced_count += 1

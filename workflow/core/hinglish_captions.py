@@ -25,17 +25,30 @@ Clean-Room 5-Layer Hinglish Caption Engine:
 
 import copy
 import difflib
+import gc
 import hashlib
 import json
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 import re
 import sys
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+try:
+    import dotenv as _dotenv
+except ImportError:
+    _dotenv = None
+
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
+if _dotenv is not None:
+    _env_file = os.path.join(_REPO_ROOT, ".env")
+    if os.path.isfile(_env_file):
+        _dotenv.load_dotenv(_env_file, override=False)
 
 
 # ---------------------------------------------------------------------------
@@ -49,21 +62,29 @@ _WHISPER_REQUIRED_FILES = ("config.json", "model.bin")
 _WHISPER_TOKENIZER_CANDIDATES = ("tokenizer.json", "vocabulary.json", "vocabulary.txt")
 
 
+def is_cliphavoc_offline() -> bool:
+    return os.getenv("CLIPHAVOC_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
+
 def _get_hf_hub_cache_dirs() -> List[str]:
     dirs: List[str] = []
     for var in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
-        val = os.getenv(var)
+        val = (os.getenv(var) or "").strip()
         if val and val not in dirs:
             dirs.append(val)
-    hf_home = os.getenv("HF_HOME")
+    hf_home = (os.getenv("HF_HOME") or "").strip()
     if hf_home:
         hub = os.path.join(hf_home, "hub")
         if hub not in dirs:
             dirs.append(hub)
-    default_hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
-    if default_hub not in dirs:
+    if not dirs:
+        default_hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
         dirs.append(default_hub)
     return dirs
+
+
+def get_hf_download_root() -> str:
+    return _get_hf_hub_cache_dirs()[0]
 
 
 def _check_snapshot_dir(snapshot_dir: str) -> bool:
@@ -84,26 +105,39 @@ def _check_snapshot_dir(snapshot_dir: str) -> bool:
     return has_tok
 
 
+def _hf_repo_folder_name(model_spec: str) -> str:
+    """Map a stock Whisper size or HuggingFace 'owner/repo' spec to its HF hub cache folder name."""
+    spec = (model_spec or "").strip()
+    if spec.startswith("models--"):
+        return spec
+    if "/" in spec:
+        owner, repo = spec.strip("/").split("/", 1)
+        return f"models--{owner}--{repo}"
+    return f"models--Systran--faster-whisper-{spec}"
+
+
 def verify_whisper_model_cache(
     model_size: str = "base",
     cache_dir: Optional[str] = None,
 ) -> Tuple[bool, Optional[str], str]:
     """
-    Verify all required faster-whisper model files exist and are non-truncated
-    in the HuggingFace cache directory before instantiating WhisperModel.
+    Verify all required faster-whisper / CTranslate2 model files exist and are non-truncated
+    in the HuggingFace cache directory (supports stock sizes and 'owner/repo' IDs) before
+    instantiating WhisperModel.
 
     Returns (is_valid, snapshot_path_or_none, reason).
     """
-    if os.path.isdir(model_size):
-        ok = _check_snapshot_dir(model_size)
+    spec = (model_size or "").strip()
+    if spec and os.path.isdir(spec):
+        ok = _check_snapshot_dir(spec)
         return (
             ok,
-            model_size if ok else None,
-            "Verified local model directory." if ok else f"Incomplete model files in {model_size}.",
+            spec if ok else None,
+            "Verified local model directory." if ok else f"Incomplete model files in {spec}.",
         )
 
     hub_dirs = [cache_dir] if cache_dir else _get_hf_hub_cache_dirs()
-    repo_folder = f"models--Systran--faster-whisper-{model_size}"
+    repo_folder = _hf_repo_folder_name(spec)
     checked_paths: List[str] = []
 
     for hub_dir in hub_dirs:
@@ -122,8 +156,8 @@ def verify_whisper_model_cache(
                     rev = f.read().strip()
                 if rev:
                     candidate_snaps.append(os.path.join(snapshots_dir, rev))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed reading Whisper refs/main %s: %s", ref_main, exc)
 
         for entry in sorted(os.listdir(snapshots_dir)):
             snap_path = os.path.join(snapshots_dir, entry)
@@ -147,10 +181,14 @@ def resolve_cached_whisper_model(
 ) -> Tuple[str, str]:
     """
     Return (model_size_or_path, snapshot_path) for the best completely cached
-    Whisper model, stepping down cleanly rather than hanging on half-downloaded models.
+    Whisper / CTranslate2 model, stepping down stock sizes cleanly rather than hanging
+    on half-downloaded models. Explicit HuggingFace 'owner/repo' or local paths are never
+    silently downgraded to stock Whisper sizes.
     Raises FileNotFoundError if no complete cached model exists.
     """
-    fallback_order = [preferred_size, "small", "base", "tiny"]
+    pref = (preferred_size or "").strip()
+    is_explicit_custom = bool(pref and ("/" in pref or pref.startswith("models--") or os.path.isdir(pref)))
+    fallback_order = [pref] if is_explicit_custom else [pref, "small", "base", "tiny"]
     seen: Set[str] = set()
     ordered: List[str] = []
     for m in fallback_order:
@@ -204,22 +242,36 @@ def get_transcript_cache_path(
     return os.path.join(root, vid, "transcript.json")
 
 
-def load_cached_transcript(
+def load_cached_transcript_bundle(
     video_id_or_source: str,
     tmp_root: Optional[str] = None,
-) -> Optional[List[Dict[str, Any]]]:
-    """Load cached word-level transcript if present and non-empty."""
+) -> Optional[Dict[str, Any]]:
+    """Load full transcript.json payload (words + language_detection + meta) if non-empty."""
     path = get_transcript_cache_path(video_id_or_source, tmp_root=tmp_root)
     if not os.path.isfile(path):
         return None
     try:
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
-        words = payload.get("words") if isinstance(payload, dict) else payload
-        if isinstance(words, list) and len(words) > 0:
-            return words
+        if isinstance(payload, dict):
+            words = payload.get("words")
+            if isinstance(words, list) and len(words) > 0:
+                return payload
+        elif isinstance(payload, list) and len(payload) > 0:
+            return {"words": payload, "meta": {}, "language_detection": {}}
     except Exception:
         return None
+    return None
+
+
+def load_cached_transcript(
+    video_id_or_source: str,
+    tmp_root: Optional[str] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Load cached word-level transcript if present and non-empty."""
+    bundle = load_cached_transcript_bundle(video_id_or_source, tmp_root=tmp_root)
+    if bundle and isinstance(bundle.get("words"), list):
+        return bundle["words"]
     return None
 
 
@@ -228,11 +280,12 @@ def save_cached_transcript(
     words: List[Dict[str, Any]],
     tmp_root: Optional[str] = None,
     meta: Optional[Dict[str, Any]] = None,
+    language_detection: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Persist raw word-level transcript.json inside output/tmp/<video_id>/."""
+    """Persist raw word-level transcript.json (with language_detection) inside output/tmp/<video_id>/."""
     path = get_transcript_cache_path(video_id_or_source, tmp_root=tmp_root)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    payload = {
+    payload: Dict[str, Any] = {
         "video_id": derive_video_id(video_id_or_source)
         if not re.fullmatch(r"[A-Za-z0-9_\-]{3,64}", str(video_id_or_source))
         else str(video_id_or_source),
@@ -240,6 +293,8 @@ def save_cached_transcript(
         "meta": meta or {},
         "words": words,
     }
+    if language_detection:
+        payload["language_detection"] = language_detection
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
     return path
@@ -248,19 +303,223 @@ def save_cached_transcript(
 def _is_cuda_whisper_ready() -> bool:
     """Return True only when CUDA runtime & cublas64_12.dll are actually loadable."""
     try:
+        from workflow.media_utils import register_nvidia_dlls
+        register_nvidia_dlls()
+    except Exception as exc:
+        logger.debug("NVIDIA DLL registration skipped during CUDA probe: %s", exc)
+
+    try:
         import ctranslate2
         if ctranslate2.get_cuda_device_count() <= 0:
             return False
-    except Exception:
+    except Exception as exc:
+        logger.debug("ctranslate2 CUDA probe unavailable: %s", exc)
         return False
 
     if sys.platform == "win32":
         import ctypes
         try:
             ctypes.WinDLL("cublas64_12.dll")
-        except Exception:
+        except Exception as exc:
+            logger.debug("cublas64_12.dll unavailable for CUDA Whisper: %s", exc)
             return False
     return True
+
+
+def _resolve_hinglish_model_override() -> str:
+    """Return optional direct-Hinglish CTranslate2 model path/ID from env, .env, or studio_settings.json."""
+    if "CLIPHAVOC_HINGLISH_MODEL" in os.environ:
+        return (os.environ.get("CLIPHAVOC_HINGLISH_MODEL") or "").strip()
+    if _dotenv is not None:
+        env_file = os.path.join(_REPO_ROOT, ".env")
+        if os.path.isfile(env_file):
+            try:
+                vals = _dotenv.dotenv_values(env_file)
+                dot_val = str(vals.get("CLIPHAVOC_HINGLISH_MODEL") or "").strip()
+                if dot_val:
+                    return dot_val
+            except Exception:
+                pass
+    settings_path = os.path.join(_REPO_ROOT, "profiles", "studio_settings.json")
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return str(data.get("cliphavoc_hinglish_model") or "").strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _resolve_whisper_model_source(preferred_model: str) -> Tuple[str, str, Optional[str], bool]:
+    """Resolve (model_name, model_source, download_root, local_files_only) cleanly."""
+    pref = (preferred_model or "").strip()
+    if pref and os.path.isdir(pref):
+        return pref, pref, None, True
+    try:
+        model_name, model_source = resolve_cached_whisper_model(pref or "base")
+        return model_name, model_source, None, True
+    except FileNotFoundError:
+        if is_cliphavoc_offline():
+            raise
+        model_name = pref or "base"
+        download_root = get_hf_download_root()
+        os.makedirs(download_root, exist_ok=True)
+        print(
+            f"[hinglish_captions] Whisper '{model_name}' not cached locally; "
+            f"downloading into HF cache ({download_root})..."
+        )
+        return model_name, model_name, download_root, False
+
+
+def _instantiate_whisper_model(
+    model_source: str,
+    download_root: Optional[str],
+    local_only: bool,
+    compute_type: Optional[str] = None,
+) -> Any:
+    """Instantiate WhisperModel using CUDA float16 (or explicit compute_type) when ready, else CPU."""
+    from faster_whisper import WhisperModel
+    from workflow.media_utils import register_nvidia_dlls
+
+    register_nvidia_dlls()
+    common_kw: Dict[str, Any] = {"local_files_only": local_only}
+    if download_root:
+        common_kw["download_root"] = download_root
+
+    cuda_ct = (compute_type or "").strip() or "float16"
+    cpu_ct = (compute_type or "").strip() or "int8"
+
+    if _is_cuda_whisper_ready():
+        try:
+            return WhisperModel(model_source, device="cuda", compute_type=cuda_ct, **common_kw)
+        except Exception as exc:
+            print(f"[hinglish_captions] CUDA Whisper init failed ({exc}); falling back to CPU.")
+    try:
+        return WhisperModel(model_source, device="cpu", compute_type=cpu_ct, **common_kw)
+    except Exception:
+        if cpu_ct != "int8":
+            return WhisperModel(model_source, device="cpu", compute_type="int8", **common_kw)
+        raise
+
+
+def _release_whisper_model(model: Any) -> None:
+    """Release WhisperModel and free CTranslate2 / CUDA memory strictly before loading another model."""
+    try:
+        del model
+    except Exception:
+        pass
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def _select_probe_model_name() -> str:
+    """Pick the smallest completely cached Whisper model for fast language probing."""
+    for cand in ("tiny", "base", "small", "medium", "turbo", "large-v3"):
+        ok, _, _ = verify_whisper_model_cache(cand)
+        if ok:
+            return cand
+    return "tiny"
+
+
+def detect_spoken_route(
+    audio_path: str,
+    explicit_language: str = "auto",
+    metadata_hint: str = "",
+) -> Dict[str, Any]:
+    """
+    Detect spoken audio route for captions & hooks:
+      - 'english'  when en_prob >= 0.70 and indic_prob < 0.15 and no Devanagari in metadata_hint
+      - 'hinglish' when top_lang in ('hi', 'ur') or indic_prob >= 0.15 (or Devanagari hint)
+      - 'native'   for all other languages (preserving detected_language)
+    Explicit 'en'/'english' or 'hi'/'hinglish' overrides auto-detection immediately.
+    """
+    exp = str(explicit_language or "auto").strip().lower()
+    if exp in ("en", "english"):
+        return {
+            "route": "english",
+            "detected_language": "en",
+            "confidence": 1.0,
+            "en_prob": 1.0,
+            "indic_prob": 0.0,
+            "explicit": True,
+        }
+    if exp in ("hi", "hinglish", "hindi"):
+        return {
+            "route": "hinglish",
+            "detected_language": "hi",
+            "confidence": 1.0,
+            "en_prob": 0.0,
+            "indic_prob": 1.0,
+            "explicit": True,
+        }
+    if exp and exp != "auto":
+        return {
+            "route": "native",
+            "detected_language": exp,
+            "confidence": 1.0,
+            "en_prob": 0.0,
+            "indic_prob": 0.0,
+            "explicit": True,
+        }
+
+    from workflow.media_utils import load_audio_pcm
+
+    audio_arr = load_audio_pcm(audio_path, sample_rate=16000)
+    probe_pref = _select_probe_model_name()
+    _, probe_src, probe_dl, probe_local = _resolve_whisper_model_source(probe_pref)
+    probe_model = _instantiate_whisper_model(probe_src, probe_dl, probe_local)
+    try:
+        try:
+            top_lang, confidence, all_probs = probe_model.detect_language(
+                audio_arr,
+                vad_filter=True,
+                language_detection_segments=3,
+            )
+        except Exception as vad_exc:
+            print(f"[hinglish_captions:lang_probe] VAD probe fallback ({vad_exc}); retrying without VAD.")
+            top_lang, confidence, all_probs = probe_model.detect_language(
+                audio_arr,
+                vad_filter=False,
+                language_detection_segments=3,
+            )
+    finally:
+        # Always release probe model before loading any downstream Whisper / Hinglish model
+        _release_whisper_model(probe_model)
+
+    probs: Dict[str, float] = {str(k).lower(): float(v) for k, v in (all_probs or [])}
+    top = str(top_lang or "").strip().lower() or "en"
+    en_prob = probs.get("en", 1.0 if top == "en" else 0.0)
+    indic_prob = probs.get("hi", 0.0) + probs.get("ur", 0.0)
+    has_deva_hint = has_devanagari(metadata_hint or "")
+
+    if en_prob >= 0.70 and indic_prob < 0.15 and not has_deva_hint:
+        route = "english"
+    elif top in ("hi", "ur") or indic_prob >= 0.15 or has_deva_hint:
+        route = "hinglish"
+    else:
+        route = "native"
+
+    result = {
+        "route": route,
+        "detected_language": top,
+        "confidence": round(float(confidence or 0.0), 4),
+        "en_prob": round(float(en_prob), 4),
+        "indic_prob": round(float(indic_prob), 4),
+        "explicit": False,
+    }
+    print(
+        f"[hinglish_captions:lang_probe] route={route} detected={top} "
+        f"conf={result['confidence']:.2f} en={result['en_prob']:.2f} hi+ur={result['indic_prob']:.2f}"
+    )
+    return result
 
 
 def transcribe_with_cache(
@@ -268,15 +527,16 @@ def transcribe_with_cache(
     video_id: Optional[str] = None,
     preferred_model: str = "base",
     tmp_root: Optional[str] = None,
-    language: Optional[str] = None,
+    language: Optional[str] = "auto",
     force_refresh: bool = False,
+    metadata_hint: str = "",
 ) -> List[Dict[str, Any]]:
     """
-    Cache-first transcription:
-    1. Return output/tmp/<video_id>/transcript.json immediately if cached.
-    2. Otherwise verify Whisper cache integrity (no silent partial-download hangs),
-       load local faster-whisper snapshot with local_files_only=True, transcribe,
-       and persist transcript.json.
+    Cache-first transcription with automatic English / Hinglish / Native routing:
+      1. Return output/tmp/<video_id>/transcript.json immediately if cached.
+      2. Run detect_spoken_route() using lightweight VAD-filtered probe and free probe VRAM.
+      3. Load either optional CLIPHAVOC_HINGLISH_MODEL or verified faster-whisper model,
+         transcribe strictly one model at a time, release VRAM, and persist transcript.json.
     """
     vid = video_id or derive_video_id(audio_or_video_path)
     if not force_refresh:
@@ -288,49 +548,64 @@ def transcribe_with_cache(
             )
             return cached
 
-    model_name, snap_path = resolve_cached_whisper_model(preferred_model)
+    det = detect_spoken_route(
+        audio_or_video_path,
+        explicit_language=language or "auto",
+        metadata_hint=metadata_hint,
+    )
+    route = det["route"]
+    hinglish_override = _resolve_hinglish_model_override() if route == "hinglish" else ""
+    direct_hinglish = bool(hinglish_override)
 
-    from faster_whisper import WhisperModel
-    from workflow.media_utils import load_audio_pcm, register_nvidia_dlls
+    target_pref = hinglish_override if direct_hinglish else preferred_model
+    model_name, model_source, download_root, local_only = _resolve_whisper_model_source(target_pref)
 
-    register_nvidia_dlls()
+    from workflow.media_utils import load_audio_pcm
+
     audio_pcm = load_audio_pcm(audio_or_video_path, speech_filter=True)
     transcribe_kwargs: Dict[str, Any] = {
         "word_timestamps": True,
         "vad_filter": True,
         "condition_on_previous_text": False,
     }
-    if language and language.lower() in ("hi", "en"):
-        transcribe_kwargs["language"] = language.lower()
-        if language.lower() == "hi":
-            transcribe_kwargs["initial_prompt"] = "नमस्ते भाई, पुलिस आ गई! GTA 6 gameplay, ruko chalo."
 
-    def _run_whisper_pass(device: str, compute_type: str):
-        model = WhisperModel(
-            snap_path,
-            device=device,
-            compute_type=compute_type,
-            local_files_only=True,
+    if route == "english":
+        transcribe_kwargs["language"] = "en"
+    elif route == "hinglish":
+        if direct_hinglish:
+            # Direct Hinglish CT2 models (e.g. abhayhadez/anchor-hinglish-apex-ct2)
+            # emit clean Romanized Hinglish + valid word timestamps when locked to language="en".
+            transcribe_kwargs["language"] = "en"
+        else:
+            if det.get("detected_language") in ("hi", "ur", ""):
+                transcribe_kwargs["language"] = "hi"
+            transcribe_kwargs["initial_prompt"] = "नमस्ते भाई, पुलिस आ गई! GTA 6 gameplay, ruko chalo."
+    elif route == "native" and det.get("detected_language"):
+        transcribe_kwargs["language"] = det["detected_language"]
+
+    if direct_hinglish:
+        model = _instantiate_whisper_model(
+            model_source,
+            download_root,
+            local_only,
+            compute_type="default",
         )
+    else:
+        model = _instantiate_whisper_model(model_source, download_root, local_only)
+    try:
         try:
             segs, inf = model.transcribe(audio_pcm, **transcribe_kwargs)
-            return list(segs), inf
+            segments_list = list(segs)
         except Exception as vad_err:
             if transcribe_kwargs.get("vad_filter"):
                 fallback_kw = dict(transcribe_kwargs)
                 fallback_kw["vad_filter"] = False
                 segs, inf = model.transcribe(audio_pcm, **fallback_kw)
-                return list(segs), inf
-            raise vad_err
-
-    if _is_cuda_whisper_ready():
-        try:
-            segments_list, info = _run_whisper_pass("cuda", "float16")
-        except Exception as exc:
-            print(f"[hinglish_captions] CUDA Whisper transcription failed ({exc}); falling back to CPU int8.")
-            segments_list, info = _run_whisper_pass("cpu", "int8")
-    else:
-        segments_list, info = _run_whisper_pass("cpu", "int8")
+                segments_list = list(segs)
+            else:
+                raise vad_err
+    finally:
+        _release_whisper_model(model)
 
     words: List[Dict[str, Any]] = []
     for seg in segments_list:
@@ -346,18 +621,82 @@ def transcribe_with_cache(
                         }
                     )
 
+    detected_lang_final = str(
+        det.get("detected_language") or getattr(inf, "language", "") or ("en" if route == "english" else "hi")
+    ).lower()
+    lang_detection_payload = {
+        "route": route,
+        "detected_language": detected_lang_final,
+        "confidence": det.get("confidence", 0.0),
+        "en_prob": det.get("en_prob", 0.0),
+        "indic_prob": det.get("indic_prob", 0.0),
+        "explicit": bool(det.get("explicit", False)),
+        "direct_hinglish_model": direct_hinglish,
+    }
+
     save_cached_transcript(
         vid,
         words,
         tmp_root=tmp_root,
         meta={
             "model": model_name,
-            "detected_language": getattr(info, "language", None),
+            "detected_language": detected_lang_final,
+            "direct_hinglish_model": direct_hinglish,
             "source": audio_or_video_path,
         },
+        language_detection=lang_detection_payload,
     )
-    print(f"[hinglish_captions] Transcribed & cached {len(words)} words -> output/tmp/{vid}/transcript.json")
+    print(
+        f"[hinglish_captions] Transcribed & cached {len(words)} words "
+        f"(route={route}, lang={detected_lang_final}) -> output/tmp/{vid}/transcript.json"
+    )
     return words
+
+
+def resolve_transcript_language_route(
+    words: Optional[List[Dict[str, Any]]],
+    video_id: str,
+    tmp_root: Optional[str] = None,
+    explicit_language: Optional[str] = "auto",
+    region: Optional[str] = None,
+    metadata_hint: str = "",
+) -> Dict[str, Any]:
+    """
+    Resolve effective {route, detected_language, direct_hinglish_model} after
+    transcript acquisition without reloading Whisper models.
+    """
+    exp = str(explicit_language or "auto").strip().lower()
+    if exp in ("en", "english"):
+        return {"route": "english", "detected_language": "en", "direct_hinglish_model": False}
+    if exp in ("hi", "hinglish", "hindi"):
+        return {
+            "route": "hinglish",
+            "detected_language": "hi",
+            "direct_hinglish_model": bool(_resolve_hinglish_model_override()),
+        }
+    if exp and exp != "auto":
+        return {"route": "native", "detected_language": exp, "direct_hinglish_model": False}
+
+    bundle = load_cached_transcript_bundle(video_id, tmp_root=tmp_root)
+    if bundle and isinstance(bundle.get("language_detection"), dict) and bundle["language_detection"].get("route"):
+        return dict(bundle["language_detection"])
+
+    if region == "in":
+        return {
+            "route": "hinglish",
+            "detected_language": "hi",
+            "direct_hinglish_model": bool(_resolve_hinglish_model_override()),
+        }
+
+    sample_text = " ".join(str(w.get("word") or w.get("text") or "") for w in (words or [])[:60])
+    if has_devanagari(sample_text) or has_devanagari(metadata_hint or ""):
+        return {
+            "route": "hinglish",
+            "detected_language": "hi",
+            "direct_hinglish_model": bool(_resolve_hinglish_model_override()),
+        }
+
+    return {"route": "english", "detected_language": "en", "direct_hinglish_model": False}
 
 
 # ---------------------------------------------------------------------------
@@ -878,6 +1217,7 @@ DEFAULT_HINGLISH_GLOSSARY: Dict[str, str] = {
 def apply_glossary(
     words: List[Dict[str, Any]],
     glossary_dict: Optional[Dict[str, str]] = None,
+    include_defaults: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Stage (c): Replace misheard terms/phrases using glossary_dict while preserving
@@ -886,7 +1226,7 @@ def apply_glossary(
     if not words:
         return words
 
-    effective = dict(DEFAULT_HINGLISH_GLOSSARY)
+    effective = dict(DEFAULT_HINGLISH_GLOSSARY) if include_defaults else {}
     if glossary_dict:
         effective.update(glossary_dict)
 
@@ -1347,14 +1687,18 @@ def ai_repair_clip_captions(
     game_hint: str = "",
     llm_fn: Optional[Callable[[str, str], Any]] = None,
     no_ai: bool = False,
+    route: str = "hinglish",
 ) -> List[Dict[str, Any]]:
     """
     Stage (d): Run short-clip AI spelling repair ONLY on the final 20-60s clip word list
-    (~80-150 words) via llm_router, guarded by all 6 Python validators.
+    (~80-150 words) via llm_router, guarded by defensive validators.
+    Uses English prompt when route='english', Hinglish prompt otherwise.
     Falls back cleanly to clip_words on timeout, bad JSON, or severe length mismatch.
     """
     if not clip_words:
         return []
+
+    eff_route = (route or "hinglish").strip().lower()
 
     # Deterministic cleanup of known ASR phonetic corruptions even when AI is off
     pre_cleaned: List[Dict[str, Any]] = []
@@ -1362,7 +1706,7 @@ def ai_repair_clip_captions(
         item = dict(w)
         raw_tok = (item.get("word") or item.get("text") or "").strip()
         clean_low = re.sub(r"[^\w]", "", raw_tok.lower())
-        if clean_low in _KNOWN_PHONETIC_REPAIRS:
+        if eff_route == "hinglish" and clean_low in _KNOWN_PHONETIC_REPAIRS:
             repl = _KNOWN_PHONETIC_REPAIRS[clean_low]
             m_lead = re.match(r"^([^\w]+)", raw_tok)
             m_trail = re.search(r"([^\w]+)$", raw_tok)
@@ -1373,7 +1717,7 @@ def ai_repair_clip_captions(
                 item["text"] = repaired
         pre_cleaned.append(item)
 
-    if no_ai:
+    if no_ai or eff_route == "native":
         return pre_cleaned
 
     # Only run on short clips (<= 220 words); longer transcripts shouldn't enter stage (d)
@@ -1383,17 +1727,29 @@ def ai_repair_clip_captions(
         for i, w in enumerate(target_slice)
     ]
 
-    system_prompt = (
-        "You are a Hinglish gaming caption spelling fixer. "
-        "Fix ONLY obvious ASR phonetic typos and English gaming loanword misspellings "
-        "(e.g. 'enapisi'->'npc', 'pulisa'->'police', 'jasana'->'jason', 'riyalistika'->'realistic', 'embulemsaj'->'ambulances'). "
-        "STRICT RULES:\n"
-        "1. NEVER translate Hindi words to English (keep 'gaadi', 'bhai', 'kya', 'nahi', 'bas', 'in', 'na', 'par' in Hinglish).\n"
-        "2. NEVER output Devanagari script; use Latin alphabet only.\n"
-        "3. Do NOT capitalize every word in Title Case.\n"
-        "4. Return strict JSON: {\"fixes\": {\"<idx>\": \"<corrected_word>\"}} containing ONLY indices that need spelling repair.\n"
-        "5. If merging a spoken two-word number like 'twenty' 'five', map first idx to '25' and second idx to ''."
-    )
+    if eff_route == "english":
+        system_prompt = (
+            "You are an English gaming caption spelling fixer. "
+            "Fix ONLY obvious ASR transcription typos, contractions, and English gaming term misspellings "
+            "(e.g. 'white city'->'Vice City', 'enapisi'->'NPC', 'lacy'->'Lacy'). "
+            "STRICT RULES:\n"
+            "1. Keep captions 100% natural spoken English — NEVER paraphrase, rewrite, or add extra words.\n"
+            "2. Do NOT capitalize every word in Title Case.\n"
+            "3. Return strict JSON: {\"fixes\": {\"<idx>\": \"<corrected_word>\"}} containing ONLY indices needing spelling repair.\n"
+            "4. If merging a spoken two-word number like 'twenty' 'five', map first idx to '25' and second idx to ''."
+        )
+    else:
+        system_prompt = (
+            "You are a Hinglish gaming caption spelling fixer. "
+            "Fix ONLY obvious ASR phonetic typos and English gaming loanword misspellings "
+            "(e.g. 'enapisi'->'npc', 'pulisa'->'police', 'jasana'->'jason', 'riyalistika'->'realistic', 'embulemsaj'->'ambulances'). "
+            "STRICT RULES:\n"
+            "1. NEVER translate Hindi words to English (keep 'gaadi', 'bhai', 'kya', 'nahi', 'bas', 'in', 'na', 'par' in Hinglish).\n"
+            "2. NEVER output Devanagari script; use Latin alphabet only.\n"
+            "3. Do NOT capitalize every word in Title Case.\n"
+            "4. Return strict JSON: {\"fixes\": {\"<idx>\": \"<corrected_word>\"}} containing ONLY indices that need spelling repair.\n"
+            "5. If merging a spoken two-word number like 'twenty' 'five', map first idx to '25' and second idx to ''."
+        )
     hint_block = f"Game Context: {game_hint}\n" if game_hint else ""
     user_prompt = (
         f"{hint_block}"
@@ -1427,34 +1783,39 @@ _SPEAKER_CHEVRON_RE = re.compile(r"(?:>>+|<<+)")
 _NON_HINGLISH_CHAR_RE = re.compile(r"[^\u0020-\u007E\u0900-\u097F]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
+ENGLISH_HANGING_CONNECTORS: Set[str] = {
+    "and", "but", "so", "because", "or",
+}
+
 HANGING_CONNECTORS: Set[str] = {
     "aur", "matlab", "toh", "lekin", "ki",
     "and", "but", "so", "because", "kyunki", "agar", "ya", "or", "phir", "magar",
 }
 
 
-def sanitize_caption_text(text: str) -> str:
+def sanitize_caption_text(text: str, route: str = "hinglish") -> str:
     """
     Stage (e) text sanitizer: strip all '|' pipes, '[Music]', '[Applause]',
-    YouTube speaker chevrons ('>>'), stray non-Latin/non-Devanagari ASR artifacts,
-    and collapse extra spaces cleanly before writing .manifest.json.
+    YouTube speaker chevrons ('>>'), stray non-Latin/non-Devanagari ASR artifacts
+    (unless route='native'), and collapse extra spaces cleanly before writing .manifest.json.
     """
     if not text:
         return ""
     cleaned = _PIPE_RE.sub("", text)
     cleaned = _SPEAKER_CHEVRON_RE.sub("", cleaned)
     cleaned = _BRACKET_TAG_RE.sub("", cleaned)
-    cleaned = _NON_HINGLISH_CHAR_RE.sub("", cleaned)
+    if (route or "hinglish").strip().lower() != "native":
+        cleaned = _NON_HINGLISH_CHAR_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
     return cleaned
 
 
-def sanitize_caption_words(words: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def sanitize_caption_words(words: List[Dict[str, Any]], route: str = "hinglish") -> List[Dict[str, Any]]:
     """Apply hard sanitizer across a word list, dropping empty tokens cleanly."""
     out: List[Dict[str, Any]] = []
     for w in words:
         raw = w.get("word") if "word" in w else w.get("text", "")
-        cleaned = sanitize_caption_text(str(raw or ""))
+        cleaned = sanitize_caption_text(str(raw or ""), route=route)
         if not cleaned:
             continue
         item = dict(w)
@@ -1495,8 +1856,10 @@ def trim_leading_dead_air(
     return shifted, trim_offset
 
 
-def _is_connector_word(tok: str) -> bool:
+def _is_connector_word(tok: str, route: str = "hinglish") -> bool:
     clean = re.sub(r"[^\w]", "", tok.lower())
+    if (route or "hinglish").strip().lower() == "english":
+        return clean in ENGLISH_HANGING_CONNECTORS
     return clean in HANGING_CONNECTORS
 
 
@@ -1508,10 +1871,11 @@ def snap_clean_end(
     words: List[Dict[str, Any]],
     target_end_sec: float,
     max_extend: float = 8.0,
+    route: str = "hinglish",
 ) -> float:
     """
     Snap clip end-time to a complete sentence boundary so clips never end mid-thought
-    or on hanging connectors ('aur', 'matlab', 'toh', 'lekin', 'ki', 'and', 'but', 'so').
+    or on hanging connectors ('aur', 'matlab', 'toh', 'lekin', 'ki', 'and', 'but', 'so', etc.).
 
     Searches forward up to target_end_sec + max_extend for a sentence ending or clean pause
     after a non-connector word; if none exists forward, steps backward to the nearest
@@ -1543,7 +1907,7 @@ def snap_clean_end(
         if last_idx + 1 < len(sorted_words)
         else 1.0
     )
-    if not _is_connector_word(cur_tok) and (_ends_sentence(cur_tok) or next_gap >= 0.45):
+    if not _is_connector_word(cur_tok, route=route) and (_ends_sentence(cur_tok) or next_gap >= 0.45):
         return round(max(float(target_end_sec), min(max_end, cur_end + 0.15)), 3)
 
     # 1. Search forward within [last_idx, max_end] for sentence terminator or clean pause
@@ -1553,7 +1917,7 @@ def snap_clean_end(
         if w_end > max_end:
             break
         tok = (w.get("word") or w.get("text") or "").strip()
-        if _is_connector_word(tok):
+        if _is_connector_word(tok, route=route):
             continue
         gap_after = (
             float(sorted_words[j + 1].get("start", w_end)) - w_end
@@ -1569,14 +1933,14 @@ def snap_clean_end(
         w_end = float(w.get("end", 0.0))
         if w_end <= max_end:
             tok = (w.get("word") or w.get("text") or "").strip()
-            if not _is_connector_word(tok):
+            if not _is_connector_word(tok, route=route):
                 return round(min(max_end, w_end + 0.15), 3)
 
     # 3. Step backward from last_idx so we NEVER cut on a hanging connector
     for j in range(last_idx, -1, -1):
         w = sorted_words[j]
         tok = (w.get("word") or w.get("text") or "").strip()
-        if not _is_connector_word(tok):
+        if not _is_connector_word(tok, route=route):
             w_end = float(w.get("end", target_end_sec))
             return round(w_end + 0.15, 3)
 
@@ -1584,7 +1948,7 @@ def snap_clean_end(
 
 
 # ---------------------------------------------------------------------------
-# Unified 5-Stage Entry Point
+# Unified Route-Aware Caption Entry Point
 # ---------------------------------------------------------------------------
 
 def process_hinglish_captions(
@@ -1594,41 +1958,67 @@ def process_hinglish_captions(
     use_ai_repair: bool = False,
     llm_fn: Optional[Callable[[str, str], Any]] = None,
     uppercase: bool = False,
+    route: str = "hinglish",
+    skip_translit: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Execute the complete 5-stage Hinglish caption pipeline on [{word, start, end}]:
-      (a) Devanagari script gate & precomposed nukta splitting
-      (b) Deterministic Hinglish transliteration
-      (c) apply_glossary preserving exact timestamps
-      (d) Optional short-clip AI spelling repair with 6 validators
-      (e) Hard sanitizer (strip '|', '[Music]', '[Applause]', extra spaces)
+    Execute the complete route-aware caption pipeline on [{word, start, end}]:
+      - route='hinglish': Stages (a) Devanagari gate -> (b) transliteration (skipped when skip_translit=True)
+        -> (c) glossary -> (d) Hinglish AI repair -> (e) sanitizer.
+      - route='english': skip (a)-(b) Devanagari/Hindi rules -> English glossary -> English AI repair -> sanitizer.
+      - route='native': skip (a)-(b) & Hindi defaults -> custom glossary -> Unicode-preserving sanitizer.
     """
     if not words:
         return []
 
-    # Stages (a) + (b)
-    stage_ab: List[Dict[str, Any]] = []
-    for w in words:
-        item = copy.deepcopy(w)
-        raw = str(item.get("word") or item.get("text") or "").strip()
-        conv = transliterate_token_to_hinglish(raw)
-        if "word" in item or "text" not in item:
-            item["word"] = conv
-        if "text" in item:
-            item["text"] = conv
-        stage_ab.append(item)
+    eff_route = (route or "hinglish").strip().lower()
+    if eff_route == "auto":
+        eff_route = "hinglish"
 
-    # Stage (c)
-    stage_c = apply_glossary(stage_ab, glossary_dict)
+    # Stages (a) + (b): run on every token for standard Hinglish, or strictly on
+    # stray Devanagari tokens when direct-Hinglish CT2 mode sets skip_translit=True.
+    if eff_route == "hinglish":
+        stage_ab: List[Dict[str, Any]] = []
+        for w in words:
+            item = copy.deepcopy(w)
+            raw = str(item.get("word") or item.get("text") or "").strip()
+            if not skip_translit or has_devanagari(raw):
+                conv = transliterate_token_to_hinglish(raw)
+                if "word" in item or "text" not in item:
+                    item["word"] = conv
+                if "text" in item:
+                    item["text"] = conv
+            stage_ab.append(item)
+    else:
+        stage_ab = [copy.deepcopy(w) for w in words]
 
-    # Stage (d)
+    # Stage (c): English/Hinglish glossary vs native user-only glossary
+    if eff_route == "english":
+        eng_glossary = {
+            k: v
+            for k, v in (glossary_dict or {}).items()
+            if k and v and not has_devanagari(k) and not has_devanagari(v)
+        }
+        stage_c = apply_glossary(stage_ab, eng_glossary, include_defaults=True)
+    elif eff_route == "native":
+        stage_c = apply_glossary(stage_ab, glossary_dict, include_defaults=False) if glossary_dict else stage_ab
+    else:
+        stage_c = apply_glossary(stage_ab, glossary_dict, include_defaults=True)
+
+    # Stage (d): Route-aware short-clip AI spelling repair
     if use_ai_repair:
-        stage_d = ai_repair_clip_captions(stage_c, game_hint=game_hint, llm_fn=llm_fn, no_ai=False)
+        stage_d = ai_repair_clip_captions(
+            stage_c,
+            game_hint=game_hint,
+            llm_fn=llm_fn,
+            no_ai=False,
+            route=eff_route,
+        )
     else:
         stage_d = stage_c
 
-    # Stage (e)
-    stage_e = sanitize_caption_words(stage_d)
+    # Stage (e): Hard sanitizer
+    stage_e = sanitize_caption_words(stage_d, route=eff_route)
 
     if uppercase:
         for item in stage_e:
@@ -1688,3 +2078,96 @@ def add_permanent_glossary_entry(
         json.dump({"glossary": current}, f, indent=2, ensure_ascii=False)
     os.replace(tmp_path, target)
     return current
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    """Format fractional seconds into standard SubRip timestamp `HH:MM:SS,mmm`."""
+    total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    sec = total_s % 60
+    minute = (total_s // 60) % 60
+    hour = total_s // 3600
+    return f"{hour:02d}:{minute:02d}:{sec:02d},{ms:03d}"
+
+
+def export_srt(
+    words: List[Dict[str, Any]],
+    output_path: str,
+    max_words_per_cue: int = 5,
+    max_cue_duration: float = 2.8,
+    max_gap_sec: float = 0.65,
+) -> str:
+    """
+    Export timed caption words (`word` or `text`, `start`, `end`) to an editable UTF-8 `.srt` file
+    for Adobe Premiere Pro / After Effects / Resolve. Returns `output_path`.
+    """
+    normalized: List[Dict[str, Any]] = []
+    for item in words or []:
+        if not isinstance(item, dict):
+            continue
+        raw_txt = item.get("word") if item.get("word") is not None else item.get("text")
+        txt = re.sub(r"\s+", " ", str(raw_txt or "").replace("|", " ")).strip()
+        if not txt:
+            continue
+        try:
+            start = max(0.0, float(item.get("start", 0.0)))
+            end = float(item.get("end", start + 0.25))
+        except Exception as exc:
+            logger.debug("Skipping caption token with invalid timestamps (%r): %s", item, exc)
+            continue
+        if end <= start:
+            end = start + 0.08
+        normalized.append({"text": txt, "start": start, "end": end})
+
+    cues: List[Dict[str, Any]] = []
+    cur_tokens: List[str] = []
+    cur_start = 0.0
+    cur_end = 0.0
+    prev_cue_end = 0.0
+
+    def _flush() -> None:
+        nonlocal cur_tokens, cur_start, cur_end, prev_cue_end
+        if not cur_tokens:
+            return
+        s_val = max(prev_cue_end, cur_start)
+        e_val = max(s_val + 0.08, cur_end)
+        cues.append({"start": s_val, "end": e_val, "text": " ".join(cur_tokens)})
+        prev_cue_end = e_val
+        cur_tokens = []
+
+    for tok in normalized:
+        if not cur_tokens:
+            cur_tokens = [tok["text"]]
+            cur_start = tok["start"]
+            cur_end = tok["end"]
+        else:
+            gap = tok["start"] - cur_end
+            span = tok["end"] - cur_start
+            ends_sentence = cur_tokens[-1].endswith((".", "!", "?", "..."))
+            if (
+                len(cur_tokens) >= max(1, int(max_words_per_cue))
+                or gap > max_gap_sec
+                or span > max_cue_duration
+                or ends_sentence
+            ):
+                _flush()
+                cur_tokens = [tok["text"]]
+                cur_start = tok["start"]
+                cur_end = tok["end"]
+            else:
+                cur_tokens.append(tok["text"])
+                cur_end = max(cur_end, tok["end"])
+    _flush()
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    blocks: List[str] = []
+    for idx, cue in enumerate(cues, start=1):
+        blocks.append(
+            f"{idx}\n"
+            f"{format_srt_timestamp(cue['start'])} --> {format_srt_timestamp(cue['end'])}\n"
+            f"{cue['text']}\n"
+        )
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(blocks))
+    return output_path

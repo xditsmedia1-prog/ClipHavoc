@@ -43,7 +43,9 @@ from workflow.core.games import detect_game_context
 from workflow.core.hinglish_captions import (
     derive_video_id,
     load_cached_transcript,
+    export_srt,
     process_hinglish_captions,
+    resolve_transcript_language_route,
     save_cached_transcript,
     snap_clean_end,
     transcribe_with_cache,
@@ -69,7 +71,7 @@ from workflow.remotion_bridge import (
     render_still_review_sheet,
     render_with_remotion,
 )
-from workflow.style_registry import load_preset
+from workflow.style_registry import load_preset, resolve_text_style_colors
 
 
 def _lookup_creator_profile(streamer_name: Optional[str]) -> Dict[str, Any]:
@@ -127,18 +129,24 @@ def run_stream_clip(
     os.makedirs(output_dir, exist_ok=True)
     is_yt = is_youtube_url(url_or_path)
 
+    eff_repo_root = os.path.abspath(str(kwargs.get("repo_root") or _REPO_ROOT))
+    tmp_root = os.path.join(eff_repo_root, "output", "tmp")
     video_id = derive_video_id(url_or_path)
     clean_stem = re.sub(r"[^a-zA-Z0-9_\-]", "_", output_name) if output_name else ""
     job_id = clean_stem or video_id
-    tmp_dir = os.path.join(_REPO_ROOT, "output", "tmp", job_id)
+    tmp_dir = os.path.join(tmp_root, job_id)
     os.makedirs(tmp_dir, exist_ok=True)
 
     creator_profile = _lookup_creator_profile(streamer_name)
-    eff_region = region or creator_profile.get("region") or ("in" if (spoken_language == "hi") else "intl")
-    eff_lang = spoken_language or creator_profile.get("spoken_language") or ("hi" if eff_region == "in" else "en")
+    req_lang = str(spoken_language or "auto").strip().lower()
+    if req_lang == "auto" and region in ("in", "intl"):
+        eff_probe_lang = "hinglish" if region == "in" else "en"
+    else:
+        eff_probe_lang = req_lang
+    eff_region = region or creator_profile.get("region") or ("in" if eff_probe_lang in ("hi", "hinglish") else "intl")
 
     print(f"[stream_clip] Job={job_id} | VideoID={video_id} | Tmp={tmp_dir}")
-    print(f"[stream_clip] Starting ingest for: {url_or_path} (region={eff_region}, lang={eff_lang})")
+    print(f"[stream_clip] Starting ingest for: {url_or_path} (region={eff_region}, lang={eff_probe_lang})")
 
     # 1. Probe metadata (YouTube rejects active live streams & gives heatmap + title)
     yt_meta: Dict[str, Any] = {}
@@ -184,7 +192,7 @@ def run_stream_clip(
         merged_glossary.update(glossary_dict)
 
     # 2. Cache-first transcript lookup (never re-runs Whisper on re-style/re-crop)
-    words: Optional[List[Dict[str, Any]]] = load_cached_transcript(video_id)
+    words: Optional[List[Dict[str, Any]]] = load_cached_transcript(video_id, tmp_root=tmp_root)
     if words:
         print(f"[stream_clip] Loaded cached transcript ({len(words)} words) for '{video_id}'.")
 
@@ -218,17 +226,33 @@ def run_stream_clip(
             cookies_from_browser=cookies_from_browser,
         )
         if words:
-            save_cached_transcript(video_id, words, meta={"source": "youtube_json3"})
+            save_cached_transcript(video_id, words, tmp_root=tmp_root, meta={"source": "youtube_json3"})
 
     if not words:
         model_size = select_safe_whisper_model()
-        print(f"[stream_clip] Running cache-verified Whisper ({model_size})...")
+        print(f"[stream_clip] Running cache-verified Whisper ({model_size}, lang={eff_probe_lang})...")
         words = transcribe_with_cache(
             audio_or_video_path=audio_path,
             video_id=video_id,
             preferred_model=model_size,
-            language=eff_lang,
+            language=eff_probe_lang,
+            tmp_root=tmp_root,
+            metadata_hint=title_hint,
         )
+
+    lang_info = resolve_transcript_language_route(
+        words=words,
+        video_id=video_id,
+        tmp_root=tmp_root,
+        explicit_language=eff_probe_lang,
+        region=region,
+        metadata_hint=title_hint,
+    )
+    caption_route = str(lang_info.get("route") or "english").lower()
+    detected_language = str(lang_info.get("detected_language") or ("hi" if caption_route == "hinglish" else "en")).lower()
+    direct_hinglish = bool(lang_info.get("direct_hinglish_model", False))
+    eff_region = "in" if caption_route == "hinglish" else "intl"
+    print(f"[stream_clip] Caption route={caption_route} (detected={detected_language}, direct_hinglish={direct_hinglish})")
 
     # Probe source duration so snap_clean_end stays inside media bounds
     try:
@@ -321,12 +345,7 @@ def run_stream_clip(
         style_config["layout"]["name"] = preset
         style_config["layout"]["splitRatio"] = "30/70" if preset in ("split_30_70", "split_42_58") else "50/50"
         style_config["layout"]["captionY"] = 576 if preset in ("split_30_70", "split_42_58") else 960
-        typo = style_config.get("typography", {})
-        eff_text_style = {
-            "baseColor": typo.get("inactiveWordColor", "#FFFFFF"),
-            "highlightColor": typo.get("accentColor") or typo.get("activeWordColor") or "#FFD400",
-            "effect": "normal",
-        }
+        eff_text_style = resolve_text_style_colors(style_name, style_config)
         branding = style_config.get("branding", {})
         if branding.get("hideLogos"):
             game_badge_final = ""
@@ -344,12 +363,12 @@ def run_stream_clip(
 
     for clip_idx, sel_win in enumerate(target_windows, start=1):
         clip_stem = base_stem if len(target_windows) == 1 else f"{base_stem}_{clip_idx}"
-        clip_tmp_dir = os.path.join(_REPO_ROOT, "output", "tmp", clip_stem)
+        clip_tmp_dir = os.path.join(tmp_root, clip_stem)
         os.makedirs(clip_tmp_dir, exist_ok=True)
 
         win_start, win_end = float(sel_win["start"]), float(sel_win["end"])
         if words and clean_end and (start is None or end is None):
-            snapped_end = snap_clean_end(words, win_end, max_extend=8.0)
+            snapped_end = snap_clean_end(words, win_end, max_extend=8.0, route=caption_route)
             if source_total_dur > 0:
                 snapped_end = min(source_total_dur, snapped_end)
             if snapped_end > win_start + 12.0:
@@ -437,14 +456,21 @@ def run_stream_clip(
                 sliced_words,
                 glossary_dict=merged_glossary,
                 game_hint=llm_game_hint,
-                use_ai_repair=(eff_region == "in" and not no_ai),
+                use_ai_repair=(caption_route in ("hinglish", "english") and not no_ai),
                 uppercase=True,
+                route=caption_route,
+                skip_translit=direct_hinglish,
             )
 
         # 9. Verified Hook Gate
         effective_hook = hook_text
         if not effective_hook and creator_profile.get("hook_mode", "auto") != "off" and sliced_words:
-            hook_res = generate_verified_hook(sliced_words, game_hint=llm_game_hint, no_ai=no_ai)
+            hook_res = generate_verified_hook(
+                sliced_words,
+                game_hint=llm_game_hint,
+                no_ai=no_ai,
+                route=caption_route,
+            )
             effective_hook = hook_res.get("hook")
             hl_set = {h.lower() for h in hook_res.get("highlight_words", [])}
             for sw in sliced_words:
@@ -499,6 +525,9 @@ def run_stream_clip(
             source_clip_path_meta=video_slice_path,
             source_frame_path=frame_jpg,
             skip_panes=eff_prepare_only,
+            repo_root=eff_repo_root,
+            caption_route=caption_route,
+            detected_language=detected_language,
         )
         print(f"[stream_clip] Manifest ({clip_status}) written: {manifest_path}")
 
@@ -511,7 +540,9 @@ def run_stream_clip(
             print(f"[stream_clip] Triggering headless Remotion render: {rendered_mp4}...")
             render_with_remotion(manifest_path, raw_rendered)
             master_and_remux(raw_rendered, rendered_mp4)
-            print(f"[stream_clip] Mastered render complete: {rendered_mp4}")
+            srt_path = os.path.splitext(rendered_mp4)[0] + ".srt"
+            export_srt(manifest.get("words") or sliced_words, srt_path)
+            print(f"[stream_clip] Mastered render complete: {rendered_mp4} (SRT: {srt_path})")
 
         if review_sheet and not eff_prepare_only:
             sheet_filename = f"{manifest_stem}_sheet.jpg" if clean_stem or len(target_windows) > 1 else "review_sheet.jpg"

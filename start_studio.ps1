@@ -5,16 +5,23 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = $PSScriptRoot
 Set-Location $RepoRoot
 
-Write-Host "==========================================================" -ForegroundColor Amber
+Write-Host "==========================================================" -ForegroundColor Yellow
 Write-Host "         LAUNCHING CLIPHAVOC STUDIO                       " -ForegroundColor Green
-Write-Host "==========================================================" -ForegroundColor Amber
+Write-Host "==========================================================" -ForegroundColor Yellow
 Write-Host "Backend API:  http://127.0.0.1:8787" -ForegroundColor Cyan
 Write-Host "Frontend App: http://127.0.0.1:5173" -ForegroundColor Cyan
 Write-Host ""
 
+$VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $VenvPython)) {
+    Write-Host "[ERROR] Virtual environment not found: $VenvPython" -ForegroundColor Red
+    Write-Host "Please run .\ClipHavoc-Setup.bat or .\scripts\install.ps1 first to create .venv." -ForegroundColor Yellow
+    exit 1
+}
+
 # 1. Start FastAPI Backend (Port 8787)
 Write-Host "[1/3] Starting FastAPI studio backend..." -ForegroundColor Yellow
-$BackendProcess = Start-Process python -ArgumentList "workflow/studio_server.py" -WorkingDirectory $RepoRoot -PassThru -NoNewWindow
+$BackendProcess = Start-Process $VenvPython -ArgumentList "workflow/studio_server.py" -WorkingDirectory $RepoRoot -PassThru -NoNewWindow
 
 # 2. Start Vite Dev Server (Port 5173)
 Write-Host "[2/3] Starting Vite dev frontend..." -ForegroundColor Yellow

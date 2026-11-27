@@ -15,7 +15,10 @@ Hardened Fast Ingestion & yt-dlp Wrapper:
 
 import glob
 import json
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 import re
 import shutil
 import subprocess
@@ -159,13 +162,13 @@ def _run_subprocess_with_stall_timeout(
                 with lock:
                     last_activity[0] = time.monotonic()
                 target.append(line)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Subprocess pipe drain ended: %s", exc)
         finally:
             try:
                 pipe.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Subprocess pipe close failed: %s", exc)
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_lines), daemon=True)
     t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_lines), daemon=True)
@@ -583,8 +586,8 @@ def download_youtube_video_slice_resilient(
     try:
         if os.path.isfile(raw_slice):
             os.remove(raw_slice)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed removing raw slice temp file %s: %s", raw_slice, exc)
     return output_path
 
 

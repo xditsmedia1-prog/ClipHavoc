@@ -31,7 +31,10 @@ Clean-Room FastAPI + Uvicorn Backend for ClipHavoc Studio:
 
 import asyncio
 import json
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 import queue
 import re
 import shutil
@@ -61,6 +64,7 @@ from workflow.core.hinglish_captions import (
     DEFAULT_GLOSSARY_PATH,
     add_permanent_glossary_entry,
     apply_glossary,
+    export_srt,
     load_permanent_glossary,
     sanitize_caption_text,
 )
@@ -90,9 +94,11 @@ from workflow.core.publisher import (
 from workflow.core.storage_cleaner import (
     _all_manifests_refs,
     delete_clips,
+    get_drive_telemetry,
     get_storage_summary,
     inspect_clip_footprint,
     purge_orphan_temp,
+    resolve_ai_cache_root,
 )
 from workflow.core.media_guard import probe_best_h264_encoder
 from workflow.core.tts_client import DEFAULT_VOICE_REF, DEFAULT_VOICE_REF_TEXT, resolve_qwen_python
@@ -107,7 +113,7 @@ from workflow.remotion_bridge import (
     render_with_remotion,
     sync_assets_to_remotion,
 )
-from workflow.style_registry import load_preset
+from workflow.style_registry import load_preset, resolve_text_style_colors
 
 
 # ---------------------------------------------------------------------------
@@ -272,13 +278,19 @@ def _write_env_updates(env_path: str, updates: Dict[str, str]) -> None:
         if k in remaining:
             val = remaining.pop(k)
             new_lines.append(f"{k}={val}")
-            os.environ[k] = val
+            if val == "":
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
         else:
             new_lines.append(line)
 
     for k, val in remaining.items():
         new_lines.append(f"{k}={val}")
-        os.environ[k] = val
+        if val == "":
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = val
 
     tmp_p = f"{env_path}.tmp"
     with open(tmp_p, "w", encoding="utf-8") as f:
@@ -295,6 +307,7 @@ def _load_studio_settings(repo_root: str = _REPO_ROOT) -> Dict[str, Any]:
         "default_voice_ref_text": os.path.relpath(DEFAULT_VOICE_REF_TEXT, _REPO_ROOT).replace("\\", "/"),
         "default_qwen_model": "1.7b",
         "default_llm_provider": "auto",
+        "cliphavoc_hinglish_model": "",
     }
     p = _settings_path(repo_root)
     if os.path.isfile(p):
@@ -303,8 +316,8 @@ def _load_studio_settings(repo_root: str = _REPO_ROOT) -> Dict[str, Any]:
                 data = json.load(f)
             if isinstance(data, dict):
                 defaults.update(data)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed reading Studio settings %s: %s", p, exc)
     return defaults
 
 
@@ -318,6 +331,7 @@ def _save_studio_settings(updates: Dict[str, Any], repo_root: str = _REPO_ROOT) 
         "default_voice_ref_text",
         "default_qwen_model",
         "default_llm_provider",
+        "cliphavoc_hinglish_model",
     }
     for k, v in updates.items():
         if k in allowed and v is not None:
@@ -355,8 +369,8 @@ def _probe_heavy_health(force_refresh: bool = False) -> Dict[str, Any]:
         if res.returncode == 0:
             ffmpeg_ok = True
             ffmpeg_ver = (res.stdout.splitlines()[0] if res.stdout else "ok").replace("ffmpeg version ", "").split(" Copyright")[0].strip()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("FFmpeg version probe failed: %s", exc)
 
     # 2. NVENC
     encoder = "libx264"
@@ -364,12 +378,13 @@ def _probe_heavy_health(force_refresh: bool = False) -> Dict[str, Any]:
     try:
         encoder = probe_best_h264_encoder(force_reprobe=force_refresh)
         nvenc_ok = encoder == "h264_nvenc"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("NVENC probe failed: %s", exc)
 
     # 3. Node + Remotion
     node_path = shutil.which("node") or ""
-    npx_path = shutil.which("npx.cmd") or shutil.which("npx") or ""
+    preferred_npx = "npx.cmd" if os.name == "nt" else "npx"
+    npx_path = shutil.which(preferred_npx) or shutil.which("npx") or ""
     node_ver = ""
     if node_path:
         try:
@@ -382,14 +397,15 @@ def _probe_heavy_health(force_refresh: bool = False) -> Dict[str, Any]:
             )
             if res_n.returncode == 0:
                 node_ver = res_n.stdout.strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Node version probe failed: %s", exc)
     remotion_ready = os.path.isdir(os.path.join(REMOTION_DIR, "node_modules"))
 
-    # 4. Qwen3-TTS (D: cache/venv + CUDA probe)
+    # 4. Qwen3-TTS (portable cache/venv + CUDA probe)
     qwen_py = resolve_qwen_python()
-    qwen_exists = os.path.isfile(qwen_py)
-    d_cache_exists = os.path.exists(r"D:\ai-cache") or os.path.exists(r"C:\tools\qwen-tts-env")
+    qwen_exists = bool(qwen_py and os.path.isfile(qwen_py))
+    cache_root = resolve_ai_cache_root()
+    d_cache_exists = os.path.exists(cache_root) or os.path.exists(r"C:\tools\qwen-tts-env")
     qwen_cuda = False
     if qwen_exists:
         try:
@@ -434,8 +450,14 @@ def compute_health_snapshot(repo_root: str = _REPO_ROOT, refresh: bool = False) 
     heavy = _probe_heavy_health(force_refresh=refresh)
 
     env_vals = _read_env_map(_env_path(repo_root))
-    gemini_set = bool(env_vals.get("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEY"))
-    groq_set = bool(env_vals.get("GROQ_API_KEY") or os.getenv("GROQ_API_KEY"))
+
+    def _has_env_key(key: str) -> bool:
+        val = env_vals[key] if key in env_vals else (os.getenv(key) or "")
+        return bool(str(val).strip())
+
+    gemini_set = _has_env_key("GEMINI_API_KEY")
+    groq_set = _has_env_key("GROQ_API_KEY")
+    openai_set = _has_env_key("OPENAI_API_KEY")
 
     ollama_url = (env_vals.get("OLLAMA_BASE_URL") or os.getenv("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").rstrip("/")
     ollama_ok = False
@@ -448,45 +470,31 @@ def compute_health_snapshot(repo_root: str = _REPO_ROOT, refresh: bool = False) 
     settings = _load_studio_settings(repo_root)
     pref_llm = str(settings.get("default_llm_provider") or "auto").lower()
 
-    if pref_llm == "groq" and groq_set:
-        active_provider = "groq"
-        active_model = env_vals.get("GROQ_MODEL") or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
-    elif pref_llm == "ollama" and ollama_ok:
-        active_provider = "ollama"
-        active_model = env_vals.get("OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or "llama3.1"
-    elif gemini_set:
-        active_provider = "gemini"
-        active_model = env_vals.get("DIRECTOR_MODEL") or os.getenv("DIRECTOR_MODEL") or "gemini-3.8-flash"
-    elif groq_set:
-        active_provider = "groq"
-        active_model = env_vals.get("GROQ_MODEL") or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
-    elif ollama_ok:
-        active_provider = "ollama"
-        active_model = env_vals.get("OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or "llama3.1"
-    else:
-        active_provider = "none"
-        active_model = "deterministic"
+    gemini_model = env_vals.get("DIRECTOR_MODEL") or os.getenv("DIRECTOR_MODEL") or "gemini-2.5-flash"
+    groq_model = env_vals.get("GROQ_MODEL") or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
+    openai_model = env_vals.get("OPENAI_MODEL") or os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
+    ollama_model = env_vals.get("OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or "llama3.1"
 
-    disk: Dict[str, Any] = {}
-    for drive in ("F:", "D:"):
-        drive_root = f"{drive}\\" if sys.platform == "win32" else "/"
-        if sys.platform != "win32" and drive == "D:":
-            exists = False
-        else:
-            exists = os.path.exists(drive_root)
-        if exists:
-            try:
-                du = shutil.disk_usage(drive_root)
-                disk[drive] = {
-                    "exists": True,
-                    "free_gb": round(du.free / 1e9, 2),
-                    "total_gb": round(du.total / 1e9, 2),
-                    "free_bytes": du.free,
-                }
-            except Exception:
-                disk[drive] = {"exists": False, "free_gb": 0.0, "total_gb": 0.0, "free_bytes": 0}
-        else:
-            disk[drive] = {"exists": False, "free_gb": 0.0, "total_gb": 0.0, "free_bytes": 0}
+    if pref_llm == "gemini" and gemini_set:
+        active_provider, active_model = "gemini", gemini_model
+    elif pref_llm == "groq" and groq_set:
+        active_provider, active_model = "groq", groq_model
+    elif pref_llm == "openai" and openai_set:
+        active_provider, active_model = "openai", openai_model
+    elif pref_llm == "ollama" and ollama_ok:
+        active_provider, active_model = "ollama", ollama_model
+    elif gemini_set:
+        active_provider, active_model = "gemini", gemini_model
+    elif groq_set:
+        active_provider, active_model = "groq", groq_model
+    elif openai_set:
+        active_provider, active_model = "openai", openai_model
+    elif ollama_ok:
+        active_provider, active_model = "ollama", ollama_model
+    else:
+        active_provider, active_model = "none", "deterministic"
+
+    telem = get_drive_telemetry(repo_root=repo_root, env_vals=env_vals)
 
     return {
         "ok": bool(heavy["ffmpeg"]["ok"] and heavy["remotion_node"]["ok"]),
@@ -501,10 +509,15 @@ def compute_health_snapshot(repo_root: str = _REPO_ROOT, refresh: bool = False) 
             "configured": {
                 "gemini": gemini_set,
                 "groq": groq_set,
+                "openai": openai_set,
                 "ollama": ollama_ok,
             },
         },
-        "disk": disk,
+        "workspace_drive": telem["workspace_drive"],
+        "workspace_free_gb": telem["workspace_free_gb"],
+        "cache_drive": telem["cache_drive"],
+        "cache_free_gb": telem["cache_free_gb"],
+        "disk": telem["disk"],
         "timestamp": round(time.time(), 3),
     }
 
@@ -562,12 +575,11 @@ def _apply_reexport_edits_to_manifest(
             cur_layout = dict(manifest.get("styleConfig", {}).get("layout") or preset_cfg.get("layout") or {})
             preset_cfg["layout"] = cur_layout
             manifest["styleConfig"] = preset_cfg
-            typo = preset_cfg.get("typography", {})
-            manifest["textStyle"] = {
-                "baseColor": typo.get("inactiveWordColor", "#FFFFFF"),
-                "highlightColor": typo.get("accentColor") or typo.get("activeWordColor") or "#FFD400",
-                "effect": manifest.get("textStyle", {}).get("effect", "normal"),
-            }
+            manifest["textStyle"] = resolve_text_style_colors(
+                caption_style,
+                preset_cfg,
+                effect=manifest.get("textStyle", {}).get("effect", "normal"),
+            )
         except Exception:
             manifest.setdefault("styleConfig", {})["caption_style"] = str(caption_style)
             manifest["styleConfig"]["name"] = str(caption_style)
@@ -716,6 +728,9 @@ def _execute_reexport_job(
     master_and_remux(raw_mp4, final_mp4, target_lufs=-14.0)
     qa_result = measure_audio_qa(final_mp4, is_master=True)
 
+    srt_path = os.path.splitext(final_mp4)[0] + ".srt"
+    export_srt(paced_words or manifest.get("words") or [], srt_path)
+
     manifest["status"] = "exported"
     _atomic_write_json(manifest_path, manifest)
 
@@ -742,8 +757,8 @@ def _execute_reexport_job(
     if os.path.isfile(raw_mp4):
         try:
             os.remove(raw_mp4)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed removing temp raw_mp4 %s: %s", raw_mp4, exc)
 
     ts = int(time.time())
     return {
@@ -792,6 +807,7 @@ class CreateJobPayload(BaseModel):
     pre_effect: Optional[str] = None
     bgm: Optional[str] = None
     no_sfx: Optional[bool] = False
+    spoken_language: Optional[str] = "auto"
     prepare_only: bool = True
     clip_count: int = 3
     render: bool = True
@@ -863,12 +879,17 @@ class SettingsUpdatePayload(BaseModel):
     default_voice_ref_text: Optional[str] = None
     default_qwen_model: Optional[str] = None
     default_llm_provider: Optional[str] = None
+    cliphavoc_hinglish_model: Optional[str] = None
+    CLIPHAVOC_HINGLISH_MODEL: Optional[str] = None
     GEMINI_API_KEY: Optional[str] = None
     GROQ_API_KEY: Optional[str] = None
+    OPENAI_API_KEY: Optional[str] = None
+    YOUTUBE_API_KEY: Optional[str] = None
     OLLAMA_BASE_URL: Optional[str] = None
     OLLAMA_MODEL: Optional[str] = None
     GROQ_MODEL: Optional[str] = None
     DIRECTOR_MODEL: Optional[str] = None
+    clear_keys: Optional[List[str]] = None
 
 
 class PlatformConfigPayload(BaseModel):
@@ -1120,18 +1141,21 @@ def create_app(
                     active_job_ids.add(str(j["id"]))
                     if j.get("clip_id"):
                         active_clip_ids.add(str(j["clip_id"]))
+                    payload_cid = (j.get("payload") or {}).get("clip_id")
+                    if payload_cid:
+                        active_clip_ids.add(str(payload_cid))
                     for cid in (j.get("result") or {}).get("clip_ids") or []:
                         if cid:
                             active_clip_ids.add(str(cid))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed listing active render jobs: %s", exc)
         try:
             pq = get_publish_queue()
             for pj in pq.list_jobs(limit=100):
                 if pj.get("status") == "uploading" and pj.get("clip_id"):
                     active_clip_ids.add(str(pj["clip_id"]))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed listing active publish jobs: %s", exc)
         return active_job_ids, active_clip_ids
 
     def _build_clip_summary(
@@ -1172,7 +1196,22 @@ def create_app(
 
         cached_src = _find_cached_source_clip(stem, data, repo_root=repo_root)
         style_cfg = data.get("styleConfig") or {}
-        caption_style = style_cfg.get("caption_style") or style_cfg.get("name") or "viral_pop"
+        known_preset_ids = {
+            "viral_pop",
+            "gaming_hype",
+            "glow_pill",
+            "reach_zero_logo",
+            "minimal_bar",
+            "clean_authority",
+        }
+        style_name_val = str(style_cfg.get("name") or "").strip()
+        style_cap_val = str(style_cfg.get("caption_style") or "").strip()
+        if style_name_val in known_preset_ids:
+            caption_style = style_name_val
+        elif style_cap_val == "reach_default":
+            caption_style = "reach_zero_logo"
+        else:
+            caption_style = style_cap_val or style_name_val or "viral_pop"
         layout_preset = data.get("layoutPreset") or style_cfg.get("layout", {}).get("name") or "split_50_50"
         has_mp4 = os.path.isfile(video_file)
         has_sheet = os.path.isfile(sheet_file)
@@ -1200,6 +1239,8 @@ def create_app(
             "trim_end_sec": float(data.get("trimEndSec") or data.get("durationSec") or 30.0),
             "pacing_mode": data.get("pacingMode") or "normal",
             "playback_speed": float(data.get("playbackSpeed") or 1.0),
+            "caption_route": data.get("captionRoute") or ("hinglish" if data.get("region") == "in" else "english"),
+            "detected_language": data.get("detectedLanguage") or ("hi" if data.get("captionRoute") == "hinglish" else "en"),
             "words_count": len(words_list),
             "video_url": f"/api/media/shorts/{stem}.mp4?mtime={int(os.path.getmtime(video_file))}" if has_mp4 else None,
             "sheet_url": f"/api/media/shorts/{stem}_sheet.jpg?mtime={int(os.path.getmtime(sheet_file))}" if has_sheet else None,
@@ -1458,7 +1499,9 @@ def create_app(
             }
 
         # Watch active stream and auto-queue Draft batch once stream ends -> VOD
-        watch_id = f"watch_{int(time.time())}"
+        import uuid as _uuid
+
+        watch_id = f"watch_{int(time.time())}_{_uuid.uuid4().hex[:6]}"
         watcher_info: Dict[str, Any] = {
             "watch_id": watch_id,
             "url": url,
@@ -1648,19 +1691,20 @@ def create_app(
     def api_get_settings():
         settings = _load_studio_settings(repo_root)
         env_vals = _read_env_map(_env_path(repo_root))
-        secret_keys = ("GEMINI_API_KEY", "GROQ_API_KEY")
-        plain_keys = ("OLLAMA_BASE_URL", "OLLAMA_MODEL", "GROQ_MODEL", "DIRECTOR_MODEL")
+        secret_keys = ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "YOUTUBE_API_KEY")
+        plain_keys = ("OLLAMA_BASE_URL", "OLLAMA_MODEL", "GROQ_MODEL", "DIRECTOR_MODEL", "CLIPHAVOC_HINGLISH_MODEL")
 
         keys_info: Dict[str, Any] = {}
         for sk in secret_keys:
-            raw_v = env_vals.get(sk) or os.getenv(sk) or ""
+            raw_v = env_vals[sk] if sk in env_vals else (os.getenv(sk) or "")
             keys_info[sk] = {"set": bool(raw_v), "masked": _mask_secret(raw_v)}
         for pk in plain_keys:
-            keys_info[pk] = env_vals.get(pk) or os.getenv(pk) or ""
+            keys_info[pk] = env_vals[pk] if pk in env_vals else (os.getenv(pk) or "")
 
         voices_dir = _voices_dir(repo_root)
         voices = sorted(os.listdir(voices_dir)) if os.path.isdir(voices_dir) else []
         health = compute_health_snapshot(repo_root=repo_root, refresh=False)
+        telem = get_drive_telemetry(repo_root=repo_root, env_vals=env_vals)
 
         return {
             "settings": settings,
@@ -1671,7 +1715,12 @@ def create_app(
                 "output_shorts": _shorts_dir(repo_root),
                 "output_tmp": _tmp_dir(repo_root),
                 "qwen_python": resolve_qwen_python(),
-                "d_cache": r"D:\ai-cache" if os.path.exists(r"D:\ai-cache") else "",
+                "ai_cache": telem["cache_root"],
+                "d_cache": telem["cache_root"] if os.path.exists(telem["cache_root"]) else "",
+                "workspace_drive": telem["workspace_drive"],
+                "workspace_free_gb": telem["workspace_free_gb"],
+                "cache_drive": telem["cache_drive"],
+                "cache_free_gb": telem["cache_free_gb"],
                 "disk": health["disk"],
             },
         }
@@ -1679,20 +1728,36 @@ def create_app(
     @application.post("/api/settings")
     def api_update_settings(payload: SettingsUpdatePayload):
         data = payload.model_dump(exclude_none=True)
-        saved = _save_studio_settings(data, repo_root=repo_root)
+        clear_set = {str(k).strip() for k in (data.pop("clear_keys", None) or []) if str(k).strip()}
+        _save_studio_settings(data, repo_root=repo_root)
 
+        env_keys = (
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
+            "OPENAI_API_KEY",
+            "YOUTUBE_API_KEY",
+            "OLLAMA_BASE_URL",
+            "OLLAMA_MODEL",
+            "GROQ_MODEL",
+            "DIRECTOR_MODEL",
+            "CLIPHAVOC_HINGLISH_MODEL",
+        )
         env_updates: Dict[str, str] = {}
-        for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "OLLAMA_BASE_URL", "OLLAMA_MODEL", "GROQ_MODEL", "DIRECTOR_MODEL"):
+        for k in env_keys:
+            if k in clear_set:
+                env_updates[k] = ""
+                continue
             if k in data:
                 val = str(data[k]).strip()
                 # Never overwrite a real key with its masked preview
                 if "..." in val or val.startswith("****"):
                     continue
-                if val:
-                    env_updates[k] = val
+                env_updates[k] = val
 
         if env_updates:
             _write_env_updates(_env_path(repo_root), env_updates)
+        with _HEALTH_CACHE_LOCK:
+            _HEALTH_CACHE["ts"] = 0.0
 
         return api_get_settings()
 
@@ -1707,8 +1772,8 @@ def create_app(
         s = str(raw_val).strip()
         try:
             return float(s)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            logger.debug("Schedule value %r is not epoch float, parsing as ISO-8601: %s", s, exc)
         try:
             from datetime import datetime as _dt
 
@@ -1797,8 +1862,8 @@ def create_app(
             try:
                 chk = test_youtube_connection(repo_root=repo_root)
                 msg = chk.get("message", msg)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("YouTube connection verification after OAuth callback failed: %s", exc)
             html = (
                 "<html><body style='background:#09090B;color:#E4E4E7;font-family:sans-serif;padding:40px;'>"
                 "<h2 style='color:#34D399;'>YouTube Connected</h2>"

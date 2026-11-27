@@ -10,6 +10,7 @@ import re
 import subprocess
 from typing import Any, Dict, List, Optional
 
+from workflow.audio_master import master_and_remux
 from workflow.core.fast_ingest import download_youtube_video_slice_resilient
 from workflow.core.hinglish_captions import derive_video_id
 from workflow.core.media_guard import (
@@ -24,8 +25,10 @@ from workflow.media_utils import (
 from workflow.remotion_bridge import (
     build_clip_manifest,
     extract_preview_frame,
+    render_still_review_sheet,
     render_with_remotion,
 )
+from workflow.style_registry import load_preset, resolve_text_style_colors
 
 
 def _slice_source(
@@ -35,10 +38,18 @@ def _slice_source(
     out_path: str,
     encoder: str,
     temp_dir: Optional[str] = None,
+    cookies_from_browser: Optional[str] = None,
 ) -> str:
     """Slice a segment from YouTube or local media file."""
     if is_youtube_url(src):
-        return download_youtube_video_slice_resilient(src, start_sec, end_sec, out_path, temp_dir=temp_dir)
+        return download_youtube_video_slice_resilient(
+            src,
+            start_sec,
+            end_sec,
+            out_path,
+            cookies_from_browser=cookies_from_browser,
+            temp_dir=temp_dir,
+        )
 
     dur = end_sec - start_sec
     enc_args = get_encoder_video_args(encoder)
@@ -89,9 +100,18 @@ def run_comparison_split(
     os.makedirs(output_dir, exist_ok=True)
     encoder = probe_best_h264_encoder()
     actual_source_b = source_b if (source_b and source_b.strip()) else source_a
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    default_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    repo_root = os.path.abspath(str(kwargs.get("repo_root") or default_root))
     tmp_dir = os.path.join(repo_root, "output", "tmp", derive_video_id(source_a))
     os.makedirs(tmp_dir, exist_ok=True)
+
+    cookies_from_browser = kwargs.get("cookies_from_browser")
+    style_name = kwargs.get("style_name")
+    no_sfx = bool(kwargs.get("no_sfx", False))
+    bgm_path = kwargs.get("bgm_path")
+    face_size_percent = kwargs.get("face_size_percent")
+    review_sheet = bool(kwargs.get("review_sheet", False))
+    debug_safe_zones = bool(kwargs.get("debug_safe_zones", False))
 
     # Resolve durations
     eff_end_a = end_a if (end_a is not None and end_a > start_a) else (start_a + duration_sec)
@@ -101,14 +121,14 @@ def run_comparison_split(
     # 1. Slice Clip A (Top) into tmp_dir
     clip_a_path = os.path.join(tmp_dir, "clip_a_top.mp4")
     print(f"[comparison_split] Slicing Top Clip A ({start_a:.1f}s - {eff_end_a:.1f}s)...")
-    _slice_source(source_a, start_a, eff_end_a, clip_a_path, encoder, temp_dir=tmp_dir)
+    _slice_source(source_a, start_a, eff_end_a, clip_a_path, encoder, temp_dir=tmp_dir, cookies_from_browser=cookies_from_browser)
     if is_frozen_clip(clip_a_path):
         print("[comparison_split:warning] Top Clip A is detected as frozen/static.")
 
     # 2. Slice Clip B (Bottom) into tmp_dir
     clip_b_path = os.path.join(tmp_dir, "clip_b_bottom.mp4")
     print(f"[comparison_split] Slicing Bottom Clip B ({start_b:.1f}s - {eff_end_b:.1f}s)...")
-    _slice_source(actual_source_b, start_b, eff_end_b, clip_b_path, encoder, temp_dir=tmp_dir)
+    _slice_source(actual_source_b, start_b, eff_end_b, clip_b_path, encoder, temp_dir=tmp_dir, cookies_from_browser=cookies_from_browser)
     if is_frozen_clip(clip_b_path):
         print("[comparison_split:warning] Bottom Clip B is detected as frozen/static.")
 
@@ -154,31 +174,58 @@ def run_comparison_split(
     )
     clip_status = "exported" if eff_render else "draft"
 
+    style_config = None
+    eff_text_style = None
+    if style_name:
+        style_config = load_preset(style_name)
+        style_config.setdefault("layout", {})
+        style_config["layout"]["name"] = preset
+        eff_text_style = resolve_text_style_colors(style_name, style_config)
+
     manifest = build_clip_manifest(
         source_clip_path=clip_a_path,
         raw_words=[],
         output_manifest_path=manifest_path,
+        hook_text=hook_text,
         game_badge=game_badge,
         watermark=watermark,
+        bgm_path=bgm_path,
+        bgm_volume=0.045 if bgm_path and str(bgm_path).lower() != "none" else 0.0,
+        style_config=style_config,
         layout_preset=preset,  # locked to split_50_50
+        text_style=eff_text_style,
         pre_effect=pre_effect_dict,
+        sfx_cues=[] if no_sfx else None,
         mode="comparison_split",
+        face_size_percent=face_size_percent,
         comparison=comparison_config,
         status=clip_status,
         source_clip_path_meta=os.path.abspath(clip_a_path),
         source_frame_path=frame_jpg,
         skip_panes=eff_prepare_only,
+        repo_root=repo_root,
+        caption_route="hinglish" if str(kwargs.get("spoken_language") or "").lower() in ("hi", "hinglish") else "english",
+        detected_language="hi" if str(kwargs.get("spoken_language") or "").lower() in ("hi", "hinglish") else "en",
     )
     print(f"[comparison_split] Manifest ({clip_status}) written: {manifest_path}")
 
-    # 6. Headless Render if requested
+    # 6. Headless Render + Audio Mastering if requested
     rendered_mp4: Optional[str] = None
+    sheet_jpg: Optional[str] = None
     if eff_render:
+        os.makedirs(clip_tmp_dir, exist_ok=True)
         mp4_filename = f"{manifest_stem}.mp4" if clean_stem else "rendered_short.mp4"
         rendered_mp4 = os.path.join(output_dir, mp4_filename)
+        raw_rendered = os.path.join(clip_tmp_dir, f"{manifest_stem}_remotion_raw.mp4")
         print(f"[comparison_split] Triggering headless Remotion render: {rendered_mp4}...")
-        render_with_remotion(manifest_path, rendered_mp4)
-        print(f"[comparison_split] Render complete: {rendered_mp4}")
+        render_with_remotion(manifest_path, raw_rendered)
+        master_and_remux(raw_rendered, rendered_mp4, target_lufs=-14.0)
+        print(f"[comparison_split] Mastered render complete: {rendered_mp4}")
+
+    if review_sheet and not eff_prepare_only:
+        sheet_filename = f"{manifest_stem}_sheet.jpg" if clean_stem else "review_sheet.jpg"
+        sheet_jpg = os.path.join(output_dir, sheet_filename)
+        render_still_review_sheet(manifest_path, sheet_jpg, show_safe_zones=debug_safe_zones)
 
     print(f"CLIPHAVOC_CLIPS_JSON:{json.dumps([manifest_stem])}")
     return {
@@ -190,6 +237,7 @@ def run_comparison_split(
         "clip_a_path": clip_a_path,
         "clip_b_path": clip_b_path,
         "rendered_mp4": rendered_mp4,
+        "review_sheet": sheet_jpg,
         "duration_sec": actual_dur,
         "comparison": comparison_config,
     }

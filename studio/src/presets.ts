@@ -62,7 +62,38 @@ export const CAPTION_STYLES: CaptionStyleSpec[] = [
     strokeWidth: 3,
     badges: false,
   },
+  {
+    id: 'minimal_bar',
+    label: 'Minimal Bar',
+    tagline: 'Clean subtitle strip with accent border',
+    baseColor: '#FFFFFF',
+    highlightColor: '#FFE600',
+    screamColor: '#FFE600',
+    pillMode: false,
+    fontSizePx: 72,
+    strokeWidth: 2,
+    badges: false,
+  },
+  {
+    id: 'clean_authority',
+    label: 'Clean Authority',
+    tagline: 'Crisp slate card + cyan highlight',
+    baseColor: '#F8FAFC',
+    highlightColor: '#38BDF8',
+    screamColor: '#38BDF8',
+    pillMode: true,
+    fontSizePx: 68,
+    strokeWidth: 0,
+    badges: false,
+  },
 ];
+
+export function normalizeCaptionStyleId(raw?: string | null): CaptionStyleId {
+  const clean = String(raw || '').trim().toLowerCase().replace(/-/g, '_');
+  if (clean === 'reach_default') return 'reach_zero_logo';
+  const found = CAPTION_STYLES.find((s) => s.id === clean);
+  return found ? found.id : 'viral_pop';
+}
 
 export interface LayoutSpec {
   id: LayoutPresetId;
@@ -147,7 +178,7 @@ export const QUALITY_PRESETS: Array<{
 ];
 
 export const FEATURE_TILE_LABELS: Array<{ key: keyof CreateFeatureFlags; label: string; hint: string }> = [
-  { key: 'hinglish_captions', label: 'Hinglish captions', hint: '5-layer Romanized Hindi' },
+  { key: 'hinglish_captions', label: 'Auto English / Hinglish', hint: 'Auto-detect & clean captions' },
   { key: 'ai_spelling_fix', label: 'AI spelling fix', hint: '6-validator short-clip repair' },
   { key: 'clean_endings', label: 'Clean endings', hint: 'Snap ends to full sentences' },
   { key: 'game_aware', label: 'Game aware', hint: 'Title keywords + hashtags' },

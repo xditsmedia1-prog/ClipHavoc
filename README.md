@@ -56,6 +56,7 @@ Before deploying ClipHavoc in production, keep these real-world platform and lic
 1. **YouTube Bot Checks & Rate Limits:** `fast_ingest.py` auto-detects `deno`/`node` JS runtimes and retries `default` → `tv,web_safari` → `ios` → `mweb`, but aggressive IP/account blocks from YouTube may still require supplying a fresh `cookies.txt` or `--cookies-from-browser`.
 2. **Instagram Reels Business Requirement:** Meta's Instagram Graph API Content Publishing endpoints (`/{ig_user_id}/media` & `media_publish`) strictly require an **Instagram Business or Creator** account linked to a Facebook Page, plus a valid long-lived `IG_ACCESS_TOKEN`. Personal Instagram accounts cannot publish via API.
 3. **Remotion License Terms:** Remotion (`@remotion/*`, `remotion`) is **source-available, not MIT**. It is free for individuals and companies with 3 or fewer employees under Remotion's license; larger organizations must obtain a commercial Remotion license.
+4. **Example Watchlist Presets & Content Rights:** `profiles/watchlist.json` ships with example creator handles for discovery only. Only download, clip, or publish broadcasts and VODs you own or have explicit creator permission/rights to reuse.
 
 ---
 

@@ -22,7 +22,7 @@ import {
   reexportClip,
   saveCreatorLayout,
 } from '../api';
-import { CAPTION_STYLES, LAYOUT_SPECS } from '../presets';
+import { CAPTION_STYLES, LAYOUT_SPECS, normalizeCaptionStyleId } from '../presets';
 import {
   ClipManifest,
   ClipSummary,
@@ -115,16 +115,49 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const isHydratingRef = useRef<boolean>(false);
+  const justHydratedRef = useRef<boolean>(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const frameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const patchAbortRef = useRef<AbortController | null>(null);
+  const pendingDraftRef = useRef<{ clipId: string; payload: Record<string, any>; dirty: boolean } | null>(null);
+  const activeClipIdRef = useRef<string>(selectedClipId);
+  activeClipIdRef.current = selectedClipId;
 
   const creatorList = Object.keys(creators);
   const validSummary = useMemo(
     () => clips.find((c) => c.id === selectedClipId) || null,
     [clips, selectedClipId]
   );
+
+  // Sync clipStatus whenever clips list updates (e.g. after background re-export completes)
+  useEffect(() => {
+    if (!validSummary) return;
+    setClipStatus(validSummary.status === 'exported' && validSummary.has_mp4 ? 'exported' : 'draft');
+  }, [validSummary?.id, validSummary?.status, validSummary?.has_mp4]);
+
+  const flushPendingDraftNow = useCallback(() => {
+    if (settleTimerRef.current) {
+      clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const pending = pendingDraftRef.current;
+    if (pending && pending.dirty && pending.clipId) {
+      pendingDraftRef.current = { ...pending, dirty: false };
+      patchClipDraft(pending.clipId, pending.payload).catch(() => {});
+    }
+  }, []);
+
+  // Flush any unsettled draft edits when ClipEditorView unmounts (e.g. tab switch)
+  useEffect(() => {
+    return () => {
+      flushPendingDraftNow();
+    };
+  }, [flushPendingDraftNow]);
 
   // Guard: never issue API requests when selectedClipId is missing or absent from loaded clips
   useEffect(() => {
@@ -136,15 +169,22 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
 
     const controller = new AbortController();
     isHydratingRef.current = true;
+    justHydratedRef.current = false;
+    pendingDraftRef.current = null;
     setLoading(true);
     setErrorMsg(null);
     setSaveState('saved');
 
     getClip(selectedClipId, controller.signal)
       .then((detail) => {
-        if (!detail.available || !detail.manifest) return;
+        if (controller.signal.aborted) return;
+        if (!detail.available || !detail.manifest) {
+          isHydratingRef.current = false;
+          return;
+        }
         const m = detail.manifest;
         const dur = Number(m.durationSec || 30.0);
+        justHydratedRef.current = true;
         setManifest(m);
         setClipStatus(detail.summary?.status || m.status || (detail.summary?.has_mp4 ? 'exported' : 'draft'));
         setGlossary(detail.glossary || {});
@@ -157,7 +197,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           Math.max(20, Math.min(60, m.faceSizePercent || (normLay === 'split_30_70' ? 30 : 50)))
         );
         setFacePosition(m.facePosition === 'bottom' ? 'bottom' : 'top');
-        setCaptionStyle(m.styleConfig?.caption_style || m.styleConfig?.name || 'viral_pop');
+        setCaptionStyle(normalizeCaptionStyleId(m.styleConfig?.name || m.styleConfig?.caption_style));
         setTrimStartSec(Number(m.trimStartSec ?? 0));
         setTrimEndSec(Number(m.trimEndSec ?? dur));
         setPacingMode((m.pacingMode as PacingModeId) || 'normal');
@@ -181,15 +221,13 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
         setCreatorName(matchCreator || creatorList[0] || '');
       })
       .catch((err: any) => {
-        if (err?.name !== 'AbortError') {
-          setErrorMsg(err?.message || 'Failed loading clip');
-        }
+        if (controller.signal.aborted || err?.name === 'AbortError') return;
+        isHydratingRef.current = false;
+        setErrorMsg(err?.message || 'Failed loading clip');
       })
       .finally(() => {
+        if (controller.signal.aborted) return;
         setLoading(false);
-        setTimeout(() => {
-          isHydratingRef.current = false;
-        }, 50);
       });
 
     return () => {
@@ -216,14 +254,20 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
       }
       const controller = new AbortController();
       patchAbortRef.current = controller;
-      setSaveState('saving');
+      if (activeClipIdRef.current === cid) {
+        setSaveState('saving');
+      }
       try {
         const res = await patchClipDraft(cid, body, controller.signal);
-        if (res.ok && res.manifest) {
+        if (controller.signal.aborted) return;
+        if (pendingDraftRef.current?.clipId === cid) {
+          pendingDraftRef.current = { ...pendingDraftRef.current, dirty: false };
+        }
+        if (res.ok && res.manifest && activeClipIdRef.current === cid) {
           setSaveState('saved');
         }
       } catch (err: any) {
-        if (err?.name !== 'AbortError') {
+        if (err?.name !== 'AbortError' && activeClipIdRef.current === cid) {
           setSaveState('unsaved');
         }
       }
@@ -233,8 +277,28 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
 
   // 750ms Debounced & coalesced draft auto-save (Unsaved changes -> Waiting to settle -> Saved)
   useEffect(() => {
+    if (justHydratedRef.current) {
+      justHydratedRef.current = false;
+      isHydratingRef.current = false;
+      return;
+    }
     if (isHydratingRef.current || !manifest || !validSummary) return;
 
+    const payloadBody = {
+      facecamCrop,
+      gameplayCrop,
+      faceSizePercent,
+      facePosition,
+      layoutPreset,
+      captionStyle,
+      trimStartSec,
+      trimEndSec,
+      pacingMode,
+      playbackSpeed,
+      words,
+      applyGlossary: false,
+    };
+    pendingDraftRef.current = { clipId: validSummary.id, payload: payloadBody, dirty: true };
     setSaveState('unsaved');
     if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
@@ -244,20 +308,10 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     }, 180);
 
     debounceTimerRef.current = setTimeout(() => {
-      flushDraftPatch(validSummary.id, {
-        facecamCrop,
-        gameplayCrop,
-        faceSizePercent,
-        facePosition,
-        layoutPreset,
-        captionStyle,
-        trimStartSec,
-        trimEndSec,
-        pacingMode,
-        playbackSpeed,
-        words,
-        applyGlossary: false,
-      });
+      const pending = pendingDraftRef.current;
+      if (pending && pending.clipId === validSummary.id && pending.dirty) {
+        flushDraftPatch(pending.clipId, pending.payload);
+      }
     }, 750);
 
     return () => {
@@ -276,6 +330,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     pacingMode,
     playbackSpeed,
     words,
+    flushDraftPatch,
   ]);
 
   const activeReexportJob = activeJobs.find(
@@ -283,6 +338,31 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
       j.lane === 'reexport' &&
       (j.payload?.clip_id === selectedClipId || j.clip_id === selectedClipId)
   );
+  const wasReexportingRef = useRef<boolean>(false);
+  useEffect(() => {
+    const isNow = Boolean(activeReexportJob);
+    if (wasReexportingRef.current && !isNow && selectedClipId && !pendingDraftRef.current?.dirty) {
+      getClip(selectedClipId)
+        .then((detail) => {
+          if (!detail.available || !detail.manifest || activeClipIdRef.current !== selectedClipId) return;
+          const m = detail.manifest;
+          justHydratedRef.current = true;
+          isHydratingRef.current = true;
+          setManifest(m);
+          setClipStatus(detail.summary?.status || m.status || (detail.summary?.has_mp4 ? 'exported' : 'draft'));
+          const list = (m.words || []).map((w) => ({
+            text: w.text || w.word || '',
+            start: Number(w.start || 0),
+            end: Number(w.end || 0),
+            style: (w.style || 'normal') as Word['style'],
+          }));
+          setWords(list);
+          setOrigWords(list.map((w) => w.text));
+        })
+        .catch(() => {});
+    }
+    wasReexportingRef.current = isNow;
+  }, [activeReexportJob, selectedClipId]);
 
   const handleWordEdit = (idx: number, nextText: string) => {
     setWords((prev) => prev.map((w, i) => (i === idx ? { ...w, text: nextText } : w)));
@@ -341,8 +421,10 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
 
   const handleReexport = async () => {
     if (!validSummary || reexporting || cooldownActive) return;
+    if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     if (patchAbortRef.current) patchAbortRef.current.abort();
+    pendingDraftRef.current = null;
 
     setReexporting(true);
     setCooldownActive(true);
@@ -379,6 +461,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     const prevManifest = manifest;
     // Cancel pending debounced autosave and clear active media state cleanly before deletion
     isHydratingRef.current = true;
+    pendingDraftRef.current = null;
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
     if (patchAbortRef.current) patchAbortRef.current.abort();
@@ -386,6 +469,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     setDeletingClip(true);
     setErrorMsg(null);
     setManifest(null);
+    let deletedOk = false;
     try {
       const res = await bulkDeleteClips([targetId], true);
       if (res.skipped_active.includes(targetId)) {
@@ -393,6 +477,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
         setErrorMsg('Cannot delete this clip while a render/upload job is active.');
         return;
       }
+      deletedOk = true;
       if (onClipDeleted) {
         onClipDeleted(targetId);
       }
@@ -400,24 +485,14 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
       setManifest(prevManifest);
       setErrorMsg(err?.message || 'Failed deleting clip');
     } finally {
-      isHydratingRef.current = false;
+      if (!deletedOk) {
+        isHydratingRef.current = false;
+      }
       setDeletingClip(false);
     }
   };
 
-  if (clips.length === 0) {
-    return (
-      <div className="h-full flex items-center justify-center p-8 text-sm text-zinc-500">
-        Create draft clips in Create Clips first to edit crops, pacing, and captions here.
-      </div>
-    );
-  }
-
-  const maxDur = Math.max(5, Number(manifest?.durationSec || validSummary?.duration || 30));
-  const frameUrl = validSummary ? getClipFrameUrl(validSummary.id, debouncedFrameTime) : null;
-  const isDraft = clipStatus === 'draft' || !validSummary?.has_mp4;
-
-  // Compute live preview words adjusted locally for Trim In/Out & Speed (no backend wait!)
+  // Compute live preview words BEFORE any early return (Rules of Hooks)
   const previewWords = useMemo(() => {
     return words
       .filter((w) => w.end >= trimStartSec && w.start <= trimEndSec)
@@ -428,6 +503,18 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
       }));
   }, [words, trimStartSec, trimEndSec, playbackSpeed]);
 
+  if (clips.length === 0) {
+    return (
+      <div className="h-full flex items-center justify-center p-8 text-sm text-zinc-500">
+        Create draft clips in Create Clips first to edit crops, pacing, and captions here.
+      </div>
+    );
+  }
+
+  const maxDur = Math.max(1, Number(manifest?.durationSec || validSummary?.duration || 30));
+  const frameUrl = !deletingClip && validSummary ? getClipFrameUrl(validSummary.id, debouncedFrameTime) : null;
+  const isDraft = clipStatus === 'draft' || !validSummary?.has_mp4;
+
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
       {/* Left/Center Editor Controls */}
@@ -437,7 +524,10 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           <div className="flex items-center gap-2.5 min-w-0">
             <select
               value={validSummary?.id || ''}
-              onChange={(e) => onSelectClip(e.target.value)}
+              onChange={(e) => {
+                flushPendingDraftNow();
+                onSelectClip(e.target.value);
+              }}
               className="px-3 py-2 rounded-xl bg-dark-surface border border-white/15 text-sm font-semibold text-white max-w-xs"
             >
               {clips.map((c) => (
@@ -456,6 +546,17 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
             >
               {isDraft ? <FileEdit className="w-3 h-3" /> : <Check className="w-3 h-3" />}
               {isDraft ? 'Draft (Pre-Render)' : 'Exported'}
+            </span>
+
+            <span
+              title={`Detected language: ${manifest?.detectedLanguage || validSummary?.detected_language || 'en'}`}
+              className="px-2 py-0.5 rounded-full text-[10px] font-mono-numbers uppercase border bg-white/5 border-white/15 text-amber-200/90"
+            >
+              {(manifest?.captionRoute || validSummary?.caption_route) === 'hinglish'
+                ? 'AUTO · HINGLISH'
+                : (manifest?.captionRoute || validSummary?.caption_route) === 'native'
+                ? `AUTO · ${(manifest?.detectedLanguage || validSummary?.detected_language || 'NATIVE').toUpperCase()}`
+                : 'AUTO · EN'}
             </span>
 
             {/* Settle / Autosave Status Indicator */}
@@ -576,9 +677,9 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
                 <input
                   type="range"
                   min={0.5}
-                  max={Math.max(5, Math.floor(maxDur - 0.5))}
+                  max={Math.max(1, Math.floor((maxDur - 0.1) * 2) / 2)}
                   step={0.5}
-                  value={frameTime}
+                  value={Math.min(frameTime, Math.max(1, Math.floor((maxDur - 0.1) * 2) / 2))}
                   onChange={(e) => setFrameTime(Number(e.target.value))}
                   className="w-24 accent-amber-500"
                 />
@@ -889,6 +990,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           words={previewWords}
           mode={manifest?.mode || 'stream_clip'}
           hookText={manifest?.hookCard?.enabled ? manifest.hookCard.text : ''}
+          gameBadge={manifest?.gameBadge || validSummary?.game_badge || 'GTA 6'}
           sourceFrameUrl={frameUrl}
           showSafeZones={showSafeZones}
           onToggleSafeZones={onToggleSafeZones}

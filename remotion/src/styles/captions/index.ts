@@ -16,6 +16,7 @@ export * from './CleanAuthority';
 export const CAPTION_REGISTRY: Record<string, React.FC<CaptionPluginProps>> = {
   reach_default: ReachDefault,
   reach_zero_logo: ReachDefault,
+  gaming_hype: ReachDefault,
   viral_pop: ViralPop,
   glow_pill: GlowPill,
   minimal_bar: MinimalBar,

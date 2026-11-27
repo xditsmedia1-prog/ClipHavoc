@@ -255,26 +255,46 @@ register_nvidia_dlls()
 def get_whisper_model(model_size: str = "base", prefer_gpu: bool = True):
     """
     Initialize faster-whisper WhisperModel.
-    Verifies required model files exist in cache first so half-downloaded models never hang.
-    Attempts CUDA float16 first; gracefully falls back to CPU int8 if CUDA is unavailable.
+    Uses verified HF cache when available; downloads into HF_HOME on fresh machines
+    unless CLIPHAVOC_OFFLINE=1 is set.
     """
     from faster_whisper import WhisperModel
     from workflow.core.hinglish_captions import (
         _is_cuda_whisper_ready,
+        get_hf_download_root,
+        is_cliphavoc_offline,
         resolve_cached_whisper_model,
     )
 
     register_nvidia_dlls()
-    _, snap_path = resolve_cached_whisper_model(model_size)
+    download_root: Optional[str] = None
+    local_only = True
+    try:
+        _, model_source = resolve_cached_whisper_model(model_size)
+    except FileNotFoundError:
+        if is_cliphavoc_offline():
+            raise
+        model_source = model_size or "base"
+        download_root = get_hf_download_root()
+        os.makedirs(download_root, exist_ok=True)
+        local_only = False
+        print(
+            f"[media_utils] Whisper '{model_source}' not cached locally; "
+            f"downloading into HF cache ({download_root})..."
+        )
+
+    extra_kw: Dict[str, Any] = {"local_files_only": local_only}
+    if download_root:
+        extra_kw["download_root"] = download_root
 
     if prefer_gpu and _is_cuda_whisper_ready():
         try:
-            model = WhisperModel(snap_path, device="cuda", compute_type="float16", local_files_only=True)
+            model = WhisperModel(model_source, device="cuda", compute_type="float16", **extra_kw)
             return model
         except Exception as e:
             print(f"[media_utils] CUDA Whisper initialization failed ({e}). Falling back to CPU int8.")
 
-    model = WhisperModel(snap_path, device="cpu", compute_type="int8", local_files_only=True)
+    model = WhisperModel(model_source, device="cpu", compute_type="int8", **extra_kw)
     return model
 
 # ---------------------------------------------------------------------------

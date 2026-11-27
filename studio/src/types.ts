@@ -4,7 +4,13 @@ export type ModeId = 'stream_clip' | 'npc_chaos' | 'faceless_guide' | 'compariso
 
 export type QualityPresetId = 'fast' | 'balanced' | 'best';
 
-export type CaptionStyleId = 'viral_pop' | 'gaming_hype' | 'glow_pill' | 'reach_zero_logo';
+export type CaptionStyleId =
+  | 'viral_pop'
+  | 'gaming_hype'
+  | 'glow_pill'
+  | 'reach_zero_logo'
+  | 'minimal_bar'
+  | 'clean_authority';
 
 export type LayoutPresetId = 'split_50_50' | 'split_30_70' | 'full_game' | 'blurred';
 
@@ -66,9 +72,14 @@ export interface HealthSnapshot {
     configured: {
       gemini: boolean;
       groq: boolean;
+      openai?: boolean;
       ollama: boolean;
     };
   };
+  workspace_drive?: string;
+  workspace_free_gb?: number;
+  cache_drive?: string;
+  cache_free_gb?: number;
   disk: Record<
     string,
     {
@@ -125,6 +136,8 @@ export interface ClipSummary {
   trim_end_sec: number;
   pacing_mode: PacingModeId;
   playback_speed: number;
+  caption_route?: string;
+  detected_language?: string;
   words_count: number;
   video_url: string | null;
   sheet_url: string | null;
@@ -147,6 +160,8 @@ export interface ClipSummary {
 
 export interface ClipManifest {
   status?: 'draft' | 'exported';
+  captionRoute?: string;
+  detectedLanguage?: string;
   videoSrc?: string;
   topVideoSrc?: string;
   bottomVideoSrc?: string;
@@ -235,6 +250,7 @@ export interface CreateJobPayload {
   clip_count?: number;
   streamer?: string;
   hook_text?: string;
+  game_badge?: string;
   start?: number;
   end?: number;
   window_sec?: number;
@@ -246,6 +262,7 @@ export interface CreateJobPayload {
   audio_source?: 'top' | 'bottom' | 'both' | 'tts';
   topic?: string;
   words_to_avoid?: string;
+  spoken_language?: 'auto' | 'en' | 'hinglish' | string;
   cookies_from_browser?: string;
   tts_engine?: string;
   voice_ref?: string;
@@ -270,6 +287,8 @@ export interface StudioSettingsResponse {
   env: {
     GEMINI_API_KEY: { set: boolean; masked: string };
     GROQ_API_KEY: { set: boolean; masked: string };
+    OPENAI_API_KEY?: { set: boolean; masked: string };
+    YOUTUBE_API_KEY?: { set: boolean; masked: string };
     OLLAMA_BASE_URL: string;
     OLLAMA_MODEL: string;
     GROQ_MODEL: string;
@@ -281,7 +300,12 @@ export interface StudioSettingsResponse {
     output_shorts: string;
     output_tmp: string;
     qwen_python: string;
+    ai_cache?: string;
     d_cache: string;
+    workspace_drive?: string;
+    workspace_free_gb?: number;
+    cache_drive?: string;
+    cache_free_gb?: number;
     disk: HealthSnapshot['disk'];
   };
 }
@@ -383,6 +407,12 @@ export interface StorageSummary {
   orphan_bytes: number;
   orphan_mb: number;
   orphan_count: number;
+  workspace_drive?: string;
+  workspace_free_bytes?: number;
+  workspace_free_gb?: number;
+  cache_drive?: string;
+  cache_free_bytes?: number;
+  cache_free_gb?: number;
   f_free_bytes: number;
   f_free_gb: number;
 }

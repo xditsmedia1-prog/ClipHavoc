@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -202,8 +203,9 @@ def _find_job_raw_sources(repo_root: str) -> Dict[str, Set[str]]:
 
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn = sqlite3.connect(db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000;")
         rows = conn.execute("SELECT payload_json, result_json FROM jobs").fetchall()
     except Exception:
         return mapping
@@ -282,7 +284,7 @@ def _extract_clip_refs(
             own_paths.append(ap)
 
     # 1. Final shorts artifacts
-    for suffix in (".mp4", ".manifest.json", "_metadata.json", "_sheet.jpg", "_source.mp4"):
+    for suffix in (".mp4", ".srt", ".manifest.json", "_metadata.json", "_sheet.jpg", "_source.mp4"):
         _add_own(os.path.join(shorts_dir, f"{clip_id}{suffix}"))
 
     # 2. Per-clip temp folders & manifest-declared clip-local files
@@ -310,15 +312,41 @@ def _extract_clip_refs(
             _add_own(scp_abs)
 
     # 3. Matching remotion/public/job and remotion/public/tmp intermediates
-    for rem_key in ("videoSrc", "topVideoSrc", "bottomVideoSrc"):
+    for rem_key in ("videoSrc", "topVideoSrc", "bottomVideoSrc", "bgmSrc"):
         rel = str(manifest.get(rem_key) or "").strip().lstrip("/\\")
         if rel:
             _add_own(os.path.join(remotion_pub, rel))
 
+    comp_obj = manifest.get("comparison")
+    if isinstance(comp_obj, dict):
+        for ck in ("topSrc", "bottomSrc"):
+            rel = str(comp_obj.get(ck) or "").strip().lstrip("/\\")
+            if rel:
+                _add_own(os.path.join(remotion_pub, rel))
+
+    for beat in (manifest.get("storyBeats") or []):
+        if isinstance(beat, dict):
+            for bk in ("sourceSrc", "ttsAudio"):
+                rel = str(beat.get(bk) or "").strip().lstrip("/\\")
+                if rel:
+                    _add_own(os.path.join(remotion_pub, rel))
+
+    exact_rem_prefixes = (
+        f"{clip_id}_source.",
+        f"{clip_id}_facecam_pane.",
+        f"{clip_id}_gameplay_pane.",
+        f"{clip_id}_bgm.",
+        f"{clip_id}_comp_",
+        f"{clip_id}_beat_",
+    )
     for rem_sub in (remotion_job, os.path.join(remotion_pub, "tmp")):
         if os.path.isdir(rem_sub):
             for fn in os.listdir(rem_sub):
-                if fn.startswith(f"{clip_id}_") or fn in (f"{clip_id}.mp4", f"{clip_id}.manifest.json", clip_id):
+                if fn.startswith(exact_rem_prefixes) or fn in (
+                    f"{clip_id}.mp4",
+                    f"{clip_id}.manifest.json",
+                    clip_id,
+                ):
                     _add_own(os.path.join(rem_sub, fn))
 
     # 4. Linked raw sources / shared VOD caches (may be shared with sibling clips)
@@ -474,9 +502,9 @@ def _cleanup_sqlite_for_deleted_clips(deleted_clips: List[str], repo_root: str) 
 
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(db_path, timeout=10.0, isolation_level=None)
+        conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("BEGIN IMMEDIATE")
         tables = {
             r[0]
@@ -520,7 +548,9 @@ def _cleanup_sqlite_for_deleted_clips(deleted_clips: List[str], repo_root: str) 
                         )
 
         conn.execute("COMMIT")
-    except Exception:
+    except Exception as exc:
+        import sys
+        print(f"[storage_cleaner:warning] SQLite cleanup error: {exc}", file=sys.stderr)
         if conn is not None:
             try:
                 conn.execute("ROLLBACK")
@@ -758,6 +788,71 @@ def purge_orphan_temp(
     }
 
 
+def resolve_ai_cache_root(env_vals: Optional[Dict[str, str]] = None) -> str:
+    """Resolve active AI cache directory from HF_HOME / TORCH_HOME with portable fallbacks."""
+    env_map = env_vals or {}
+    for var in ("HF_HOME", "TORCH_HOME"):
+        val = (os.getenv(var) or env_map.get(var) or "").strip()
+        if val:
+            return os.path.abspath(val)
+    if sys.platform == "win32" and os.path.exists(r"D:\ai-cache"):
+        return r"D:\ai-cache"
+    return os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+
+
+def _drive_label_for_path(path_str: str) -> str:
+    abs_p = os.path.abspath(path_str)
+    drv = os.path.splitdrive(abs_p)[0]
+    if drv:
+        return drv.upper()
+    return "/"
+
+
+def _disk_usage_for_path(path_str: str) -> Dict[str, Any]:
+    drive_label = _drive_label_for_path(path_str)
+    probe_root = f"{drive_label}\\" if (sys.platform == "win32" and drive_label.endswith(":")) else "/"
+    exists = os.path.exists(probe_root)
+    if not exists:
+        return {"drive": drive_label, "exists": False, "free_gb": 0.0, "total_gb": 0.0, "free_bytes": 0}
+    try:
+        du = shutil.disk_usage(probe_root)
+        return {
+            "drive": drive_label,
+            "exists": True,
+            "free_gb": round(du.free / 1e9, 2),
+            "total_gb": round(du.total / 1e9, 2),
+            "free_bytes": du.free,
+        }
+    except Exception:
+        return {"drive": drive_label, "exists": False, "free_gb": 0.0, "total_gb": 0.0, "free_bytes": 0}
+
+
+def get_drive_telemetry(
+    repo_root: str = _REPO_ROOT,
+    env_vals: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Compute workspace & AI cache drive letters and free disk metrics dynamically."""
+    cache_root = resolve_ai_cache_root(env_vals)
+    ws_stat = _disk_usage_for_path(repo_root)
+    cache_stat = _disk_usage_for_path(cache_root)
+    ws_drive = ws_stat["drive"]
+    cache_drive = cache_stat["drive"]
+    disk: Dict[str, Any] = {
+        ws_drive: {k: v for k, v in ws_stat.items() if k != "drive"},
+        cache_drive: {k: v for k, v in cache_stat.items() if k != "drive"},
+    }
+    return {
+        "workspace_drive": ws_drive,
+        "workspace_free_bytes": ws_stat["free_bytes"],
+        "workspace_free_gb": ws_stat["free_gb"],
+        "cache_drive": cache_drive,
+        "cache_root": cache_root,
+        "cache_free_bytes": cache_stat["free_bytes"],
+        "cache_free_gb": cache_stat["free_gb"],
+        "disk": disk,
+    }
+
+
 def get_storage_summary(
     active_job_ids: Optional[Iterable[str]] = None,
     active_clip_ids: Optional[Iterable[str]] = None,
@@ -772,15 +867,7 @@ def get_storage_summary(
         active_clip_ids=active_clip_ids,
         repo_root=repo_root,
     )
-
-    f_free_gb = 0.0
-    f_free_bytes = 0
-    try:
-        du = shutil.disk_usage(os.path.splitdrive(os.path.abspath(repo_root))[0] + os.sep)
-        f_free_bytes = du.free
-        f_free_gb = round(du.free / 1e9, 2)
-    except Exception:
-        pass
+    telem = get_drive_telemetry(repo_root=repo_root)
 
     return {
         "shorts_bytes": shorts_bytes,
@@ -790,6 +877,12 @@ def get_storage_summary(
         "orphan_bytes": orphans["orphan_bytes"],
         "orphan_mb": orphans["orphan_mb"],
         "orphan_count": orphans["orphan_count"],
-        "f_free_bytes": f_free_bytes,
-        "f_free_gb": f_free_gb,
+        "workspace_drive": telem["workspace_drive"],
+        "workspace_free_bytes": telem["workspace_free_bytes"],
+        "workspace_free_gb": telem["workspace_free_gb"],
+        "cache_drive": telem["cache_drive"],
+        "cache_free_bytes": telem["cache_free_bytes"],
+        "cache_free_gb": telem["cache_free_gb"],
+        "f_free_bytes": telem["workspace_free_bytes"],
+        "f_free_gb": telem["workspace_free_gb"],
     }

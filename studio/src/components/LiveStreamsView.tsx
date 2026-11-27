@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Clock,
@@ -45,8 +45,10 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
   const [watchBusy, setWatchBusy] = useState<Record<string, boolean>>({});
   const [watchDone, setWatchDone] = useState<Record<string, string>>({});
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const requestSeqRef = useRef<number>(0);
 
   const loadStreams = async (force = false) => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     setErrMsg(null);
     try {
@@ -58,13 +60,17 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
         }),
         getWatchlist(),
       ]);
+      if (seq !== requestSeqRef.current) return;
       setRadar(res);
       setWatchlist(wl);
       onLiveCountChange(res.streams?.length || 0);
     } catch (err: any) {
+      if (seq !== requestSeqRef.current) return;
       setErrMsg(err?.message || 'Failed loading live streams');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -87,16 +93,44 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
 
   const handleAddGame = async () => {
     if (!newGameInput.trim()) return;
-    const wl = await updateWatchlist({ action: 'add_game', value: newGameInput.trim() });
-    setWatchlist(wl);
-    setNewGameInput('');
+    setErrMsg(null);
+    try {
+      const wl = await updateWatchlist({ action: 'add_game', value: newGameInput.trim() });
+      setWatchlist(wl);
+      setNewGameInput('');
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed adding custom game');
+    }
   };
 
   const handleAddChannel = async () => {
     if (!newHandleInput.trim()) return;
-    const wl = await updateWatchlist({ action: 'add_channel', handle: newHandleInput.trim() });
-    setWatchlist(wl);
-    setNewHandleInput('');
+    setErrMsg(null);
+    try {
+      const wl = await updateWatchlist({ action: 'add_channel', handle: newHandleInput.trim() });
+      setWatchlist(wl);
+      setNewHandleInput('');
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed tracking channel');
+    }
+  };
+
+  const handleRemoveGame = async (gameName: string) => {
+    setErrMsg(null);
+    try {
+      setWatchlist(await updateWatchlist({ action: 'remove_game', value: gameName }));
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed removing custom game');
+    }
+  };
+
+  const handleRemoveChannel = async (handle: string) => {
+    setErrMsg(null);
+    try {
+      setWatchlist(await updateWatchlist({ action: 'remove_channel', handle }));
+    } catch (err: any) {
+      setErrMsg(err?.message || 'Failed removing tracked channel');
+    }
   };
 
   const handleWatchVod = async (stream: LiveStreamItem, action: 'auto_clip_on_end' | 'capture_recent') => {
@@ -143,7 +177,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
             15-minute server-side TTL cache protects YouTube quota • Last updated:{' '}
             <span className="font-mono-numbers text-zinc-200">{lastUpdatedText}</span>{' '}
             {radar?.cache_hit && (
-              <span className="ml-1 px-1.5 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-500/25 text-emerald-300 text-[10px]">
+              <span className="ml-1 px-1.5 py-0.5 rounded-md bg-emerald-500/[0.12] border border-emerald-500/25 text-emerald-300 text-[10px]">
                 Cached ({Math.round(radar.cache_age_sec)}s ago)
               </span>
             )}
@@ -267,7 +301,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                     {g}
                     <button
                       type="button"
-                      onClick={async () => setWatchlist(await updateWatchlist({ action: 'remove_game', value: g }))}
+                      onClick={() => handleRemoveGame(g)}
                       className="text-zinc-500 hover:text-red-400"
                       title="Remove custom game"
                     >
@@ -305,9 +339,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                     {ch.handle}
                     <button
                       type="button"
-                      onClick={async () =>
-                        setWatchlist(await updateWatchlist({ action: 'remove_channel', handle: ch.handle }))
-                      }
+                      onClick={() => handleRemoveChannel(ch.handle)}
                       className="text-zinc-500 hover:text-red-400"
                     >
                       <Trash2 className="w-3 h-3" />

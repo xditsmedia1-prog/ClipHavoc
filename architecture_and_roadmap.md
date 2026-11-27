@@ -1,7 +1,7 @@
-# GTA Clip Studio — Architecture & Roadmap
+# ClipHavoc — Architecture & Roadmap
 
 ## Overview
-GTA Clip Studio is an autonomous AI-powered video editing system designed to ingest long-form gaming broadcasts, detect viral moments, and automatically produce high-converting vertical (9:16) YouTube Shorts and TikToks.
+ClipHavoc is an autonomous AI-powered video editing system designed to ingest long-form gaming broadcasts, detect viral moments, and automatically produce high-converting vertical (9:16) YouTube Shorts and TikToks.
 
 ---
 

@@ -694,8 +694,8 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                       objectFit: 'cover',
                       maxWidth: 'none',
                       maxHeight: 'none',
-                      minWidth: 'none',
-                      minHeight: 'none',
+                      minWidth: 0,
+                      minHeight: 0,
                       filter: 'contrast(1.06) saturate(1.08)',
                     }}
                   />
@@ -743,8 +743,8 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                     objectFit: 'cover',
                     maxWidth: 'none',
                     maxHeight: 'none',
-                    minWidth: 'none',
-                    minHeight: 'none',
+                    minWidth: 0,
+                    minHeight: 0,
                     filter: 'contrast(1.03) saturate(1.05)',
                   }}
                 />

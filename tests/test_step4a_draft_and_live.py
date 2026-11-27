@@ -108,6 +108,7 @@ class TestStep4ADraftAndLive(unittest.TestCase):
                     output_name="draft_test_clip",
                     no_ai=True,
                     window_sec=6.0,
+                    repo_root=td,
                 )
 
             self.assertEqual(res["status"], "draft")

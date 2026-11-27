@@ -17,8 +17,8 @@ interface PillProps {
 
 const StatusBadge: React.FC<PillProps> = ({ label, ok, detail }) => (
   <div
-    title={detail || label}
-    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors ${
+    title={detail ? `${label}: ${detail}` : label}
+    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors shrink-0 whitespace-nowrap ${
       ok
         ? 'bg-white/[0.03] border-white/[0.08] text-zinc-200'
         : 'bg-red-500/10 border-red-500/30 text-red-300'
@@ -31,7 +31,7 @@ const StatusBadge: React.FC<PillProps> = ({ label, ok, detail }) => (
     />
     <span className="tracking-tight">{label}</span>
     {detail ? (
-      <span className="text-[10px] text-zinc-400 font-mono-numbers hidden xl:inline">
+      <span className="text-[10px] text-zinc-400 font-mono-numbers whitespace-nowrap hidden md:inline">
         {detail}
       </span>
     ) : null}
@@ -39,8 +39,19 @@ const StatusBadge: React.FC<PillProps> = ({ label, ok, detail }) => (
 );
 
 export const TopHealthStrip: React.FC<TopHealthStripProps> = ({ health, loading, onRefresh }) => {
-  const fFree = health?.disk?.['F:'];
-  const dFree = health?.disk?.['D:'];
+  const wsDrive = health?.workspace_drive || Object.keys(health?.disk || {})[0] || 'Disk';
+  const wsDisk = health?.disk?.[wsDrive];
+  const wsFreeGb = health?.workspace_free_gb ?? wsDisk?.free_gb;
+  const wsExists = typeof wsFreeGb === 'number' && (wsDisk ? wsDisk.exists : wsFreeGb > 0);
+
+  const cacheDrive = health?.cache_drive;
+  const cacheDisk = cacheDrive ? health?.disk?.[cacheDrive] : undefined;
+  const cacheFreeGb = health?.cache_free_gb ?? cacheDisk?.free_gb;
+  const hasDistinctCache = Boolean(cacheDrive && cacheDrive !== wsDrive && typeof cacheFreeGb === 'number');
+
+  const diskTitle = hasDistinctCache
+    ? `${wsDrive} ${(wsFreeGb ?? 0).toFixed(1)} GB free | ${cacheDrive} ${(cacheFreeGb ?? 0).toFixed(1)} GB free`
+    : `${wsDrive} ${(wsFreeGb ?? 0).toFixed(1)} GB free`;
 
   return (
     <header className="h-12 shrink-0 border-b border-white/[0.08] bg-[#0B0B0E]/95 backdrop-blur-md px-4 flex items-center justify-between gap-4">
@@ -60,41 +71,41 @@ export const TopHealthStrip: React.FC<TopHealthStripProps> = ({ health, loading,
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
         <StatusBadge
           label="FFmpeg"
-          ok={Boolean(health?.ffmpeg?.ok)}
-          detail={health?.ffmpeg?.ok ? 'ready' : 'missing'}
+          ok={!health || Boolean(health.ffmpeg?.ok)}
+          detail={!health ? 'checking' : health.ffmpeg?.ok ? 'ready' : 'missing'}
         />
         <StatusBadge
           label="NVENC"
-          ok={Boolean(health?.h264_nvenc?.ok)}
-          detail={health?.h264_nvenc?.ok ? 'RTX' : health?.h264_nvenc?.encoder || 'cpu'}
+          ok={!health || Boolean(health.h264_nvenc?.ok)}
+          detail={!health ? 'checking' : health.h264_nvenc?.ok ? 'RTX' : health.h264_nvenc?.encoder || 'cpu'}
         />
         <StatusBadge
           label="Remotion"
-          ok={Boolean(health?.remotion_node?.ok)}
-          detail={health?.remotion_node?.node_version || ''}
+          ok={!health || Boolean(health.remotion_node?.ok)}
+          detail={!health ? 'checking' : health.remotion_node?.node_version || (health.remotion_node?.ok ? 'ready' : 'missing')}
         />
         <StatusBadge
           label="Qwen3-TTS"
-          ok={Boolean(health?.qwen3_tts?.ok)}
-          detail={health?.qwen3_tts?.cuda_available ? 'CUDA' : 'standby'}
+          ok={!health || Boolean(health.qwen3_tts?.ok)}
+          detail={!health ? 'checking' : health.qwen3_tts?.cuda_available ? 'CUDA' : 'standby'}
         />
         <StatusBadge
           label={health?.llm?.provider ? health.llm.provider.toUpperCase() : 'LLM'}
-          ok={Boolean(health?.llm?.ok)}
-          detail={health?.llm?.model}
+          ok={!health || Boolean(health.llm?.ok)}
+          detail={!health ? 'checking' : health.llm?.model || 'deterministic'}
         />
 
         <div className="w-px h-4 bg-white/[0.08] mx-1 hidden sm:block" />
 
         <div
-          title={dFree?.exists ? `F: ${fFree?.free_gb ?? 0} GB free | D: ${dFree.free_gb} GB free` : 'Disk telemetry'}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono-numbers bg-white/[0.03] border border-white/[0.08] text-zinc-300 shrink-0"
+          title={diskTitle}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono-numbers bg-white/[0.03] border border-white/[0.08] text-zinc-300 shrink-0 whitespace-nowrap"
         >
           <HardDrive className="w-3 h-3 text-amber-400/80" />
-          <span className="text-zinc-400">F:</span>
+          <span className="text-zinc-400">{wsDrive}</span>
           <span className="text-amber-300 font-semibold">
-            {fFree?.exists ? (
-              <CountUp to={Number(fFree.free_gb.toFixed(1))} decimals={1} duration={0.45} suffix=" GB" />
+            {wsExists ? (
+              <CountUp to={Number((wsFreeGb ?? 0).toFixed(1))} decimals={1} duration={0.45} suffix=" GB" />
             ) : (
               '--'
             )}

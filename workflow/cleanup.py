@@ -50,6 +50,9 @@ def _get_active_ids(repo_root: str) -> Tuple[Set[str], Set[str]]:
                 active_jobs.add(j["id"])
                 if j.get("clip_id"):
                     active_clips.add(str(j["clip_id"]))
+                payload_cid = (j.get("payload") or {}).get("clip_id")
+                if payload_cid:
+                    active_clips.add(str(payload_cid))
                 for cid in (j.get("result") or {}).get("clip_ids") or []:
                     active_clips.add(str(cid))
         pq = PublishQueue(db_path=db_path, repo_root=repo_root, start_scheduler=False)

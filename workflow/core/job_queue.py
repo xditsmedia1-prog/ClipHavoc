@@ -125,6 +125,7 @@ def detect_stage_from_line(
         for tok in (
             "[remotion:",
             "npx.cmd remotion",
+            "npx remotion",
             "starting remotion",
             "pre-rendering facecam",
             "master_and_remux",
@@ -333,16 +334,25 @@ def build_run_mode_command(
 
     features = payload.get("features") if isinstance(payload.get("features"), dict) else {}
 
+    sp_lang = str(payload.get("spoken_language") or "").strip().lower()
     hinglish = features.get("hinglish_captions")
-    if hinglish is True:
-        cmd.extend(["--region", "in", "--spoken-language", "hi"])
+
+    if sp_lang in ("en", "english"):
+        cmd.extend(["--region", str(payload.get("region") or "intl"), "--spoken-language", "en"])
+    elif sp_lang in ("hi", "hinglish", "hindi"):
+        norm_sp = "hinglish" if sp_lang in ("hinglish", "hindi") else "hi"
+        cmd.extend(["--region", str(payload.get("region") or "in"), "--spoken-language", norm_sp])
+    elif sp_lang == "auto":
+        if payload.get("region"):
+            cmd.extend(["--region", str(payload["region"])])
+        eff_sp = "en" if hinglish is False else "auto"
+        cmd.extend(["--spoken-language", eff_sp])
     elif hinglish is False:
-        cmd.extend(["--region", "intl", "--spoken-language", "en"])
+        cmd.extend(["--region", str(payload.get("region") or "intl"), "--spoken-language", "en"])
     else:
         if payload.get("region"):
             cmd.extend(["--region", str(payload["region"])])
-        if payload.get("spoken_language"):
-            cmd.extend(["--spoken-language", str(payload["spoken_language"])])
+        cmd.extend(["--spoken-language", sp_lang or "auto"])
 
     ai_fix = features.get("ai_spelling_fix")
     if ai_fix is False or payload.get("no_ai"):
@@ -524,7 +534,7 @@ class JobQueue:
             "done": status in TERMINAL_STATUSES,
             "output_video": result.get("video_url") or result.get("output_video"),
             "sheet_url": result.get("sheet_url"),
-            "clip_id": result.get("clip_id"),
+            "clip_id": result.get("clip_id") or payload.get("clip_id"),
             "qa_result": result.get("audio_qa"),
             "created_at": row["created_at"],
             "started_at": row["started_at"],

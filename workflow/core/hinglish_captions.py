@@ -353,24 +353,27 @@ def _resolve_hinglish_model_override() -> str:
 
 
 def _resolve_whisper_model_source(preferred_model: str) -> Tuple[str, str, Optional[str], bool]:
-    """Resolve (model_name, model_source, download_root, local_files_only) cleanly."""
-    pref = (preferred_model or "").strip()
-    if pref and os.path.isdir(pref):
+    """
+    Resolve (model_name, model_source, download_root, local_files_only) cleanly.
+    When online, resolves/downloads the exact preferred model instead of silently
+    stepping down to an older cached 'small' or 'base' model.
+    """
+    pref = (preferred_model or "").strip() or "base"
+    if os.path.isdir(pref):
         return pref, pref, None, True
-    try:
-        model_name, model_source = resolve_cached_whisper_model(pref or "base")
+    ok, snap, _ = verify_whisper_model_cache(pref)
+    if ok and snap:
+        return pref, snap, None, True
+    if is_cliphavoc_offline():
+        model_name, model_source = resolve_cached_whisper_model(pref)
         return model_name, model_source, None, True
-    except FileNotFoundError:
-        if is_cliphavoc_offline():
-            raise
-        model_name = pref or "base"
-        download_root = get_hf_download_root()
-        os.makedirs(download_root, exist_ok=True)
-        print(
-            f"[hinglish_captions] Whisper '{model_name}' not cached locally; "
-            f"downloading into HF cache ({download_root})..."
-        )
-        return model_name, model_name, download_root, False
+    download_root = get_hf_download_root()
+    os.makedirs(download_root, exist_ok=True)
+    print(
+        f"[hinglish_captions] Whisper '{pref}' not cached locally; "
+        f"downloading into HF cache ({download_root})..."
+    )
+    return pref, pref, download_root, False
 
 
 def _instantiate_whisper_model(
@@ -379,7 +382,7 @@ def _instantiate_whisper_model(
     local_only: bool,
     compute_type: Optional[str] = None,
 ) -> Any:
-    """Instantiate WhisperModel using CUDA float16 (or explicit compute_type) when ready, else CPU."""
+    """Instantiate WhisperModel using CUDA int8_float16 (or explicit compute_type) when ready, else CPU."""
     from faster_whisper import WhisperModel
     from workflow.media_utils import register_nvidia_dlls
 
@@ -388,7 +391,7 @@ def _instantiate_whisper_model(
     if download_root:
         common_kw["download_root"] = download_root
 
-    cuda_ct = (compute_type or "").strip() or "float16"
+    cuda_ct = (compute_type or "").strip() or "int8_float16"
     cpu_ct = (compute_type or "").strip() or "int8"
 
     if _is_cuda_whisper_ready():
@@ -530,13 +533,15 @@ def transcribe_with_cache(
     language: Optional[str] = "auto",
     force_refresh: bool = False,
     metadata_hint: str = "",
+    speech_filter: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Cache-first transcription with automatic English / Hinglish / Native routing:
       1. Return output/tmp/<video_id>/transcript.json immediately if cached.
       2. Run detect_spoken_route() using lightweight VAD-filtered probe and free probe VRAM.
       3. Load either optional CLIPHAVOC_HINGLISH_MODEL or verified faster-whisper model,
-         transcribe strictly one model at a time, release VRAM, and persist transcript.json.
+         transcribe strictly one model at a time (full 0-8 kHz spectrum by default),
+         collapse hallucinated repeats, release VRAM, and persist transcript.json.
     """
     vid = video_id or derive_video_id(audio_or_video_path)
     if not force_refresh:
@@ -562,7 +567,7 @@ def transcribe_with_cache(
 
     from workflow.media_utils import load_audio_pcm
 
-    audio_pcm = load_audio_pcm(audio_or_video_path, speech_filter=True)
+    audio_pcm = load_audio_pcm(audio_or_video_path, speech_filter=speech_filter)
     transcribe_kwargs: Dict[str, Any] = {
         "word_timestamps": True,
         "vad_filter": True,
@@ -577,8 +582,8 @@ def transcribe_with_cache(
             # emit clean Romanized Hinglish + valid word timestamps when locked to language="en".
             transcribe_kwargs["language"] = "en"
         else:
-            if det.get("detected_language") in ("hi", "ur", ""):
-                transcribe_kwargs["language"] = "hi"
+            # Always lock stock Whisper to Hindi on Hinglish route so code-switched audio never drifts to Urdu script
+            transcribe_kwargs["language"] = "hi"
             transcribe_kwargs["initial_prompt"] = "नमस्ते भाई, पुलिस आ गई! GTA 6 gameplay, ruko chalo."
     elif route == "native" and det.get("detected_language"):
         transcribe_kwargs["language"] = det["detected_language"]
@@ -620,6 +625,7 @@ def transcribe_with_cache(
                             "end": round(float(w.end), 3),
                         }
                     )
+    words = collapse_repeats(words, limit=3)
 
     detected_lang_final = str(
         det.get("detected_language") or getattr(inf, "language", "") or ("en" if route == "english" else "hi")
@@ -688,8 +694,11 @@ def resolve_transcript_language_route(
             "direct_hinglish_model": bool(_resolve_hinglish_model_override()),
         }
 
-    sample_text = " ".join(str(w.get("word") or w.get("text") or "") for w in (words or [])[:60])
-    if has_devanagari(sample_text) or has_devanagari(metadata_hint or ""):
+    has_deva_words = any(
+        has_devanagari(str(w.get("word") or w.get("text") or ""))
+        for w in (words or [])
+    )
+    if has_deva_words or has_devanagari(metadata_hint or ""):
         return {
             "route": "hinglish",
             "detected_language": "hi",
@@ -807,65 +816,209 @@ KEEP_HINDI_ROMAN: Set[str] = set(KEEP_HINDI.values()) | {
     "magar", "agar", "matlab", "phir", "hum", "tum", "aap",
 }
 
-# English gaming & everyday loanwords whitelist (canonical lowercase)
-ENGLISH_LOANWORDS: Set[str] = {
-    "police", "npc", "phone", "game", "car", "revive", "hacker", "damage",
-    "realistic", "ambulance", "ladies", "jason", "lucia", "vice", "city",
-    "leonida", "clutch", "mission", "sneak", "stream", "video", "bro",
-    "guys", "sorry", "wait", "stop", "gun", "kill", "shot",
-}
-
-# Devanagari spellings of English gaming & everyday loanwords -> canonical English
+# Devanagari spellings of English gaming, creator, vehicle, weapon, UI & everyday loanwords
+# (100% clean-room authored; indexed through _normalize_devanagari_key)
 _DEVANAGARI_LOANWORD_MAP: Dict[str, str] = {
-    # police
+    # Existing core GTA / gaming / broadcast terms
     "पुलिस": "police", "पूलिस": "police", "पोलिस": "police",
-    # npc
-    "एनपीसी": "npc", "एनपिसी": "npc", "एनपीसीज": "npcs", "एनपीसीज़": "npcs",
-    "एनपिसीज": "npcs", "एनपिसीज़": "npcs",
-    # phone
-    "फोन": "phone", "फ़ोन": "phone", "फोन्स": "phones", "फ़ोन्स": "phones",
-    # game
+    "एनपीसी": "npc", "एनपिसी": "npc", "एनपीसीज": "npcs", "एनपिसीज": "npcs",
+    "फोन": "phone", "फोन्स": "phones",
     "गेम": "game", "गेम्स": "games", "गेमज": "games",
-    # car
     "कार": "car", "कार्स": "cars",
-    # revive
     "रिवाइव": "revive", "रिवाईव": "revive",
-    # hacker
     "हैकर": "hacker", "हैकर्स": "hackers",
-    # damage
     "डैमेज": "damage", "डेमेज": "damage",
-    # realistic
     "रियलिस्टिक": "realistic", "रियलिस्टीक": "realistic", "रियालिस्टिक": "realistic",
-    # ambulance
     "एम्बुलेंस": "ambulance", "एंबुलेंस": "ambulance", "एम्ब्युलेंस": "ambulance",
-    "एम्बुलेंसज": "ambulances", "एंबुलेंसज": "ambulances",
-    "एम्बुलेंसेस": "ambulances", "एंबुलेंसेस": "ambulances",
-    "एम्बुलेंसेज": "ambulances", "एंबुलेंसेज़": "ambulances",
-    "एम्बुलेंसेज़": "ambulances",
-    # ladies
-    "लेडीज": "ladies", "लेडीज़": "ladies", "लेडीस": "ladies",
-    # jason / lucia / vice / city / leonida
+    "एम्बुलेंसज": "ambulances", "एम्बुलेंसेस": "ambulances", "एम्बुलेंसेज": "ambulances",
+    "लेडीज": "ladies", "लेडीस": "ladies",
     "जेसन": "jason", "जैसन": "jason",
     "लूसिया": "lucia", "लुसिया": "lucia",
     "वाइस": "vice", "वाईस": "vice",
     "सिटी": "city", "सीटी": "city",
     "लियोनिडा": "leonida", "लिओनिडा": "leonida", "लियोनीडा": "leonida",
-    # clutch / mission / sneak / stream / video
     "क्लच": "clutch",
     "मिशन": "mission", "मीशन": "mission", "मिशन्स": "missions",
     "स्नीक": "sneak", "स्निक": "sneak",
-    "स्ट्रीम": "stream", "स्ट्रीम्स": "streams",
+    "स्ट्रीम": "stream", "स्ट्रीम्स": "streams", "स्ट्रीमर": "streamer", "स्ट्रीमर्स": "streamers",
     "वीडियो": "video", "विडियो": "video", "वीडियोज": "videos",
-    # bro / guys / sorry / wait / stop / gun / kill / shot
     "ब्रो": "bro",
-    "गाइज": "guys", "गाइज़": "guys", "गाइस": "guys",
+    "गाइज": "guys", "गाइस": "guys",
     "सॉरी": "sorry", "सोरी": "sorry",
     "वेट": "wait",
     "स्टॉप": "stop", "स्टोप": "stop",
     "गन": "gun", "गन्स": "guns", "गंस": "guns",
     "किल": "kill", "किल्स": "kills",
     "शॉट": "shot", "शोट": "shot", "शॉट्स": "shots",
+
+    # Gaming, esports & mechanics
+    "हेडशॉट": "headshot", "हेडशॉट्स": "headshots",
+    "बॉस": "boss", "बॉसफाइट": "bossfight", "बॉसफाइट्स": "bossfights",
+    "लेवल": "level", "लेवल्स": "levels",
+    "सर्वर": "server", "सर्वर्स": "servers",
+    "लैग": "lag",
+    "पिंग": "ping",
+    "लॉबी": "lobby", "लॉबीज": "lobbies",
+    "स्क्वाड": "squad", "स्क्वॉड": "squad", "स्क्वाड्स": "squads",
+    "डुओ": "duo", "सोलो": "solo", "ट्रायो": "trio",
+    "टीम": "team", "टीम्स": "teams", "टीममेट": "teammate", "टीममेट्स": "teammates",
+    "एनिमी": "enemy", "एनीमी": "enemy", "एनिमीज": "enemies",
+    "बॉट": "bot", "बॉट्स": "bots",
+    "नूब": "noob", "नूब्स": "noobs", "प्रो": "pro", "लेजेंड": "legend", "लेजेंडरी": "legendary",
+    "रिस्पॉन": "respawn", "रीस्पॉन": "respawn", "स्पॉन": "spawn",
+    "चेकपॉइंट": "checkpoint", "चेकपोइंट": "checkpoint", "चेकपॉइंट्स": "checkpoints",
+    "कटसीन": "cutscene", "कटसीन्स": "cutscenes",
+    "ट्रेलर": "trailer", "ट्रेलर्स": "trailers",
+    "अपडेट": "update", "अपडेट्स": "updates",
+    "पैच": "patch",
+    "ग्लिच": "glitch", "ग्लिचेस": "glitches",
+    "बग": "bug", "बग्स": "bugs",
+    "क्रैश": "crash",
+    "हैक": "hack", "हैक्स": "hacks", "ऐमबॉट": "aimbot", "वॉलहैक": "wallhack",
+    "चीट": "cheat", "चीटर": "cheater", "चीट्स": "cheats",
+    "बैन": "ban", "रिपोर्ट": "report",
+    "रैंक": "rank", "रैंक्ड": "ranked", "टियर": "tier", "ट्रॉफी": "trophy",
+    "मैच": "match", "मैचेस": "matches", "मैचमेकिंग": "matchmaking", "राउंड": "round",
+    "लूट": "loot", "ड्रॉप": "drop", "एयरड्रॉप": "airdrop", "क्रेट": "crate",
+    "ज़ोन": "zone", "सेफजोन": "safezone", "प्लेज़ोन": "playzone", "स्टॉर्म": "storm", "सर्कल": "circle",
+    "हेल्थ": "health", "आर्मर": "armor", "शील्ड": "shield", "वेस्ट": "vest", "हेलमेट": "helmet",
+    "मेडकिट": "medkit", "बैंडेज": "bandage",
+    "नॉक": "knock", "नॉकआउट": "knockout", "फिनिश": "finish",
+    "असिस्ट": "assist", "स्ट्रीक": "streak", "वाइप": "wipe",
+    "रश": "rush", "कैंप": "camp", "कैंपर": "camper", "फ्लैंक": "flank", "रोटेट": "rotate",
+    "पुश": "push", "होल्ड": "hold", "स्टेल्थ": "stealth", "कवर": "cover", "पीक": "peek",
+    "स्प्रे": "spray", "रिकॉइल": "recoil", "रीलोड": "reload", "एमो": "ammo", "मैग": "mag",
+    "स्कोप": "scope", "अटैचमेंट": "attachment", "इन्वेंट्री": "inventory", "बैकपैक": "backpack",
+    "स्किन": "skin", "स्किन्स": "skins", "इमोट": "emote", "बंडल": "bundle", "कैरेक्टर": "character",
+    "क्वेस्ट": "quest", "हाइस्ट": "heist", "हीस्ट": "heist", "बाउंटी": "bounty",
+    "वॉन्टेड": "wanted", "स्टार": "star", "स्टार्स": "stars", "स्कोर": "score",
+    "कॉइन": "coin", "कॉइन्स": "coins", "डायमंड": "diamond", "डायमंड्स": "diamonds",
+    "मैप": "map", "मिनीमैप": "minimap", "राडार": "radar", "रडार": "radar",
+    "मल्टीप्लेयर": "multiplayer", "सिंगलप्लेयर": "singleplayer",
+    "कंट्रोलर": "controller", "जॉयस्टिक": "joystick", "कीबोर्ड": "keyboard", "माउस": "mouse", "हेडसेट": "headset",
+    "विन": "win", "विनर": "winner", "कॉम्बो": "combo", "अल्टीमेट": "ultimate", "एबिलिटी": "ability",
+    "कूलडाउन": "cooldown", "स्टैमिना": "stamina", "माना": "mana", "पोर्टल": "portal",
+    "डंजन": "dungeon", "रेड": "raid", "एरिना": "arena", "टूर्नामेंट": "tournament",
+    "स्क्रिम": "scrim", "स्क्रिम्स": "scrims", "कस्टम": "custom", "रूम": "room",
+    "स्पेक्टेट": "spectate", "रीप्ले": "replay", "बैटल": "battle", "रॉयल": "royale",
+
+    # Weapons & combat
+    "स्नाइपर": "sniper", "स्नाइपर्स": "snipers",
+    "राइफल": "rifle", "शॉटगन": "shotgun", "पिस्टल": "pistol", "रिवॉल्वर": "revolver",
+    "लांचर": "launcher", "रॉकेट": "rocket", "मिसाइल": "missile",
+    "ग्रेनेड": "grenade", "ग्रेनेड्स": "grenades", "बॉम्ब": "bomb", "बम": "bomb",
+    "फ्लैशबैंग": "flashbang", "स्मोक": "smoke", "मोलोटोव": "molotov", "माइन": "mine",
+    "ब्लास्ट": "blast", "एक्सप्लोजन": "explosion", "बुलेट": "bullet", "बुलेट्स": "bullets",
+    "ट्रिगर": "trigger", "नाइफ": "knife", "स्वॉर्ड": "sword", "कटाना": "katana",
+    "हैमर": "hammer", "बैट": "bat", "लेज़र": "laser", "क्रॉसहेयर": "crosshair",
+    "साइलेंसर": "silencer", "सप्रेसर": "suppressor", "टैंक": "tank", "टैंक्स": "tanks", "टरेट": "turret",
+
+    # Vehicles & transport
+    "बाइक": "bike", "बाइक्स": "bikes", "मोटरसाइकिल": "motorcycle", "स्कूटर": "scooter",
+    "ट्रक": "truck", "ट्रक्स": "trucks", "वैन": "van", "जीप": "jeep", "सेडान": "sedan",
+    "सुपरकार": "supercar", "टैक्सी": "taxi", "कैब": "cab", "फायरट्रक": "firetruck",
+    "ट्रेन": "train", "मेट्रो": "metro", "ट्राम": "tram",
+    "हेलीकॉप्टर": "helicopter", "हेलिकॉप्टर": "helicopter", "चॉपर": "chopper",
+    "प्लेन": "plane", "एयरप्लेन": "airplane", "जेट": "jet",
+    "बोट": "boat", "शिप": "ship", "यॉट": "yacht", "सबमरीन": "submarine",
+    "व्हील": "wheel", "टायर": "tire", "ब्रेक": "brake", "हैंडब्रेक": "handbrake",
+    "गियर": "gear", "नाइट्रो": "nitro", "बूस्ट": "boost", "ड्रिफ्ट": "drift",
+    "गैराज": "garage", "पार्किंग": "parking", "ट्रैफिक": "traffic", "सिग्नल": "signal",
+    "हाईवे": "highway", "हाइवे": "highway", "फ्लाईओवर": "flyover", "ब्रिज": "bridge", "टनल": "tunnel",
+    "फ्यूल": "fuel", "पेट्रोल": "petrol", "डीजल": "diesel", "इंजन": "engine",
+    "स्पीड": "speed", "टर्बो": "turbo", "एक्सीडेंट": "accident",
+
+    # Creator, social media & video production
+    "शॉर्ट्स": "shorts", "शॉर्ट": "short",
+    "रील": "reel", "रील्स": "reels",
+    "वायरल": "viral", "ट्रेंडिंग": "trending",
+    "सब्सक्राइब": "subscribe", "सब्सक्राइबर": "subscriber", "सब्सक्राइबर्स": "subscribers",
+    "लाइक": "like", "लाइक्स": "likes", "डिसलाइक": "dislike",
+    "कमेंट": "comment", "कॉमेंट": "comment", "कमेंट्स": "comments",
+    "शेयर": "share", "फॉलो": "follow", "फॉलोअर": "follower", "फॉलोअर्स": "followers",
+    "लाइव": "live", "लाइवस्ट्रीम": "livestream",
+    "चैट": "chat", "चैट्स": "chats", "सुपरचैट": "superchat", "डोनेशन": "donation",
+    "माइक": "mic", "माइक्रोफोन": "microphone",
+    "कैमरा": "camera", "कैमरे": "camera", "वेबकैम": "webcam",
+    "स्क्रीन": "screen", "स्क्रीनशॉट": "screenshot",
+    "रिकॉर्ड": "record", "रिकॉर्डिंग": "recording", "रिकॉर्डर": "recorder",
+    "एडिट": "edit", "एडिटर": "editor", "एडिटिंग": "editing",
+    "रेंडर": "render", "रेंडरिंग": "rendering",
+    "एक्सपोर्ट": "export", "इम्पोर्ट": "import",
+    "फ्रेम": "frame", "फ्रेम्स": "frames",
+    "ऑडियो": "audio", "ओडियो": "audio", "वॉइस": "voice", "वॉइसओवर": "voiceover",
+    "कैप्शन": "caption", "कैप्शन्स": "captions", "सबटाइटल": "subtitle", "सबटाइटल्स": "subtitles",
+    "थंबनेल": "thumbnail", "टाइटल": "title", "डिस्क्रिप्शन": "description",
+    "टैग": "tag", "टैग्स": "tags", "चैनल": "channel", "प्रोफाइल": "profile", "अकाउंट": "account",
+    "स्टूडियो": "studio", "अपलोड": "upload", "डाउनलोड": "download",
+    "क्लिप": "clip", "क्लिप्स": "clips", "मोंटाज": "montage", "व्लॉग": "vlog", "पॉडकास्ट": "podcast",
+    "कंटेंट": "content", "क्रिएटर": "creator", "ऑडियंस": "audience",
+    "व्यू": "view", "व्यूज": "views", "व्यूअर": "viewer", "व्यूअर्स": "viewers",
+    "वॉचटाइम": "watchtime", "एल्गोरिदम": "algorithm", "कॉपीराइट": "copyright", "स्ट्राइक": "strike",
+    "स्पॉन्सर": "sponsor", "कोलैब": "collab", "गिवअवे": "giveaway",
+    "मीम": "meme", "मीम्स": "memes", "प्रैंक": "prank", "रोस्ट": "roast",
+    "रिएक्शन": "reaction", "रिव्यू": "review", "चैलेंज": "challenge", "ट्यूटोरियल": "tutorial", "गाइड": "guide",
+
+    # UI, tech & devices
+    "मोबाइल": "mobile", "स्मार्टफोन": "smartphone", "आईफोन": "iphone", "एंड्रॉइड": "android",
+    "टैबलेट": "tablet", "आईपैड": "ipad", "लैपटॉप": "laptop", "कंप्यूटर": "computer",
+    "मॉनिटर": "monitor", "डिस्प्ले": "display", "स्पीकर": "speaker",
+    "हेडफोन": "headphone", "हेडफोन्स": "headphones", "ईयरफोन": "earphone", "ईयरफोन्स": "earphones",
+    "चार्जर": "charger", "केबल": "cable", "बैटरी": "battery", "पावर": "power",
+    "वाईफाई": "wifi", "इंटरनेट": "internet", "नेटवर्क": "network", "राउटर": "router", "डेटा": "data",
+    "ऐप": "app", "ऐप्स": "apps", "सॉफ्टवेयर": "software", "हार्डवेयर": "hardware",
+    "स्टोरेज": "storage", "मेमोरी": "memory", "फाइल": "file", "फाइल्स": "files", "फोल्डर": "folder",
+    "लिंक": "link", "बटन": "button", "मेनू": "menu", "मेन्यू": "menu",
+    "ऑप्शन": "option", "ऑप्शन्स": "options", "सेटिंग": "setting", "सेटिंग्स": "settings",
+    "नोटिफिकेशन": "notification", "अलर्ट": "alert", "पॉपअप": "popup",
+    "लॉगिन": "login", "लॉगआउट": "logout", "पासवर्ड": "password", "कोड": "code",
+    "ऑनलाइन": "online", "ऑफलाइन": "offline", "एरर": "error", "फ्रीज": "freeze", "लोडिंग": "loading",
+    "इंस्टॉल": "install", "रीस्टार्ट": "restart", "रीसेट": "reset", "सेव": "save", "डिलीट": "delete",
+    "कॉपी": "copy", "पेस्ट": "paste", "सर्च": "search", "फिल्टर": "filter", "ज़ूम": "zoom",
+
+    # Places, locations & everyday creator/gaming terms
+    "हॉस्पिटल": "hospital", "एयरपोर्ट": "airport", "स्टेशन": "station",
+    "होटल": "hotel", "हॉटेल": "hotel", "मोटेल": "motel", "रेस्टोरेंट": "restaurant", "कैफे": "cafe",
+    "मॉल": "mall", "मार्केट": "market", "शॉप": "shop", "स्टोर": "store",
+    "बैंक": "bank", "ऑफिस": "office", "स्कूल": "school", "कॉलेज": "college", "यूनिवर्सिटी": "university",
+    "क्लास": "class", "एग्जाम": "exam", "हॉस्टल": "hostel", "अपार्टमेंट": "apartment", "फ्लैट": "flat",
+    "बिल्डिंग": "building", "टावर": "tower", "स्ट्रीट": "street", "रोड": "road",
+    "बीच": "beach", "बीचेस": "beaches", "पार्क": "park", "गार्डन": "garden",
+    "स्टेडियम": "stadium", "ग्राउंड": "ground", "जिम": "gym", "पूल": "pool", "क्लब": "club", "पार्टी": "party",
+    "टिकट": "ticket", "कार्ड": "card", "कैश": "cash", "बिल": "bill", "बजट": "budget",
+    "प्राइस": "price", "डिस्काउंट": "discount", "ऑफर": "offer", "ऑर्डर": "order",
+    "डिलीवरी": "delivery", "पार्सल": "parcel",
+    "बोतल": "bottle", "ग्लास": "glass", "कप": "cup", "प्लेट": "plate",
+    "कॉफी": "coffee", "पिज़्ज़ा": "pizza", "बर्गर": "burger", "सैंडविच": "sandwich", "केक": "cake", "चॉकलेट": "chocolate",
+    "जैकेट": "jacket", "शर्ट": "shirt", "पैंट": "pant", "जींस": "jeans", "शूज़": "shoes", "बैग": "bag",
+    "रिंग": "ring", "बॉक्स": "box", "लॉक": "lock", "विंडो": "window", "फ्लोर": "floor", "रूफ": "roof",
+    "टेबल": "table", "चेयर": "chair", "बेड": "bed", "सोफा": "sofa",
+    "लाइट": "light", "फैन": "fan", "फ्रिज": "fridge", "टीवी": "tv",
+    "मूवी": "movie", "सिनेमा": "cinema", "म्यूजिक": "music", "सॉन्ग": "song", "साउंड": "sound", "वॉल्यूम": "volume",
+    "प्रॉब्लम": "problem", "टेंशन": "tension", "प्रेशर": "pressure", "प्लान": "plan", "आइडिया": "idea",
+    "स्टाइल": "style", "फैशन": "fashion", "मॉडल": "model", "हीरो": "hero", "विलेन": "villain",
+    "ड्यूड": "dude", "मैडम": "madam", "मैम": "maam", "फ्रेंड": "friend", "पार्टनर": "partner",
+    "ग्रुप": "group", "फैमिली": "family", "डॉक्टर": "doctor", "नर्स": "nurse",
+    "ड्राइवर": "driver", "गार्ड": "guard", "पायलट": "pilot", "कैप्टन": "captain", "एजेंट": "agent", "डिटेक्टिव": "detective",
+    "गैंग": "gang", "गैंगस्टर": "gangster", "माफिया": "mafia", "क्रिमिनल": "criminal",
+    "रॉबरी": "robbery", "चेज": "chase", "एस्केप": "escape", "सीक्रेट": "secret", "ट्रैप": "trap", "मैजिक": "magic",
+    "एनर्जी": "energy", "चांस": "chance", "लक": "luck", "रिस्क": "risk", "रूट": "route",
+    "मोमेंट": "moment", "सीन": "scene", "एक्शन": "action", "ड्रामा": "drama", "कॉमेडी": "comedy",
+    "स्टोरी": "story", "एंडिंग": "ending", "पार्ट": "part", "एपिसोड": "episode", "सीजन": "season", "सीरीज": "series",
+    "स्टार्ट": "start", "रेडी": "ready", "चेक": "check", "थैंक्स": "thanks", "प्लीज": "please", "वेलकम": "welcome",
+    "हेलो": "hello", "बाय": "bye", "क्रेजी": "crazy", "इंसेन": "insane", "ऑसम": "awesome", "अमेजिंग": "amazing",
+    "परफेक्ट": "perfect", "कूल": "cool", "नाइस": "nice", "सुपर": "super", "मेगा": "mega", "अल्ट्रा": "ultra",
+    "फेक": "fake", "रियल": "real", "ओरिजिनल": "original", "क्लासिक": "classic", "नॉर्मल": "normal", "स्पेशल": "special",
+    "डबल": "double", "ट्रिपल": "triple", "सिंगल": "single", "फाइनल": "final",
+    "नेक्स्ट": "next", "लास्ट": "last", "फर्स्ट": "first", "सेकंड": "second", "थर्ड": "third",
+    "टॉप": "top", "बेस्ट": "best", "वर्स्ट": "worst", "ईज़ी": "easy", "हार्ड": "hard", "फास्ट": "fast", "स्लो": "slow",
+    "हाई": "high", "फुल": "full", "हाफ": "half", "एक्स्ट्रा": "extra", "फ्री": "free", "पेड": "paid",
+    "प्रीमियम": "premium", "वीआईपी": "vip", "मिथिक": "mythic", "रेयर": "rare", "कॉमन": "common",
+    "हिट": "hit", "पिन": "pin", "पेज": "page",
 }
+
+# English gaming & everyday loanwords whitelist (auto-synced with canonical loanword targets)
+ENGLISH_LOANWORDS: Set[str] = set(_DEVANAGARI_LOANWORD_MAP.values())
 
 # Hindi suffix stripping for loanwords
 _HINDI_LOANWORD_SUFFIXES: List[Tuple[str, str, bool]] = [
@@ -932,9 +1085,32 @@ SPOKEN_HINDI_DICT: Dict[str, str] = {
     "साला": "saala", "हरामी": "harami", "गांडू": "gandu",
 }
 
-# Pre-normalize dictionary keys with nukta decomposition
+_DEVANAGARI_KEY_FOLD_TABLE = str.maketrans({
+    "ऑ": "ओ",
+    "ॉ": "ो",
+    "ऍ": "ए",
+    "ॅ": "े",
+    "ँ": "ं",
+})
+
+
+def _normalize_devanagari_key(text: str) -> str:
+    """
+    Normalize Devanagari lookup keys:
+      1. Split precomposed nukta codepoints via split_precomposed_nukta().
+      2. Strip optional combining nukta (U+093C).
+      3. Fold ऑ->ओ, ॉ->ो, ऍ->ए, ॅ->े, and ँ->ं.
+    """
+    if not text:
+        return ""
+    out = split_precomposed_nukta(text)
+    out = out.replace("\u093c", "")
+    return out.translate(_DEVANAGARI_KEY_FOLD_TABLE)
+
+
+# Pre-normalize dictionary keys: loanwords via _normalize_devanagari_key, Hindi dicts via split_precomposed_nukta
 _LOANWORD_LOOKUP: Dict[str, str] = {
-    split_precomposed_nukta(k): v for k, v in _DEVANAGARI_LOANWORD_MAP.items()
+    _normalize_devanagari_key(k): v for k, v in _DEVANAGARI_LOANWORD_MAP.items()
 }
 _KEEP_HINDI_LOOKUP: Dict[str, str] = {
     split_precomposed_nukta(k): v for k, v in KEEP_HINDI.items()
@@ -942,6 +1118,12 @@ _KEEP_HINDI_LOOKUP: Dict[str, str] = {
 _SPOKEN_HINDI_LOOKUP: Dict[str, str] = {
     split_precomposed_nukta(k): v for k, v in SPOKEN_HINDI_DICT.items()
 }
+
+# 3-character Devanagari conjunct ligatures handled prior to single-consonant decomposition
+_CONJUNCT_LIGATURES: Tuple[Tuple[str, str], ...] = (
+    ("ज्ञ", "gy"),
+    ("क्ष", "ksh"),
+)
 
 # Devanagari character tables for clean-room transliteration
 _INDEP_VOWELS: Dict[str, str] = {
@@ -1001,15 +1183,16 @@ def _transliterate_devanagari_core(word: str) -> str:
     if w in _KEEP_HINDI_LOOKUP:
         return _KEEP_HINDI_LOOKUP[w]
 
-    # 2. Exact English loanword match
-    if w in _LOANWORD_LOOKUP:
-        return _LOANWORD_LOOKUP[w]
+    # 2. Exact English loanword match (normalized across nukta & chandra variants)
+    w_norm = _normalize_devanagari_key(w)
+    if w_norm in _LOANWORD_LOOKUP:
+        return _LOANWORD_LOOKUP[w_norm]
 
     # 3. Loanword + Hindi suffix stripping (-वाले, -वाला, -वाली, -वालों, -ों, -ें)
     for suf_dev, suf_rom, should_plural in _HINDI_LOANWORD_SUFFIXES:
-        nsuf = split_precomposed_nukta(suf_dev)
-        if w.endswith(nsuf) and len(w) > len(nsuf):
-            stem = w[: -len(nsuf)]
+        nsuf = _normalize_devanagari_key(suf_dev)
+        if w_norm.endswith(nsuf) and len(w_norm) > len(nsuf):
+            stem = w_norm[: -len(nsuf)]
             if stem in _LOANWORD_LOOKUP:
                 eng = _LOANWORD_LOOKUP[stem]
                 return _pluralize_english(eng) if should_plural else f"{eng}{suf_rom}"
@@ -1047,13 +1230,23 @@ def _transliterate_devanagari_core(word: str) -> str:
             onset_parts: List[str] = []
             is_conjunct = False
             while i < n and w[i] in _CONSONANTS:
-                base_c = w[i]
-                i += 1
-                if i < n and w[i] == _NUKTA:
-                    rom_c = _NUKTA_CONSONANTS.get(base_c, _CONSONANTS[base_c])
+                lig_matched = False
+                for lig, lig_rom in _CONJUNCT_LIGATURES:
+                    if w.startswith(lig, i):
+                        rom_c = lig_rom
+                        base_c = lig[-1]
+                        is_conjunct = True
+                        i += len(lig)
+                        lig_matched = True
+                        break
+                if not lig_matched:
+                    base_c = w[i]
                     i += 1
-                else:
-                    rom_c = _CONSONANTS[base_c]
+                    if i < n and w[i] == _NUKTA:
+                        rom_c = _NUKTA_CONSONANTS.get(base_c, _CONSONANTS[base_c])
+                        i += 1
+                    else:
+                        rom_c = _CONSONANTS[base_c]
                 onset_parts.append(rom_c)
 
                 if i < n and w[i] == _HALANT:
@@ -1169,12 +1362,13 @@ def _transliterate_devanagari_core(word: str) -> str:
     # Casual Hinglish trimming:
     # - aa$ -> a for len > 2 (e.g. rahaa -> raha, bhagaa -> bhaga)
     # - ee$ -> i (e.g. ladkee -> ladki)
+    # - chch -> cch (e.g. bachcha -> baccha)
     if len(roman) > 2 and roman.endswith("aa"):
         roman = roman[:-1]
-    if len(roman) > 2 and roman.endswith("ee"):
-        roman = roman[:-1] + "i"
+    if len(roman) > 2:
+        roman = re.sub(r"ee$", "i", roman)
+    roman = re.sub(r"chchh?", "cch", roman)
 
-    # Common casual suffix cleanup: internal "aa" before single trailing consonant -> keep or trim
     return roman
 
 
@@ -1473,17 +1667,15 @@ def _is_semantic_rewrite(orig: str, cand: str) -> bool:
     if blocked and c_clean in blocked:
         return True
 
-    # If original is a known Hindi word or candidate is not phonetically close, reject hallucinated rewrites
-    skel_o = _phonetic_skeleton(o_clean)
-    skel_c = _phonetic_skeleton(c_clean)
-    char_sim = difflib.SequenceMatcher(None, o_clean, c_clean).ratio()
-    skel_sim = difflib.SequenceMatcher(None, skel_o, skel_c).ratio() if (skel_o and skel_c) else 0.0
-
+    # If original is a known Hindi word, reject non-phonetic rewrites while still allowing
+    # genuine ASR mishearing repairs (e.g. 'boss' -> 'maut' or unlisted English gaming terms).
     if o_clean in _SEMANTIC_REWRITE_PAIRS:
+        skel_o = _phonetic_skeleton(o_clean)
+        skel_c = _phonetic_skeleton(c_clean)
+        char_sim = difflib.SequenceMatcher(None, o_clean, c_clean).ratio()
+        skel_sim = difflib.SequenceMatcher(None, skel_o, skel_c).ratio() if (skel_o and skel_c) else 0.0
         if char_sim < 0.55 and skel_sim < 0.55:
             return True
-    elif c_clean not in ENGLISH_LOANWORDS and char_sim < 0.45 and skel_sim < 0.50:
-        return True
 
     return False
 
@@ -1682,6 +1874,9 @@ def validate_and_apply_ai_repair(
     return result
 
 
+_AI_REPAIR_CHUNK_SIZE = 70
+
+
 def ai_repair_clip_captions(
     clip_words: List[Dict[str, Any]],
     game_hint: str = "",
@@ -1690,10 +1885,10 @@ def ai_repair_clip_captions(
     route: str = "hinglish",
 ) -> List[Dict[str, Any]]:
     """
-    Stage (d): Run short-clip AI spelling repair ONLY on the final 20-60s clip word list
-    (~80-150 words) via llm_router, guarded by defensive validators.
+    Stage (d): Run chunked short-clip AI spelling repair (60-80 words per chunk)
+    via llm_router (temperature=0.0), guarded by defensive validators.
     Uses English prompt when route='english', Hinglish prompt otherwise.
-    Falls back cleanly to clip_words on timeout, bad JSON, or severe length mismatch.
+    Falls back cleanly per chunk on timeout, bad JSON, or severe length mismatch.
     """
     if not clip_words:
         return []
@@ -1720,13 +1915,6 @@ def ai_repair_clip_captions(
     if no_ai or eff_route == "native":
         return pre_cleaned
 
-    # Only run on short clips (<= 220 words); longer transcripts shouldn't enter stage (d)
-    target_slice = pre_cleaned[:220]
-    indexed_lines = [
-        f"{i}: {(w.get('word') or w.get('text') or '').strip()}"
-        for i, w in enumerate(target_slice)
-    ]
-
     if eff_route == "english":
         system_prompt = (
             "You are an English gaming caption spelling fixer. "
@@ -1751,26 +1939,38 @@ def ai_repair_clip_captions(
             "5. If merging a spoken two-word number like 'twenty' 'five', map first idx to '25' and second idx to ''."
         )
     hint_block = f"Game Context: {game_hint}\n" if game_hint else ""
-    user_prompt = (
-        f"{hint_block}"
-        f"Indexed clip words ({len(target_slice)} tokens):\n"
-        + "\n".join(indexed_lines)
-        + "\n\nReturn JSON {\"fixes\": {...}}:"
-    )
 
-    try:
-        if llm_fn is not None:
-            resp = llm_fn(user_prompt, system_prompt)
-        else:
-            from workflow.core.llm_router import complete_json
-            resp = complete_json(user_prompt, system_prompt=system_prompt, task="fast_json")
-        repaired_head = validate_and_apply_ai_repair(target_slice, resp)
-        if len(pre_cleaned) > 220:
-            return repaired_head + pre_cleaned[220:]
-        return repaired_head
-    except Exception as exc:
-        print(f"[hinglish_captions:ai_repair] Fallback to deterministic stages (a)-(c) ({exc}).")
-        return pre_cleaned
+    repaired_all: List[Dict[str, Any]] = []
+    for offset in range(0, len(pre_cleaned), _AI_REPAIR_CHUNK_SIZE):
+        chunk = pre_cleaned[offset : offset + _AI_REPAIR_CHUNK_SIZE]
+        indexed_lines = [
+            f"{i}: {(w.get('word') or w.get('text') or '').strip()}"
+            for i, w in enumerate(chunk)
+        ]
+        user_prompt = (
+            f"{hint_block}"
+            f"Indexed clip words ({len(chunk)} tokens):\n"
+            + "\n".join(indexed_lines)
+            + "\n\nReturn JSON {\"fixes\": {...}}:"
+        )
+        try:
+            if llm_fn is not None:
+                resp = llm_fn(user_prompt, system_prompt)
+            else:
+                from workflow.core.llm_router import complete_json
+                resp = complete_json(
+                    user_prompt,
+                    system_prompt=system_prompt,
+                    task="fast_json",
+                    temperature=0.0,
+                )
+            repaired_chunk = validate_and_apply_ai_repair(chunk, resp)
+            repaired_all.extend(repaired_chunk)
+        except Exception as exc:
+            print(f"[hinglish_captions:ai_repair] Chunk fallback to deterministic stages (a)-(c) ({exc}).")
+            repaired_all.extend(chunk)
+
+    return repaired_all
 
 
 # ---------------------------------------------------------------------------
@@ -1793,10 +1993,32 @@ HANGING_CONNECTORS: Set[str] = {
 }
 
 
+def _fold_latin_diacritics(text: str) -> str:
+    """
+    Fold accented Latin letters via NFKD ('Pokémon' -> 'Pokemon', 'café' -> 'cafe')
+    while keeping Devanagari characters and vowel signs untouched.
+    """
+    if not text:
+        return text
+    parts: List[str] = []
+    pos = 0
+    for m in _DEVANAGARI_RUN_RE.finditer(text):
+        if m.start() > pos:
+            nfkd = unicodedata.normalize("NFKD", text[pos : m.start()])
+            parts.append("".join(ch for ch in nfkd if not unicodedata.combining(ch)))
+        parts.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        nfkd = unicodedata.normalize("NFKD", text[pos:])
+        parts.append("".join(ch for ch in nfkd if not unicodedata.combining(ch)))
+    return "".join(parts)
+
+
 def sanitize_caption_text(text: str, route: str = "hinglish") -> str:
     """
     Stage (e) text sanitizer: strip all '|' pipes, '[Music]', '[Applause]',
-    YouTube speaker chevrons ('>>'), stray non-Latin/non-Devanagari ASR artifacts
+    YouTube speaker chevrons ('>>'), fold accented Latin letters via NFKD
+    (preserving Devanagari when present), drop stray non-Latin/non-Devanagari artifacts
     (unless route='native'), and collapse extra spaces cleanly before writing .manifest.json.
     """
     if not text:
@@ -1805,9 +2027,38 @@ def sanitize_caption_text(text: str, route: str = "hinglish") -> str:
     cleaned = _SPEAKER_CHEVRON_RE.sub("", cleaned)
     cleaned = _BRACKET_TAG_RE.sub("", cleaned)
     if (route or "hinglish").strip().lower() != "native":
+        cleaned = _fold_latin_diacritics(cleaned)
         cleaned = _NON_HINGLISH_CHAR_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
     return cleaned
+
+
+def collapse_repeats(
+    words: List[Dict[str, Any]],
+    limit: int = 3,
+) -> List[Dict[str, Any]]:
+    """
+    Cap consecutive identical caption tokens at `limit` (default 3) so Whisper
+    hallucination loops ('chal chal chal chal chal...') are trimmed while preserving
+    natural Hindi emphasis ('bhaag bhaag bhaag').
+    """
+    if not words:
+        return []
+    eff_limit = max(1, int(limit))
+    out: List[Dict[str, Any]] = []
+    prev_key = ""
+    run_len = 0
+    for w in words:
+        tok = str(w.get("word") if w.get("word") is not None else w.get("text") or "").strip()
+        key = re.sub(r"[^\w]", "", tok.lower(), flags=re.UNICODE) or tok.lower()
+        if key and key == prev_key:
+            run_len += 1
+        else:
+            prev_key = key
+            run_len = 1
+        if run_len <= eff_limit:
+            out.append(dict(w))
+    return out
 
 
 def sanitize_caption_words(words: List[Dict[str, Any]], route: str = "hinglish") -> List[Dict[str, Any]]:
@@ -1992,6 +2243,8 @@ def process_hinglish_captions(
     else:
         stage_ab = [copy.deepcopy(w) for w in words]
 
+    stage_ab = collapse_repeats(stage_ab, limit=3)
+
     # Stage (c): English/Hinglish glossary vs native user-only glossary
     if eff_route == "english":
         eng_glossary = {
@@ -2017,8 +2270,8 @@ def process_hinglish_captions(
     else:
         stage_d = stage_c
 
-    # Stage (e): Hard sanitizer
-    stage_e = sanitize_caption_words(stage_d, route=eff_route)
+    # Stage (e): Hard sanitizer + post-sanitize consecutive repeat collapse
+    stage_e = collapse_repeats(sanitize_caption_words(stage_d, route=eff_route), limit=3)
 
     if uppercase:
         for item in stage_e:

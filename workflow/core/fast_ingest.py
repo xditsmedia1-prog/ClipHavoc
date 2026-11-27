@@ -37,7 +37,6 @@ from workflow.core.hinglish_captions import (
     DEFAULT_HINGLISH_GLOSSARY,
     apply_glossary as _apply_glossary_core,
     sanitize_caption_text,
-    transliterate_token_to_hinglish,
 )
 from workflow.media_utils import (
     FFMPEG_BIN,
@@ -330,6 +329,31 @@ def probe_youtube_metadata(
     }
 
 
+def _json3_track_priority(path: str) -> Tuple[int, str]:
+    """Order json3 subtitle files so Hindi tracks (.hi, .hi-orig, .hi-IN) beat English."""
+    low = os.path.basename(path).lower()
+    if low.endswith(".hi.json3"):
+        return (0, low)
+    if low.endswith(".hi-orig.json3"):
+        return (1, low)
+    if low.endswith(".hi-in.json3"):
+        return (2, low)
+    if re.search(r"\.hi(?:[-_][a-z0-9]+)*\.json3$", low):
+        return (3, low)
+    if low.endswith(".en.json3"):
+        return (4, low)
+    if low.endswith(".en-orig.json3"):
+        return (5, low)
+    if re.search(r"\.en(?:[-_][a-z0-9]+)*\.json3$", low):
+        return (6, low)
+    return (7, low)
+
+
+def _prioritize_json3_files(paths: List[str]) -> List[str]:
+    """Sort json3 subtitle paths prioritizing Hindi tracks ahead of English."""
+    return sorted(paths, key=_json3_track_priority)
+
+
 def fetch_youtube_word_captions(
     url: str,
     out_dir: Optional[str] = None,
@@ -340,7 +364,8 @@ def fetch_youtube_word_captions(
     """
     Fast-path YouTube word-timed caption fetcher (~2-4 seconds).
     Dumps json3 format using hardened yt-dlp wrapper without downloading video/audio.
-    Returns standard [{'word': str, 'start': float, 'end': float}, ...]
+    Returns standard [{'word': str, 'start': float, 'end': float}, ...] with raw script
+    preserved so downstream route detection can inspect Devanagari vs Latin,
     or None cleanly if captions are missing or fail.
     """
     if not is_youtube_url(url):
@@ -353,14 +378,12 @@ def fetch_youtube_word_captions(
     target_prefix = os.path.join(target_dir, f"subs_{video_id}")
     out_template = f"{target_prefix}.%(ext)s"
 
-    # Check cached json3 subs (prefer Hindi for Indian broadcasts)
-    existing_hi = glob.glob(f"{target_prefix}*.hi.json3")
-    existing_en = glob.glob(f"{target_prefix}*.en.json3")
-    existing = existing_hi if existing_hi else (existing_en if existing_en else glob.glob(f"{target_prefix}*.json3"))
-    if existing:
-        parsed = _parse_youtube_json3(existing[0])
+    # Check cached json3 subs (prefer Hindi tracks ahead of English)
+    existing = _prioritize_json3_files(glob.glob(f"{target_prefix}*.json3"))
+    for sub_file in existing:
+        parsed = _parse_youtube_json3(sub_file)
         if parsed and len(parsed) >= 5:
-            print(f"[fast_ingest] Loaded cached YouTube word captions from {existing[0]} ({len(parsed)} words)")
+            print(f"[fast_ingest] Loaded cached YouTube word captions from {sub_file} ({len(parsed)} words)")
             return parsed
 
     print(f"[fast_ingest] Querying YouTube word captions for {url} via hardened yt-dlp json3...")
@@ -373,7 +396,7 @@ def fetch_youtube_word_captions(
                 "--sub-format",
                 "json3",
                 "--sub-lang",
-                "en,en-orig,en-US,hi",
+                "hi,hi-orig,hi-IN,en,en-orig,en-US",
                 "-o",
                 out_template,
             ],
@@ -387,7 +410,7 @@ def fetch_youtube_word_captions(
         print(f"[fast_ingest:warning] Subtitle fetch timed out or failed ({e}); falling back to Whisper.")
         return None
 
-    matching_files = glob.glob(f"{target_prefix}*.json3")
+    matching_files = _prioritize_json3_files(glob.glob(f"{target_prefix}*.json3"))
     if not matching_files:
         print(f"[fast_ingest] No json3 subtitles found for {url}; falling back cleanly to Whisper.")
         return None
@@ -405,7 +428,7 @@ def fetch_youtube_word_captions(
 
 
 def _parse_youtube_json3(json3_file_path: str) -> Optional[List[Dict[str, Any]]]:
-    """Parse a YouTube json3 file into standard word timestamps via 5-layer Hinglish gate."""
+    """Parse a YouTube json3 file into word timestamps, preserving raw Devanagari for route detection."""
     try:
         with open(json3_file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -448,10 +471,10 @@ def _parse_youtube_json3(json3_file_path: str) -> Optional[List[Dict[str, Any]]]
             for t_idx, token in enumerate(tokens):
                 w_s = round(token_start + (t_idx * token_duration), 2)
                 w_e = round(min(seg_end, w_s + token_duration), 2)
-                translit = sanitize_caption_text(transliterate_token_to_hinglish(token))
-                if not translit:
+                sanitized = sanitize_caption_text(token)
+                if not sanitized:
                     continue
-                clean_tok = mask_profanity(translit)
+                clean_tok = mask_profanity(sanitized)
                 words_data.append({
                     "word": clean_tok,
                     "start": w_s,
@@ -712,9 +735,12 @@ def detect_audio_energy_windows(
 
 def select_safe_whisper_model() -> str:
     """
-    Check free GPU VRAM via nvidia-smi AND cached Whisper files before loading faster-whisper.
+    Check free GPU VRAM via nvidia-smi (and cached Whisper files when offline)
+    before loading faster-whisper. When online, returns the VRAM-appropriate tier
+    directly so transcribe_with_cache() never silently downgrades 'large-v3' to an
+    older cached 'small' or 'base' model.
     """
-    from workflow.core.hinglish_captions import resolve_cached_whisper_model
+    from workflow.core.hinglish_captions import is_cliphavoc_offline, resolve_cached_whisper_model
 
     preferred = "base"
     try:
@@ -737,6 +763,9 @@ def select_safe_whisper_model() -> str:
                     preferred = "base"
     except Exception as exc:
         print(f"[fast_ingest:vram_guard] nvidia-smi probe unavailable ({exc}). Defaulting to 'base'.")
+
+    if not is_cliphavoc_offline():
+        return preferred
 
     try:
         resolved, _ = resolve_cached_whisper_model(preferred)

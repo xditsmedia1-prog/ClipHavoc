@@ -425,14 +425,16 @@ def complete(
 def complete_json(
     prompt: str,
     system_prompt: Optional[str] = None,
-    task: str = "fast_json"
+    task: str = "fast_json",
+    temperature: float = 0.7,
 ) -> Dict[str, Any]:
     """Execute LLM completion and parse response as a Python dictionary."""
     raw_text = complete(
         prompt=prompt,
         system_prompt=system_prompt,
         task=task,
-        response_json=True
+        response_json=True,
+        temperature=temperature,
     )
     # Strip markdown code blocks if returned
     clean_text = raw_text.strip()

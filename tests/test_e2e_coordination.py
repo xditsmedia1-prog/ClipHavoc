@@ -897,6 +897,376 @@ class TestE2ECoordination(unittest.TestCase):
                 stopped_map = {w["watch_id"]: w for w in body["watchers"]}
                 self.assertEqual(stopped_map[watch_id]["status"], "stopped")
 
+    def test_23_hinglish_youtube_json3_priority_and_routing(self):
+        import workflow.core.fast_ingest as fast_ingest
+        from workflow.core.hinglish_captions import (
+            has_devanagari,
+            resolve_transcript_language_route,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            vid = "hiYtTest001"
+            url = f"https://www.youtube.com/watch?v={vid}"
+            hi_payload = {
+                "events": [
+                    {
+                        "tStartMs": 100,
+                        "dDurationMs": 2000,
+                        "segs": [
+                            {"utf8": "भाई पुलिस आ गई जल्दी भागो", "tOffsetMs": 0},
+                        ],
+                    }
+                ]
+            }
+            en_payload = {
+                "events": [
+                    {
+                        "tStartMs": 100,
+                        "dDurationMs": 2000,
+                        "segs": [
+                            {"utf8": "Brother police came run away fast", "tOffsetMs": 0},
+                        ],
+                    }
+                ]
+            }
+
+            def _fake_ytdlp(base_args, url, **_kw):
+                out_tpl = base_args[base_args.index("-o") + 1]
+                prefix = out_tpl.replace(".%(ext)s", "")
+                with open(f"{prefix}.en.json3", "w", encoding="utf-8") as fe:
+                    json.dump(en_payload, fe)
+                with open(f"{prefix}.hi.json3", "w", encoding="utf-8") as fh:
+                    json.dump(hi_payload, fh, ensure_ascii=False)
+                return 0, "", "", "default"
+
+            with patch.object(fast_ingest, "run_ytdlp_resilient", side_effect=_fake_ytdlp):
+                words = fast_ingest.fetch_youtube_word_captions(url, out_dir=td)
+
+            self.assertIsNotNone(words)
+            joined = " ".join(w["word"] for w in words)
+            # Must pick .hi.json3 ahead of .en.json3 AND preserve raw Devanagari
+            self.assertIn("भाई", joined)
+            self.assertIn("पुलिस", joined)
+            self.assertTrue(has_devanagari(joined))
+
+            # Raw Devanagari ensures route='hinglish' even when YouTube title is pure English
+            route_info = resolve_transcript_language_route(
+                words=words,
+                video_id=vid,
+                tmp_root=td,
+                explicit_language="auto",
+                metadata_hint="GTA 6 Crazy Police Chase Live Highlight",
+            )
+            self.assertEqual(route_info["route"], "hinglish")
+            self.assertEqual(route_info["detected_language"], "hi")
+
+            # Also verify .hi-orig.json3 and .hi-IN.json3 sort ahead of .en.json3
+            td_orig = os.path.join(td, "orig")
+            os.makedirs(td_orig, exist_ok=True)
+            vid2 = "hiOrig002"
+            url2 = f"https://www.youtube.com/watch?v={vid2}"
+
+            def _fake_ytdlp_orig(base_args, url, **_kw):
+                out_tpl = base_args[base_args.index("-o") + 1]
+                prefix = out_tpl.replace(".%(ext)s", "")
+                with open(f"{prefix}.en.json3", "w", encoding="utf-8") as fe:
+                    json.dump(en_payload, fe)
+                with open(f"{prefix}.hi-IN.json3", "w", encoding="utf-8") as fh:
+                    json.dump(hi_payload, fh, ensure_ascii=False)
+                return 0, "", "", "default"
+
+            with patch.object(fast_ingest, "run_ytdlp_resilient", side_effect=_fake_ytdlp_orig):
+                words2 = fast_ingest.fetch_youtube_word_captions(url2, out_dir=td_orig)
+            self.assertTrue(has_devanagari(" ".join(w["word"] for w in words2)))
+
+            # Verify stream_clip resolves route='hinglish' on English title when json3 has Devanagari
+            # and runs process_hinglish_captions cleanly once per clip slice (no redundant translit)
+            iso = _make_iso_repo(os.path.join(td, "sc_iso"))
+            sample_media = os.path.join(iso, "sc_src.mp4")
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    sample_media,
+                ],
+                check=True,
+            )
+            import workflow.modes.stream_clip as stream_clip
+            import workflow.core.hinglish_captions as hc
+
+            translit_calls = []
+            orig_translit = hc.transliterate_token_to_hinglish
+
+            def _counting_translit(tok):
+                if hc.has_devanagari(tok):
+                    translit_calls.append(tok)
+                return orig_translit(tok)
+
+            def _fake_slice(_url, _s, _e, out_p, **_kw):
+                shutil.copy2(sample_media, out_p)
+                return out_p
+
+            yt_url = "https://www.youtube.com/watch?v=scHiTest999"
+            with (
+                patch.object(stream_clip, "probe_youtube_metadata", return_value={"id": "scHiTest999", "title": "GTA 6 Crazy Police Chase!", "duration": 3.0, "heatmap": []}),
+                patch.object(stream_clip, "download_youtube_audio_resilient", return_value=sample_media),
+                patch.object(stream_clip, "download_youtube_video_slice_resilient", side_effect=_fake_slice),
+                patch.object(fast_ingest, "run_ytdlp_resilient", side_effect=_fake_ytdlp),
+                patch.object(hc, "transliterate_token_to_hinglish", side_effect=_counting_translit),
+                patch("workflow.remotion_bridge.transliterate_token_to_hinglish", side_effect=_counting_translit),
+            ):
+                sc_res = stream_clip.run_stream_clip(
+                    url_or_path=yt_url,
+                    output_dir=os.path.join(iso, "output", "shorts"),
+                    start=0.0,
+                    end=3.0,
+                    prepare_only=True,
+                    no_ai=True,
+                    no_sfx=True,
+                    output_name="sc_hi_route",
+                    repo_root=iso,
+                )
+            self.assertEqual(sc_res["manifest"]["captionRoute"], "hinglish")
+            # Each raw Devanagari token in the 6-word slice is transliterated exactly once (not 2x or 3x)
+            self.assertEqual(len(translit_calls), 6)
+            self.assertEqual([w["text"] for w in sc_res["manifest"]["words"]], ["BHAI", "POLICE", "AA", "GAYI", "JALDI", "BHAGO"])
+
+    def test_24_hinglish_transliteration_loanwords_nfkd_and_repeats(self):
+        from workflow.core.hinglish_captions import (
+            _DEVANAGARI_LOANWORD_MAP,
+            ENGLISH_LOANWORDS,
+            collapse_repeats,
+            sanitize_caption_text,
+            transliterate_token_to_hinglish,
+        )
+        from workflow.remotion_bridge import build_clip_manifest
+
+        # Conjunct ligature ज्ञ -> gy, never jn; क्ष -> ksh
+        self.assertEqual(transliterate_token_to_hinglish("ज्ञान"), "gyaan")
+        self.assertEqual(transliterate_token_to_hinglish("विज्ञान"), "vigyaan")
+        self.assertEqual(transliterate_token_to_hinglish("रक्षा"), "raksha")
+
+        # Trailing -ee bug fixed (no '...ei') + chch -> cch casual folding
+        de_out = transliterate_token_to_hinglish("देए")
+        self.assertFalse(de_out.endswith("ei"))
+        self.assertTrue(de_out.endswith("i"))
+        self.assertEqual(transliterate_token_to_hinglish("बच्चा"), "baccha")
+
+        # Normalized loanword variants (nukta / chandra ऑ/ॉ) all resolve cleanly
+        self.assertEqual(transliterate_token_to_hinglish("फ़ोन"), "phone")
+        self.assertEqual(transliterate_token_to_hinglish("फोन"), "phone")
+        self.assertEqual(transliterate_token_to_hinglish("फॉन"), "phone")
+        self.assertEqual(transliterate_token_to_hinglish("हेडशॉट"), "headshot")
+        self.assertEqual(transliterate_token_to_hinglish("हेलीकॉप्टर"), "helicopter")
+        self.assertEqual(transliterate_token_to_hinglish("रिस्पॉन"), "respawn")
+        self.assertGreaterEqual(len(set(_DEVANAGARI_LOANWORD_MAP.values())), 250)
+        self.assertTrue(set(_DEVANAGARI_LOANWORD_MAP.values()).issubset(ENGLISH_LOANWORDS))
+
+        # NFKD diacritic folding preserves Devanagari while cleaning accented Latin
+        self.assertEqual(sanitize_caption_text("Pokémon café"), "Pokemon cafe")
+        self.assertEqual(sanitize_caption_text("Pokémon भाई पुलिस ज़िंदगी"), "Pokemon भाई पुलिस ज़िंदगी")
+
+        # collapse_repeats caps 6 identical words to 3 while preserving 2-3 repeats
+        six = [{"word": "chal", "start": i * 0.2, "end": (i + 1) * 0.2} for i in range(6)]
+        self.assertEqual(len(collapse_repeats(six, limit=3)), 3)
+        three = [{"word": "bhaag", "start": i * 0.25, "end": (i + 1) * 0.25} for i in range(3)]
+        self.assertEqual(len(collapse_repeats(three, limit=3)), 3)
+
+        # remotion_bridge preserves rapid Hindi doubles while collapsing <=0.08s duplicate timestamps
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            src_mp4 = os.path.join(iso, "double_test.mp4")
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    src_mp4,
+                ],
+                check=True,
+            )
+            m_path = os.path.join(iso, "output", "shorts", "doubles.manifest.json")
+            manifest = build_clip_manifest(
+                source_clip_path=src_mp4,
+                raw_words=[
+                    {"word": "bhaag", "start": 0.10, "end": 0.35},
+                    {"word": "bhaag", "start": 0.38, "end": 0.65},  # 0.03s gap, real 0.27s duration -> KEEP
+                    {"word": "ruk", "start": 0.80, "end": 1.00},
+                    {"word": "ruk", "start": 0.82, "end": 1.02},    # overlapping near-identical timestamp -> COLLAPSE
+                ],
+                output_manifest_path=m_path,
+                layout_preset="full_game",
+                region="in",
+                caption_route="hinglish",
+                status="draft",
+                skip_panes=True,
+                repo_root=iso,
+            )
+            self.assertEqual([w["text"] for w in manifest["words"]], ["BHAAG", "BHAAG", "RUK"])
+
+    def test_25_hinglish_chunked_ai_repair_and_whisper_defaults(self):
+        import types as _types
+        import numpy as np
+        import workflow.core.fast_ingest as fast_ingest
+        import workflow.core.hinglish_captions as hc
+
+        # 1. ai_repair_clip_captions passes temperature=0.0, processes >220 words across chunks,
+        #    allows 'boss' -> 'maut', and still blocks 'gaadi' -> 'vehicle'
+        long_words = [{"word": "bhai", "start": i * 0.2, "end": (i + 1) * 0.2} for i in range(250)]
+        long_words[5]["word"] = "gaadi"
+        long_words[10]["word"] = "boss"
+        long_words[245]["word"] = "pulisa_tail"
+
+        seen_temps = []
+        chunk_sizes = []
+
+        def _fake_complete_json(prompt, system_prompt=None, task="fast_json", temperature=0.7):
+            seen_temps.append(temperature)
+            lines = [ln for ln in prompt.splitlines() if ":" in ln and ln.split(":", 1)[0].strip().isdigit()]
+            chunk_sizes.append(len(lines))
+            fixes = {}
+            for ln in lines:
+                idx_s, tok = ln.split(":", 1)
+                tok = tok.strip()
+                if tok == "gaadi":
+                    fixes[idx_s.strip()] = "vehicle"  # semantic rewrite -> must be blocked
+                elif tok == "boss":
+                    fixes[idx_s.strip()] = "maut"     # genuine ASR mishearing -> must be allowed
+                elif tok == "pulisa_tail":
+                    fixes[idx_s.strip()] = "police"   # tail beyond 220 words -> must be repaired!
+            return {"fixes": fixes}
+
+        with patch("workflow.core.llm_router.complete_json", side_effect=_fake_complete_json):
+            repaired = hc.ai_repair_clip_captions(long_words, no_ai=False, route="hinglish")
+
+        self.assertEqual(len(repaired), 250)
+        self.assertTrue(all(t == 0.0 for t in seen_temps))
+        self.assertGreater(len(chunk_sizes), 1)
+        self.assertTrue(all(60 <= sz <= 80 for sz in chunk_sizes[:-1]))
+        self.assertEqual(repaired[5]["word"], "gaadi")
+        self.assertEqual(repaired[10]["word"], "maut")
+        self.assertEqual(repaired[245]["word"], "police")
+
+        # 2. npc_chaos passes use_ai_repair=(not no_ai) to process_hinglish_captions
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            src_mp4 = os.path.join(iso, "npc_ai.mp4")
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    src_mp4,
+                ],
+                check=True,
+            )
+            ai_flags = []
+
+            def _spy_process(words, **kw):
+                ai_flags.append(kw.get("use_ai_repair"))
+                return words
+
+            with (
+                patch.object(npc_chaos, "transcribe_with_cache", return_value=[{"word": "भाई", "start": 0.1, "end": 0.4}]),
+                patch.object(npc_chaos, "detect_audio_energy_windows", return_value=[{"start": 0.0, "end": 3.0, "score": 0.9}]),
+                patch.object(npc_chaos, "compute_audio_dsp_epochs", side_effect=RuntimeError("skip dsp")),
+                patch.object(npc_chaos, "process_hinglish_captions", side_effect=_spy_process),
+            ):
+                npc_chaos.run_npc_chaos(
+                    url_or_path=src_mp4,
+                    output_dir=os.path.join(iso, "output", "shorts"),
+                    prepare_only=True,
+                    no_sfx=True,
+                    no_ai=False,
+                    repo_root=iso,
+                    output_name="npc_ai_on",
+                )
+                npc_chaos.run_npc_chaos(
+                    url_or_path=src_mp4,
+                    output_dir=os.path.join(iso, "output", "shorts"),
+                    prepare_only=True,
+                    no_sfx=True,
+                    no_ai=True,
+                    repo_root=iso,
+                    output_name="npc_ai_off",
+                )
+            self.assertEqual(ai_flags, [True, False])
+
+        # 3. transcribe_with_cache defaults load_audio_pcm(speech_filter=False),
+        #    explicitly sets language='hi' on stock Hinglish route,
+        #    _instantiate_whisper_model defaults CUDA to int8_float16,
+        #    and select_safe_whisper_model does not downgrade large-v3 when online
+        pcm_kwargs_seen = []
+
+        def _spy_pcm(path, **kw):
+            pcm_kwargs_seen.append(kw)
+            return np.zeros(16000, dtype=np.float32)
+
+        class _FakeStockWhisper:
+            def __init__(self):
+                self.tx_calls = []
+
+            def transcribe(self, _pcm, **kw):
+                self.tx_calls.append(kw)
+                seg = _types.SimpleNamespace(words=[_types.SimpleNamespace(word="भाई", start=0.1, end=0.4)])
+                return [seg], _types.SimpleNamespace(language="hi")
+
+        fake_stock = _FakeStockWhisper()
+        with tempfile.TemporaryDirectory() as td:
+            fake_wav = os.path.join(td, "sample.wav")
+            open(fake_wav, "wb").close()
+            with (
+                patch.dict(os.environ, {"CLIPHAVOC_HINGLISH_MODEL": ""}, clear=False),
+                patch.object(hc, "_resolve_hinglish_model_override", return_value=""),
+                patch.object(hc, "detect_spoken_route", return_value={"route": "hinglish", "detected_language": "en", "confidence": 0.6, "en_prob": 0.6, "indic_prob": 0.25, "explicit": False}),
+                patch.object(hc, "_resolve_whisper_model_source", return_value=("large-v3", "large-v3", None, True)),
+                patch.object(hc, "_instantiate_whisper_model", return_value=fake_stock),
+                patch.object(hc, "_release_whisper_model"),
+                patch("workflow.media_utils.load_audio_pcm", side_effect=_spy_pcm),
+            ):
+                hc.transcribe_with_cache(fake_wav, video_id="vid_sf", preferred_model="large-v3", tmp_root=td, language="auto")
+
+            self.assertEqual(len(pcm_kwargs_seen), 1)
+            self.assertIs(pcm_kwargs_seen[0].get("speech_filter"), False)
+            self.assertEqual(fake_stock.tx_calls[0].get("language"), "hi")
+
+        init_calls = []
+
+        class _FakeWhisperCtor:
+            def __init__(self, src, **kw):
+                init_calls.append((src, kw))
+
+        with (
+            patch.object(hc, "_is_cuda_whisper_ready", return_value=True),
+            patch.dict(sys.modules, {"faster_whisper": _types.SimpleNamespace(WhisperModel=_FakeWhisperCtor)}),
+        ):
+            hc._instantiate_whisper_model("large-v3", None, True)
+        self.assertEqual(init_calls[0][1]["device"], "cuda")
+        self.assertEqual(init_calls[0][1]["compute_type"], "int8_float16")
+
+        fake_smi = types.SimpleNamespace(returncode=0, stdout="5200\n")
+        with (
+            patch.dict(os.environ, {"CLIPHAVOC_OFFLINE": "0"}, clear=False),
+            patch.object(fast_ingest.subprocess, "run", return_value=fake_smi),
+            patch.object(hc, "resolve_cached_whisper_model", side_effect=AssertionError("must not downgrade online")),
+        ):
+            self.assertEqual(fast_ingest.select_safe_whisper_model(), "large-v3")
+
+        with (
+            patch.dict(os.environ, {"CLIPHAVOC_OFFLINE": "1"}, clear=False),
+            patch.object(fast_ingest.subprocess, "run", return_value=fake_smi),
+            patch.object(hc, "resolve_cached_whisper_model", return_value=("small", "/tmp/small")) as m_off,
+        ):
+            self.assertEqual(fast_ingest.select_safe_whisper_model(), "small")
+            m_off.assert_called_once_with("large-v3")
+
 
 if __name__ == "__main__":
     unittest.main()

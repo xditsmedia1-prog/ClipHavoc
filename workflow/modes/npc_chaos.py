@@ -172,7 +172,7 @@ def run_npc_chaos(
         words = process_hinglish_captions(
             words,
             glossary_dict=glossary_dict,
-            use_ai_repair=False,
+            use_ai_repair=(not bool(kwargs.get("no_ai", False))),
             route=caption_route,
             skip_translit=direct_hinglish,
         )

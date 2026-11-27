@@ -360,9 +360,16 @@ def _resolve_model_target(model_spec: str) -> Tuple[str, bool]:
     return model_spec, False
 
 
-def _select_compute_type(model_target: str, device: str, is_stock_whisper: bool) -> str:
+def _select_compute_type(
+    model_target: str,
+    device: str,
+    is_stock_whisper: bool,
+    compute_type_override: Optional[str] = None,
+) -> str:
     if device != "cuda":
         return "int8"
+    if compute_type_override:
+        return compute_type_override
     if not is_stock_whisper:
         return "default"
     return "float16"
@@ -381,12 +388,18 @@ def _run_faster_whisper_track(
     postprocess: str = "passthrough",
     use_ai_repair: bool = False,
     vad_filter: bool = True,
+    compute_type_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     from faster_whisper import WhisperModel
 
     resolved_target, local_only = _resolve_model_target(model_spec)
     is_stock = model_spec in STOCK_WHISPER_SIZES
-    compute_type = _select_compute_type(resolved_target, device, is_stock_whisper=is_stock)
+    compute_type = _select_compute_type(
+        resolved_target,
+        device,
+        is_stock_whisper=is_stock,
+        compute_type_override=compute_type_override,
+    )
     glossary = load_permanent_glossary()
 
     with _VramMonitor() as vm:
@@ -479,6 +492,136 @@ def _run_faster_whisper_track(
         "delta_vram_mb": round(vm.delta_mb, 1) if vm.delta_mb is not None else None,
         "raw_text": raw_text,
         "text": final_text,
+        "words": final_words,
+        **metrics,
+    }
+
+
+def _run_tara_track(
+    model_spec: str,
+    audio_pcm: np.ndarray,
+    audio_dur: float,
+    silent_gaps: List[Tuple[float, float]],
+    active_speech_sec: float,
+    device: str,
+    baseline_words: Optional[List[Dict[str, Any]]] = None,
+    use_ai_repair: bool = False,
+) -> Dict[str, Any]:
+    """
+    Benchmark Trelis/tara (Apache-2.0) either from a local converted CTranslate2
+    directory or via Hugging Face Transformers ASR pipeline.
+    """
+    if os.path.isdir(model_spec) and os.path.isfile(os.path.join(model_spec, "model.bin")):
+        return _run_faster_whisper_track(
+            label="Trelis Tara (Apache-2.0, CT2)",
+            model_spec=model_spec,
+            audio_pcm=audio_pcm,
+            audio_dur=audio_dur,
+            silent_gaps=silent_gaps,
+            active_speech_sec=active_speech_sec,
+            device=device,
+            language="hi",
+            baseline_words=baseline_words,
+            postprocess="baseline",
+            use_ai_repair=use_ai_repair,
+            vad_filter=True,
+            compute_type_override="int8_float16" if device == "cuda" else "int8",
+        )
+
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
+
+    glossary = load_permanent_glossary()
+    torch_dtype = torch.float16 if device == "cuda" and torch.cuda.is_available() else torch.float32
+    dev_arg: Any = 0 if (device == "cuda" and torch.cuda.is_available()) else -1
+
+    with _VramMonitor() as vm:
+        t_load0 = time.perf_counter()
+        processor = AutoProcessor.from_pretrained(model_spec)
+        model = AutoModelForSpeechSeq2Seq.from_pretrained(
+            model_spec,
+            torch_dtype=torch_dtype,
+            low_cpu_mem_usage=True,
+        )
+        if dev_arg == 0:
+            model = model.to("cuda")
+        asr_pipe = pipeline(
+            "automatic-speech-recognition",
+            model=model,
+            tokenizer=processor.tokenizer,
+            feature_extractor=processor.feature_extractor,
+            torch_dtype=torch_dtype,
+            device=dev_arg,
+        )
+        load_elapsed = time.perf_counter() - t_load0
+
+        t0 = time.perf_counter()
+        try:
+            try:
+                out = asr_pipe(
+                    {"array": audio_pcm, "sampling_rate": 16000},
+                    return_timestamps="word",
+                    generate_kwargs={"language": "hi", "task": "transcribe"},
+                )
+            except Exception:
+                out = asr_pipe(
+                    {"array": audio_pcm, "sampling_rate": 16000},
+                    return_timestamps=True,
+                    generate_kwargs={"language": "hi", "task": "transcribe"},
+                )
+
+            raw_words: List[Dict[str, Any]] = []
+            chunks = out.get("chunks") or []
+            for ch in chunks:
+                txt = str(ch.get("text") or "").strip()
+                ts = ch.get("timestamp") or (0.0, audio_dur)
+                s_val = float(ts[0] if ts and ts[0] is not None else 0.0)
+                e_val = float(ts[1] if ts and len(ts) > 1 and ts[1] is not None else min(audio_dur, s_val + 0.35))
+                sub_tokens = txt.split()
+                if not sub_tokens:
+                    continue
+                if len(sub_tokens) == 1:
+                    raw_words.append({"word": sub_tokens[0], "start": round(s_val, 3), "end": round(max(s_val + 0.05, e_val), 3)})
+                else:
+                    step = max(0.08, (e_val - s_val) / len(sub_tokens))
+                    for idx, st in enumerate(sub_tokens):
+                        ws = s_val + idx * step
+                        we = min(e_val, ws + step) if e_val > ws else ws + step
+                        raw_words.append({"word": st, "start": round(ws, 3), "end": round(max(ws + 0.05, we), 3)})
+
+            if not raw_words and out.get("text"):
+                toks = str(out["text"]).strip().split()
+                step = audio_dur / max(1, len(toks))
+                for idx, st in enumerate(toks):
+                    ws = idx * step
+                    raw_words.append({"word": st, "start": round(ws, 3), "end": round(ws + step, 3)})
+
+            final_words = process_hinglish_captions(
+                raw_words,
+                glossary_dict=glossary,
+                use_ai_repair=use_ai_repair,
+                route="hinglish",
+            )
+            elapsed = time.perf_counter() - t0
+        finally:
+            del asr_pipe, model
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    metrics = _compute_metrics(final_words, audio_dur, silent_gaps, active_speech_sec, baseline_words=baseline_words)
+    return {
+        "track": "Trelis Tara (Apache-2.0)",
+        "model": model_spec,
+        "language": "hi",
+        "detected_lang": "hi (tara)",
+        "compute_type": str(torch_dtype).replace("torch.", ""),
+        "load_sec": round(load_elapsed, 2),
+        "runtime_sec": round(elapsed, 2),
+        "peak_vram_mb": round(vm.peak_mb, 1) if vm.peak_mb is not None else None,
+        "delta_vram_mb": round(vm.delta_mb, 1) if vm.delta_mb is not None else None,
+        "raw_text": " ".join(str(w.get("word") or "") for w in raw_words).strip(),
+        "text": " ".join(str(w.get("word") or "") for w in final_words).strip(),
         "words": final_words,
         **metrics,
     }
@@ -746,7 +889,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=DEFAULT_ORISERVE_MODEL,
         help=f"Oriserve CTranslate2 Hugging Face repo or local dir (default: {DEFAULT_ORISERVE_MODEL})",
     )
+    parser.add_argument("--large-model", default="large-v3", help="Stock large Whisper size for int8_float16 track (default: large-v3)")
+    parser.add_argument("--skip-large-v3", action="store_true", help="Skip the large-v3 (int8_float16, lang=hi, speech_filter=False) track")
     parser.add_argument("--skip-oriserve", action="store_true", help="Skip downloading/running the Oriserve CTranslate2 model")
+    parser.add_argument("--include-tara", action="store_true", help="Also benchmark Trelis/tara (Apache-2.0) when requested")
+    parser.add_argument("--tara-model", default="Trelis/tara", help="Trelis/tara Hugging Face repo or local converted CT2 dir (default: Trelis/tara)")
     parser.add_argument("--include-gemini", action="store_true", help="Also benchmark gemini-3.5-transcribe (requires GEMINI_API_KEY)")
     parser.add_argument("--with-ai-repair", action="store_true", help="Enable Stage (d) LLM spelling repair in Baseline track")
     parser.add_argument("--max-sec", type=float, default=60.0, help="Max duration in seconds to benchmark per clip (default: 60)")
@@ -810,12 +957,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         rows.append(base_res)
         baseline_words = base_res.get("words") or []
 
-        # 2. Oriserve Direct Hinglish (language="hi" AND language="en")
+        # 2. large-v3 (int8_float16, lang=hi, speech_filter=False)
+        if not args.skip_large_v3:
+            try:
+                large_res = _run_faster_whisper_track(
+                    label="large-v3 (int8_float16, lang=hi, speech_filter=False)",
+                    model_spec=args.large_model,
+                    audio_pcm=pcm,
+                    audio_dur=actual_dur,
+                    silent_gaps=silent_gaps,
+                    active_speech_sec=active_speech_sec,
+                    device=device,
+                    language="hi",
+                    baseline_words=baseline_words,
+                    postprocess="baseline",
+                    use_ai_repair=args.with_ai_repair,
+                    vad_filter=True,
+                    compute_type_override="int8_float16" if device == "cuda" else "int8",
+                )
+            except Exception as exc:
+                large_res = {
+                    "track": "large-v3 (int8_float16, lang=hi, speech_filter=False)",
+                    "model": args.large_model,
+                    "language": "hi",
+                    "compute_type": "err",
+                    "runtime_sec": 0.0,
+                    "peak_vram_mb": None,
+                    "delta_vram_mb": None,
+                    "hallucination_count": "-",
+                    "valid_ts_pct": "-",
+                    "speech_cov_pct": "-",
+                    "drift": "-",
+                    "text": f"[ERROR] {exc}",
+                    "words": [],
+                }
+            rows.append(large_res)
+
+        # 3. Oriserve Direct Hinglish / Fast Draft (language="hi" AND language="en")
         if not args.skip_oriserve and args.oriserve_model:
             for lang in ("hi", "en"):
                 try:
                     ori_res = _run_faster_whisper_track(
-                        label=f"Oriserve CT2 (lang={lang})",
+                        label=f"Oriserve CT2 Fast Draft (lang={lang})",
                         model_spec=args.oriserve_model,
                         audio_pcm=pcm,
                         audio_dur=actual_dur,
@@ -829,7 +1012,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 except Exception as exc:
                     ori_res = {
-                        "track": f"Oriserve CT2 (lang={lang})",
+                        "track": f"Oriserve CT2 Fast Draft (lang={lang})",
                         "model": args.oriserve_model,
                         "language": lang,
                         "compute_type": "err",
@@ -845,7 +1028,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                     }
                 rows.append(ori_res)
 
-        # 3. Optional Gemini 3.5 Transcribe
+        # 4. Optional Trelis/tara (Apache-2.0)
+        if args.include_tara:
+            try:
+                tara_res = _run_tara_track(
+                    model_spec=args.tara_model,
+                    audio_pcm=pcm,
+                    audio_dur=actual_dur,
+                    silent_gaps=silent_gaps,
+                    active_speech_sec=active_speech_sec,
+                    device=device,
+                    baseline_words=baseline_words,
+                    use_ai_repair=args.with_ai_repair,
+                )
+            except Exception as exc:
+                tara_res = {
+                    "track": "Trelis Tara (Apache-2.0)",
+                    "model": args.tara_model,
+                    "language": "hi",
+                    "compute_type": "err",
+                    "runtime_sec": 0.0,
+                    "peak_vram_mb": None,
+                    "delta_vram_mb": None,
+                    "hallucination_count": "-",
+                    "valid_ts_pct": "-",
+                    "speech_cov_pct": "-",
+                    "drift": "-",
+                    "text": f"[ERROR] {exc}",
+                    "words": [],
+                }
+            rows.append(tara_res)
+
+        # 5. Optional Gemini 3.5 Transcribe
         if args.include_gemini:
             api_key = os.getenv("GEMINI_API_KEY", "").strip()
             if not api_key:

@@ -27,6 +27,7 @@ if _REPO_ROOT not in sys.path:
 
 from workflow.core.facecam_detect import detect_facecam
 from workflow.core.hinglish_captions import (
+    has_devanagari,
     sanitize_caption_text,
     transliterate_token_to_hinglish,
 )
@@ -706,6 +707,7 @@ def build_clip_manifest(
     # 5. Process Words & Smart Impacts
     # Screen shake and zoom jitter completely deleted per user instruction
     impacts = []
+    eff_route_word = str(caption_route or ("hinglish" if region == "in" else "english")).strip().lower()
 
     # Pre-sanitize word timings & mishearings
     cleaned_raw_words = []
@@ -767,10 +769,10 @@ def build_clip_manifest(
         if w_end <= w_start:
             w_end = round(w_start + 0.25, 3)
 
-        # Stage (a)-(b) Hinglish transliteration + Stage (e) hard sanitization
-        w_text = sanitize_caption_text(w_text)
-        if region == "in":
-            w_text = sanitize_caption_text(transliterate_token_to_hinglish(w_text))
+        # Stage (a)-(b) Hinglish transliteration only when stray Devanagari remains + Stage (e) sanitizer
+        if eff_route_word == "hinglish" and has_devanagari(w_text):
+            w_text = transliterate_token_to_hinglish(w_text)
+        w_text = sanitize_caption_text(w_text, route=eff_route_word)
 
         if not w_text:
             continue
@@ -837,12 +839,21 @@ def build_clip_manifest(
         prev = collapsed_formatted[-1]
         prev_txt = (prev.get("text") or "").strip().upper()
         prev_clean = re.sub(r'[^\w\s]', '', prev_txt)
+        prev_start = float(prev.get("start", 0.0))
         prev_end = float(prev.get("end", 0.0))
+        prev_dur = prev_end - prev_start
+        cur_dur = w_end - w_start
         gap = w_start - prev_end
 
-        # Collapse identical duplicate word within 0.4s
-        if w_clean == prev_clean and gap <= 0.4:
-            print(f"[bridge:sanitize] Collapsed consecutive duplicate '{txt}' into previous '{prev_txt}' ({gap:.2f}s gap)")
+        # Collapse identical duplicate tokens only when they are near-zero-duration
+        # duplicate timestamps (<= 0.08s overlap/gap or near-identical start times),
+        # preserving rapid intentional Hindi doubles like "bhaag bhaag" or "ruk ruk".
+        is_near_zero_dup = (
+            gap <= 0.08
+            and (min(prev_dur, cur_dur) <= 0.08 or abs(w_start - prev_start) <= 0.08)
+        )
+        if w_clean == prev_clean and is_near_zero_dup:
+            print(f"[bridge:sanitize] Collapsed near-zero duplicate '{txt}' into previous '{prev_txt}' ({gap:.2f}s gap)")
             prev["end"] = max(prev_end, w_end)
             continue
 

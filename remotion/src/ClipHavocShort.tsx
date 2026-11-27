@@ -615,6 +615,11 @@ const MainClipContent: React.FC<ClipHavocShortProps> = ({
                 ) : null}
               </div>
 
+              {/* Optional TTS Narration track for comparison_split */}
+              {comparison?.audioSource === 'tts' && comparison?.ttsAudio ? (
+                <Audio src={staticFile(comparison.ttsAudio)} volume={1.0} />
+              ) : null}
+
               {/* Seam Dark Gradient & Divider Bar */}
               <div
                 style={{

@@ -17,7 +17,9 @@ if _REPO_ROOT not in sys.path:
 
 from workflow.media_utils import FFMPEG_BIN
 
-def generate_sfx(output_dir: str = r"c:\gta clip\assets\sfx") -> None:
+def generate_sfx(output_dir: str = "") -> None:
+    if not output_dir:
+        output_dir = os.path.join(_REPO_ROOT, "assets", "sfx")
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(os.path.join(output_dir, "impacts"), exist_ok=True)
     os.makedirs(os.path.join(output_dir, "whooshes"), exist_ok=True)

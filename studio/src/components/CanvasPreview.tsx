@@ -351,6 +351,21 @@ export const CanvasPreview: React.FC<CanvasPreviewProps> = ({
         ctx.textAlign = 'center';
         ctx.fillText('16:9 CENTERED ON BLUR BED', CANVAS_W / 2, 960);
       }
+    } else if (normLayout === 'full_cam') {
+      if (frameImg) {
+        drawCoverImage(ctx, frameImg, fcBox, 0, 0, CANVAS_W, CANVAS_H);
+      } else {
+        const gCam = ctx.createLinearGradient(0, 0, 0, CANVAS_H);
+        gCam.addColorStop(0, '#1C1D2E');
+        gCam.addColorStop(0.5, '#27243E');
+        gCam.addColorStop(1, '#12131C');
+        ctx.fillStyle = gCam;
+        ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+        ctx.fillStyle = 'rgba(255,255,255,0.34)';
+        ctx.font = '700 34px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('FULLSCREEN FACECAM (9:16)', CANVAS_W / 2, 820);
+      }
     } else {
       // full_game
       if (frameImg) {

@@ -1,23 +1,23 @@
 ---
 name: viral-short-creation
 description: >-
-  Standardized end-to-end local Python + FFmpeg pipeline for converting long-form gaming broadcasts
-  and live streams into high-converting 9:16 vertical shorts (1080x1920) with creator roster VOD discovery,
-  live chat burst scoring, anti-blur layouts, kinetic ASS subtitles with Hinglish & smart asterisk masking,
-  and Zernio multi-day batch scheduling.
+  Standardized end-to-end local Python + FFmpeg + Remotion pipeline for converting long-form gaming
+  broadcasts and live streams into high-converting 9:16 vertical shorts (1080x1920 @ 60fps) with
+  Studio canvas editing, auto English/Hinglish routing, creator roster VOD discovery, EBU R128 audio
+  mastering, and built-in multi-platform Publish Portal scheduling.
 ---
 
-# GTA 6 Viral Short Creation & Scheduling Pipeline (Local Engine)
+# ClipHavoc Viral Short Creation & Studio Workflow (Local Engine)
 
-Standardized, 100% local workflow using Python, FFmpeg/NVENC, yt-dlp, faster-whisper, and Zernio API. **No Remotion, no Node.js, and no cloud rendering.**
+Standardized, 100% local workflow using Python (`workflow/run_mode.py`), FastAPI Studio (`workflow/studio_server.py` + `studio/` Canvas 2D editor), FFmpeg/NVENC (`workflow/audio_master.py`), Remotion 4 (`remotion/`, `--gl=swangle`), `yt-dlp`, `faster-whisper`, and `workflow/core/publisher.py` (with optional Zernio webhook/batch helpers in `workflow/zernio_publish.py`).
 
-All API credentials (`YOUTUBE_API_KEY`, `ZERNIO_API_KEY`, `ZERNIO_YT_ACCOUNT_ID`, `ZERNIO_IG_ACCOUNT_ID`) are read exclusively from [c:\gta clip\.env](file:///c:/gta%20clip/.env).
+All API credentials (`GEMINI_API_KEY`, `YOUTUBE_API_KEY`, `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`, `IG_ACCESS_TOKEN`, `IG_USER_ID`, `ZERNIO_API_KEY`, etc.) are stored strictly in the repository-root `.env` file (`<repo-root>/.env`) and OAuth tokens in `output/tmp/tokens/`.
 
 ```
 +----------------------------------------------------------------------------------------------------+
-| 1. Stream & VOD Discovery (find_streams.py: live / vods) -> 2. Moment Detection (Heatmap + Audio)  |
-| 3. Pre-Flight Style & Roster Selection -> 4. Anti-Blur FFmpeg Render (NVENC + ASS + Clean Dialogue)|
-| 5. Automated QC Gate (verify_render.py) -> 6. Approval Gate -> 7. Zernio Multi-Day Batch Scheduler|
+| 1. Live Radar / VOD Discovery (live_radar.py / find_streams.py) -> 2. Draft Generation (run_mode)  |
+| 3. Studio 60fps Canvas Edit (trim/crop/captions) -> 4. Remotion 4 Render + -14 LUFS Master         |
+| 5. Automated QC Gate (verify_render.py) -> 6. Approval Gate -> 7. Publish Portal / Cleanup         |
 +----------------------------------------------------------------------------------------------------+
 ```
 
@@ -27,16 +27,15 @@ All API credentials (`YOUTUBE_API_KEY`, `ZERNIO_API_KEY`, `ZERNIO_YT_ACCOUNT_ID`
 
 | Parameter | Required Standard | Enforcement Tool |
 | :--- | :--- | :--- |
-| **Resolution** | `1080 × 1920` (9:16 vertical) | FFmpeg `-vf` scale, pad & stack |
-| **Encoder** | `h264_nvenc` (fallback to `libx264`) | `workflow/viral_short_pipeline.py` |
-| **Duration** | `20.0s – 45.0s` (self-contained viral arc) | `workflow/moment_detector.py` |
-| **Master Audio** | `-14.0 LUFS` (±1.0), True Peak `-1.0 dBTP` | Clean dialogue pass + FFmpeg `loudnorm` |
-| **Audio Format** | Single stereo track, `48000 Hz AAC` | Pure FFmpeg audio graph (no dupes) |
-| **A/V Sync** | Lip-sync offset `< 15.0 ms` | `workflow/verify_render.py` |
-| **Dialogue Handling**| Raw rage/abuse dialogue 100% uncut (zero audio beeping/muting) | Raw dialogue pass |
-| **Profanity Masking**| Light asterisk formatting in ASS subtitles (`fu*k`, `sh*t`, `bh*nchod`, `ch*tiya`, `g*nd`) | `workflow/media_utils.py` |
-| **Indian Creator Captions**| Romanized uppercase **Hinglish** (Latin alphabet, zero Devanagari script) | `devanagari_to_hinglish` |
-| **Hook Box Modes**| `--hook-mode auto | off | force` (English hook box on intl, omitted on Indian by default) | `workflow/viral_short_pipeline.py` |
+| **Resolution & FPS** | `1080 × 1920` (9:16 vertical) @ `60 fps` (QC gate `>= 24 fps`) | `remotion/` + `workflow/verify_render.py` |
+| **Encoder** | `h264_nvenc` (automatic fallback to `libx264`) | `workflow/media_guard.py` / `workflow/audio_master.py` |
+| **Duration** | `20.0s – 45.0s` (or multi-beat guides/splits) | `workflow/run_mode.py` |
+| **Master Audio** | `-14.0 LUFS` (±1.0), True Peak `<= -2.0 dBTP` | `workflow/audio_master.py` (`alimiter` post-gain) |
+| **Audio Format** | Single stereo track, `48000 Hz AAC` | `workflow/audio_master.py` |
+| **A/V Sync** | Stream start offset `< 15.0 ms` | `workflow/verify_render.py` |
+| **Profanity Masking** | Light asterisk formatting in captions (`fu*k`, `sh*t`, etc.) | `workflow/media_utils.py` / `hinglish_captions.py` |
+| **Auto EN / Hinglish**| `--spoken-language auto` (English vs. 5-layer Hinglish / Oriserve CT2) + `.srt` | `workflow/core/hinglish_captions.py` |
+| **Canonical Entry** | `workflow/run_mode.py` (`stream_clip`, `npc_chaos`, `faceless_guide`, `comparison_split`) | `workflow/run_mode.py` |
 
 ---
 
@@ -74,9 +73,24 @@ Supports Indian and International creator profiles with regional metadata, spoke
 
 ---
 
-## 4. Standard Execution Workflow
+## 4. Canonical & Legacy Workflows
 
-### Step 1: Creator VOD / Stream Discovery
+### Canonical Production Dispatcher (`workflow/run_mode.py`)
+```bash
+# Draft-first stream clip (CPU/GPU auto-detected, spoken language auto EN/Hinglish):
+python workflow/run_mode.py --mode stream_clip -i "<url_or_path>" --prepare-only --count 3
+
+# Full Remotion 4 render + -14.0 LUFS mastering + QC review sheet:
+python workflow/run_mode.py --mode stream_clip -i "output/candidates/source.mp4" --preset split_50_50 --render --review-sheet
+```
+
+### Browser Studio Server (`workflow/studio_server.py`)
+Starts FastAPI (`http://127.0.0.1:8787`) serving the React Canvas 2D editor, Live Radar, GPU-serialized Job Queue, and Multi-Platform Publish Portal:
+```bash
+python workflow/studio_server.py
+```
+
+### Legacy Standalone FFmpeg CLI & Discovery Helpers
 Query completed streams and recent VODs uploaded in the last 48–72 hours across the creator roster:
 ```bash
 # Discover recent VODs across all creators:
@@ -87,16 +101,10 @@ python -m workflow.find_streams --mode vods --creator CarryisLive
 ```
 Outputs candidate metadata (video ID, game classification, upload date, heatmap spikes) to `output/candidates/vods.json`.
 
-### Step 2: Heatmap-First Slicing & Moment Detection
-Download only the `[-25s, +25s]` window around YouTube's "Most Replayed" `heatmap` peak:
+#### Legacy Anti-Blur FFmpeg CLI (`workflow/viral_short_pipeline.py`)
+Note: `workflow/viral_short_pipeline.py` uses `--hook-mode auto|off|force`; `workflow/run_mode.py` is the canonical Remotion + Studio entrypoint.
 ```bash
-python -m yt_dlp --cookies cookies.txt --download-sections "*<start>-<end>" -f "bv*[height<=1080]+ba/b" -o "output/candidates/candidate.mp4" "<url>"
-```
-
-### Step 3: Anti-Blur Hardware Render
-Render with hardware acceleration (`h264_nvenc` with `libx264` fallback):
-```bash
-# Indian Creator Render (Romanized Hinglish, Asterisk Masking, No Hook Box):
+# Legacy FFmpeg Indian Creator Render:
 python -m workflow.viral_short_pipeline \
   --input "output/candidates/carry_candidate.mp4" \
   --output "output/shorts/carry_gta_short.mp4" \
@@ -105,26 +113,15 @@ python -m workflow.viral_short_pipeline \
   --spoken-language hi \
   --game "GTA 5" \
   --hook-mode off
-
-# International Creator Render (English 0:00 Captions, White POV Hook Card):
-python -m workflow.viral_short_pipeline \
-  --input "output/candidates/jynxzi_gta_candidate.mp4" \
-  --output "output/shorts/jynxzi_gta_short.mp4" \
-  --creator "Jynxzi" \
-  --region intl \
-  --spoken-language en \
-  --hook-text "pov: when he sounds a little too zesty" \
-  --game "GTA 5" \
-  --hook-mode auto
 ```
 
-### Step 4: Automated QC Verification Gate
+#### Automated QC Verification Gate
 ```bash
 python -m workflow.verify_render --input "output/shorts/short.mp4"
 ```
-Verifies 8 technical compliance checks and extracts QC filmstrip frames into `output/qc/`.
+Verifies technical compliance checks (dimensions, FPS `>= 24`, LUFS, A/V sync offset) and extracts QC frames into `output/qc/`.
 
-### Step 5: Multi-Day Batch Scheduling via Zernio
+#### Legacy Zernio Multi-Day Batch Scheduler (`workflow/zernio_publish.py`)
 ```bash
 # Multi-Day Batch Schedule Preview (Dry-Run):
 python -m workflow.zernio_publish --batch-dir "output/shorts" --per-day 1 --slots "21:30"

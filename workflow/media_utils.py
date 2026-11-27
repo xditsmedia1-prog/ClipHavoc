@@ -416,11 +416,12 @@ def probe_media(file_or_url: str) -> Dict[str, Any]:
 # 6. Profile, Style & Credit Loaders
 # ---------------------------------------------------------------------------
 
-def load_style(style_name_or_path: str, styles_dir: str = r"c:\gta clip\profiles\styles") -> Dict[str, Any]:
+def load_style(style_name_or_path: str, styles_dir: Optional[str] = None) -> Dict[str, Any]:
     """
     Load a visual style configuration from profiles/styles/ or direct path.
     Supported styles: 'viral_split_topcam', 'viral_box_hook'.
     """
+    styles_dir = styles_dir or os.path.join(_REPO_ROOT, "profiles", "styles")
     if os.path.isfile(style_name_or_path):
         with open(style_name_or_path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -439,11 +440,12 @@ def load_style(style_name_or_path: str, styles_dir: str = r"c:\gta clip\profiles
 
     raise FileNotFoundError(f"Style '{style_name_or_path}' not found in '{styles_dir}' and no fallback available.")
 
-def load_credit(credit_name_or_path: str = "none", credits_dir: str = r"c:\gta clip\profiles\credits") -> Dict[str, Any]:
+def load_credit(credit_name_or_path: str = "none", credits_dir: Optional[str] = None) -> Dict[str, Any]:
     """
     Load creator credit / campaign branding configuration from profiles/credits/ or direct path.
     Supported credits: 'none', 'kai_cenat', or custom file.
     """
+    credits_dir = credits_dir or os.path.join(_REPO_ROOT, "profiles", "credits")
     if not credit_name_or_path or credit_name_or_path.lower() in ("none", "clean"):
         candidate = os.path.join(credits_dir, "none.json")
         if os.path.isfile(candidate):
@@ -469,10 +471,11 @@ def load_credit(credit_name_or_path: str = "none", credits_dir: str = r"c:\gta c
 
     return {"credit_name": "none", "enabled": False}
 
-def load_profile(profile_name_or_path: str, profiles_dir: str = r"c:\gta clip\profiles") -> Dict[str, Any]:
+def load_profile(profile_name_or_path: str, profiles_dir: Optional[str] = None) -> Dict[str, Any]:
     """
     Backwards-compatible profile loader. Supports styles, credits, or legacy profiles.
     """
+    profiles_dir = profiles_dir or os.path.join(_REPO_ROOT, "profiles")
     # 1. Direct path check
     if os.path.isfile(profile_name_or_path):
         with open(profile_name_or_path, "r", encoding="utf-8") as f:
@@ -516,8 +519,8 @@ def is_youtube_url(url_or_string: str) -> bool:
 
 def download_youtube_audio(
     url: str,
-    output_dir: str = r"c:\gta clip\output\candidates",
-    cookies_path: str = r"c:\gta clip\cookies.txt",
+    output_dir: Optional[str] = None,
+    cookies_path: Optional[str] = None,
     target_filename: Optional[str] = None,
     force_fresh: bool = False,
     start_sec: Optional[float] = None,
@@ -529,6 +532,8 @@ def download_youtube_audio(
     and viral moment scoring. When start_sec and end_sec are provided, downloads only
     that slice using --download-sections, saving massive bandwidth on long streams.
     """
+    output_dir = output_dir or os.path.join(_REPO_ROOT, "output", "candidates")
+    cookies_path = cookies_path or os.path.join(_REPO_ROOT, "cookies.txt")
     os.makedirs(output_dir, exist_ok=True)
     video_id = extract_youtube_id(url) or "audio_stream"
 
@@ -602,7 +607,7 @@ def download_youtube_video_slice(
     start_sec: float,
     end_sec: float,
     output_path: str,
-    cookies_path: str = r"c:\gta clip\cookies.txt",
+    cookies_path: Optional[str] = None,
     temp_dir: Optional[str] = None
 ) -> str:
     """
@@ -610,6 +615,7 @@ def download_youtube_video_slice(
     using yt-dlp --download-sections "*<start>-<end>" --force-keyframes-at-cuts padded by +/- 2.5 seconds,
     then trim cleanly to exact timestamps with FFmpeg so cuts never freeze or drift.
     """
+    cookies_path = cookies_path or os.path.join(_REPO_ROOT, "cookies.txt")
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     if temp_dir is None:
         temp_dir = os.path.join(os.path.dirname(os.path.abspath(output_path)), "_temp_slices")
@@ -689,9 +695,9 @@ def download_youtube_video_slice(
 
 def capture_youtube_stream(
     url: str,
-    output_dir: str = r"c:\gta clip\output\candidates",
+    output_dir: Optional[str] = None,
     capture_seconds: int = 1800,
-    cookies_path: str = r"c:\gta clip\cookies.txt",
+    cookies_path: Optional[str] = None,
     force_fresh: bool = False
 ) -> Tuple[str, str]:
     """
@@ -704,6 +710,8 @@ def capture_youtube_stream(
     - Muxes 2-URL streams with FFmpeg (-i <video> -i <audio> -map 0:v:0 -map 1:a:0 -c copy).
     - Returns (captured_local_mp4_path, original_youtube_url).
     """
+    output_dir = output_dir or os.path.join(_REPO_ROOT, "output", "candidates")
+    cookies_path = cookies_path or os.path.join(_REPO_ROOT, "cookies.txt")
     os.makedirs(output_dir, exist_ok=True)
     video_id = extract_youtube_id(url) or "stream"
 

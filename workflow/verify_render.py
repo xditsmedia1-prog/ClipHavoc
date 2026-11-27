@@ -72,7 +72,7 @@ def extract_qc_frame(video_path: str, timestamp_sec: float, output_img_path: str
 
 def verify_and_inspect_render(
     video_path: str,
-    qc_dir: str = r"c:\gta clip\output\qc",
+    qc_dir: Optional[str] = None,
     hook_time: float = 1.2,
     sub_time: float = 3.5,
     peak_time: Optional[float] = None
@@ -81,6 +81,7 @@ def verify_and_inspect_render(
     if not os.path.isfile(video_path):
         raise FileNotFoundError(f"Video file not found: {video_path}")
 
+    qc_dir = qc_dir or os.path.join(_REPO_ROOT, "output", "qc")
     os.makedirs(qc_dir, exist_ok=True)
     base_name = os.path.splitext(os.path.basename(video_path))[0]
 
@@ -117,13 +118,14 @@ def verify_and_inspect_render(
     checks = {
         "Resolution (1080x1920)": (width == 1080 and height == 1920, f"{width}x{height}"),
         "Video Codec (H.264)": (v_codec in ["h264", "avc1"], f"{v_codec}"),
+        "FPS (>= 24 fps)": (fps is not None and fps >= 24.0, f"{fps:.2f} fps" if fps is not None else "N/A"),
         "Audio Codec (AAC)": (a_codec == "aac", f"{a_codec}"),
         "Audio Sample Rate (48kHz)": (sample_rate == 48000, f"{sample_rate} Hz"),
         "Audio Channels (Stereo)": (a_channels == 2, f"{a_channels} channels"),
-        "A/V Lip-Sync (Offset < 15ms)": (av_sync_offset < 15.0, f"{av_sync_offset:.2f} ms"),
+        "A/V Stream Start Offset (< 15ms)": (av_sync_offset < 15.0, f"{av_sync_offset:.2f} ms"),
         "Duration (> 2.0s)": (duration >= 2.0, f"{duration:.2f} s"),
         "Integrated Loudness (-14 ± 2 LUFS)": (
-            (lufs is not None and -16.5 <= lufs <= -12.5) if lufs is not None else True,
+            (lufs is not None and -16.5 <= lufs <= -12.5),
             f"{lufs:.1f} LUFS" if lufs is not None else "N/A"
         )
     }
@@ -218,7 +220,7 @@ def verify_and_inspect_render(
 def main():
     parser = argparse.ArgumentParser(description="QC & Visual Verification Gate for Rendered Vertical Shorts")
     parser.add_argument("--input", "-i", required=True, help="Path to rendered MP4 video")
-    parser.add_argument("--qc-dir", "-o", default=r"c:\gta clip\output\qc", help="Directory for QC inspection frames")
+    parser.add_argument("--qc-dir", "-o", default=os.path.join(_REPO_ROOT, "output", "qc"), help="Directory for QC inspection frames")
     parser.add_argument("--hook-time", type=float, default=1.2, help="Timestamp for hook frame (default: 1.2s)")
     parser.add_argument("--sub-time", type=float, default=3.5, help="Timestamp for active subtitle frame (default: 3.5s)")
     parser.add_argument("--peak-time", type=float, help="Timestamp for peak zoom frame (default: auto)")

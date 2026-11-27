@@ -38,7 +38,11 @@ from workflow.sfx_scanner import resolve_sfx_abs_path, scan_sfx_catalog  # noqa:
 from workflow.style_registry import load_preset, resolve_text_style_colors, validate_overrides  # noqa: E402
 from workflow.studio_server import compute_health_snapshot, create_app  # noqa: E402
 import workflow.core.llm_router as llm_router  # noqa: E402
+import workflow.core.publisher as publisher  # noqa: E402
+import workflow.core.tts_client as tts_client  # noqa: E402
 import workflow.run_mode as run_mode  # noqa: E402
+import workflow.verify_render as verify_render  # noqa: E402
+import workflow.modes.comparison_split as comparison_split  # noqa: E402
 import workflow.modes.faceless_guide as faceless_guide  # noqa: E402
 import workflow.modes.npc_chaos as npc_chaos  # noqa: E402
 import workflow.viral_short_pipeline as viral_short_pipeline  # noqa: E402
@@ -635,6 +639,263 @@ class TestE2ECoordination(unittest.TestCase):
                 detail = client.get("/api/clips/clip_route_test").json()
                 self.assertEqual(detail["summary"]["caption_route"], "hinglish")
                 self.assertEqual(detail["manifest"]["detectedLanguage"], "ur")
+
+    def test_15_security_tmp_allowlist_and_cors(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            tok_dir = os.path.join(iso, "output", "tmp", "tokens")
+            os.makedirs(tok_dir, exist_ok=True)
+            with open(os.path.join(tok_dir, "youtube.json"), "w", encoding="utf-8") as f:
+                f.write('{"refresh_token": "secret"}')
+            db_path = os.path.join(iso, "output", "tmp", "jobs.sqlite3")
+            ok_srt = os.path.join(iso, "output", "tmp", "clip_ok", "captions.srt")
+            os.makedirs(os.path.dirname(ok_srt), exist_ok=True)
+            with open(ok_srt, "w", encoding="utf-8") as f:
+                f.write("1\n00:00:00,000 --> 00:00:01,000\nHELLO\n")
+
+            app = create_app(db_path=db_path, start_workers=False, repo_root=iso)
+            with TestClient(app) as client:
+                r_tok = client.get("/api/media/tmp/tokens/youtube.json")
+                self.assertEqual(r_tok.status_code, 403)
+
+                r_db = client.get("/api/media/tmp/jobs.sqlite3")
+                self.assertEqual(r_db.status_code, 403)
+
+                r_trav = client.get("/api/media/tmp/..%2F..%2F.env")
+                self.assertIn(r_trav.status_code, (403, 404))
+
+                r_ok = client.get("/api/media/tmp/clip_ok/captions.srt")
+                self.assertEqual(r_ok.status_code, 200)
+
+                r_cors = client.get("/api/health", headers={"Origin": "https://evil.example"})
+                self.assertEqual(r_cors.status_code, 200)
+                acao = r_cors.headers.get("access-control-allow-origin")
+                self.assertIsNone(acao)
+
+    def test_16_youtube_oauth_xss_and_csrf_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            with open(os.path.join(iso, ".env"), "w", encoding="utf-8") as f:
+                f.write("GOOGLE_CLIENT_ID=test-client-id\n")
+
+            db_path = os.path.join(iso, "output", "tmp", "jobs.sqlite3")
+            app = create_app(db_path=db_path, start_workers=False, repo_root=iso)
+            with TestClient(app) as client:
+                r_xss = client.get(
+                    "/api/publish/youtube/callback",
+                    params={
+                        "error": "<script>alert(1)</script>",
+                        "error_description": '<img src=x onerror="alert(2)">',
+                    },
+                )
+                self.assertEqual(r_xss.status_code, 400)
+                self.assertNotIn("<script>alert(1)</script>", r_xss.text)
+                self.assertNotIn("<img src=x", r_xss.text)
+                self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", r_xss.text)
+
+                oauth_info = publisher.build_youtube_oauth_url(
+                    "http://127.0.0.1:8787/api/publish/youtube/callback",
+                    repo_root=iso,
+                )
+                valid_state = oauth_info["state"]
+
+                r_missing = client.get("/api/publish/youtube/callback", params={"code": "fake_code"})
+                self.assertEqual(r_missing.status_code, 400)
+
+                r_wrong = client.get(
+                    "/api/publish/youtube/callback",
+                    params={"code": "fake_code", "state": "wrong_csrf_nonce"},
+                )
+                self.assertEqual(r_wrong.status_code, 400)
+
+                ok, _ = publisher.verify_and_consume_youtube_oauth_state(valid_state, repo_root=iso)
+                self.assertTrue(ok)
+                replay_ok, _ = publisher.verify_and_consume_youtube_oauth_state(valid_state, repo_root=iso)
+                self.assertFalse(replay_ok)
+
+    def test_17_storage_cleaner_exact_clip_dir_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            for cid in ("clip_a", "clip_a_2"):
+                m_path = os.path.join(iso, "output", "shorts", f"{cid}.manifest.json")
+                with open(m_path, "w", encoding="utf-8") as f:
+                    json.dump({"status": "draft", "durationSec": 5.0, "words": []}, f)
+                frame_p = os.path.join(iso, "output", "tmp", cid, "editor_frame.jpg")
+                os.makedirs(os.path.dirname(frame_p), exist_ok=True)
+                with open(frame_p, "wb") as f:
+                    f.write(b"FRAME")
+
+            res = delete_clips(["clip_a"], repo_root=iso)
+            self.assertEqual(res["deleted_clips"], ["clip_a"])
+            self.assertFalse(os.path.exists(os.path.join(iso, "output", "tmp", "clip_a")))
+            self.assertTrue(
+                os.path.isfile(os.path.join(iso, "output", "tmp", "clip_a_2", "editor_frame.jpg"))
+            )
+
+    def test_18_tts_no_silent_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = os.path.join(td, "should_fail.wav")
+            with patch("urllib.request.urlopen", side_effect=OSError("Kokoro offline")):
+                with self.assertRaises(RuntimeError):
+                    tts_client.generate_voiceover(
+                        "Real TTS must fail loudly instead of silent audio",
+                        output_wav_path=wav_path,
+                        force_dry_run=False,
+                    )
+            self.assertFalse(os.path.exists(wav_path))
+
+    def test_19_publish_dry_run_schedule_validation_and_409_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            db_path = os.path.join(iso, "output", "tmp", "jobs.sqlite3")
+            cid = "clip_pub_guard"
+            mp4_path = os.path.join(iso, "output", "shorts", f"{cid}.mp4")
+            m_path = os.path.join(iso, "output", "shorts", f"{cid}.manifest.json")
+            with open(mp4_path, "wb") as f:
+                f.write(b"FAKE_MP4")
+            with open(m_path, "w", encoding="utf-8") as f:
+                json.dump({"status": "exported", "durationSec": 5.0, "words": []}, f)
+
+            pq = PublishQueue(db_path=db_path, repo_root=iso, start_scheduler=False)
+            try:
+                job = pq.enqueue(
+                    clip_id=cid,
+                    video_path=mp4_path,
+                    platform="youtube",
+                    title="Dry Run Test",
+                    status="scheduled",
+                    scheduled_at=1000.0,
+                    dry_run=True,
+                )
+                tick = pq.run_due_tick(now=1005.0)
+                self.assertEqual(len(tick["processed"]), 1)
+                self.assertEqual(tick["processed"][0]["status"], "dry_run_ok")
+            finally:
+                pq.shutdown()
+
+            jq = JobQueue(db_path=db_path, start_worker=False, recover_stale=False, repo_root=iso)
+            try:
+                completed_job = jq.enqueue("create", {"clip_id": cid}, lane=LANE_PIPELINE, mode="stream_clip")
+                conn = sqlite3.connect(db_path)
+                try:
+                    conn.execute("UPDATE jobs SET status='completed' WHERE id=?", (completed_job["id"],))
+                    conn.commit()
+                finally:
+                    conn.close()
+                with self.assertRaises(ValueError):
+                    jq.retry_job(completed_job["id"])
+            finally:
+                jq.shutdown(wait=False)
+
+            app = create_app(db_path=db_path, start_workers=False, repo_root=iso)
+            with TestClient(app) as client:
+                r_sched = client.post(
+                    "/api/publish/queue",
+                    json={
+                        "clip_id": cid,
+                        "platforms": ["youtube"],
+                        "mode": "schedule",
+                        "dry_run": True,
+                    },
+                )
+                self.assertEqual(r_sched.status_code, 400)
+
+                r_retry_done = client.post(f"/api/jobs/{completed_job['id']}/retry")
+                self.assertEqual(r_retry_done.status_code, 409)
+
+                uploading_id = job["id"]
+                conn = sqlite3.connect(db_path)
+                try:
+                    conn.execute("UPDATE publish_jobs SET status='uploading' WHERE id=?", (uploading_id,))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                r_cancel_up = client.post(f"/api/publish/queue/{uploading_id}/cancel")
+                self.assertEqual(r_cancel_up.status_code, 409)
+                r_retry_up = client.post(f"/api/publish/queue/{uploading_id}/retry")
+                self.assertEqual(r_retry_up.status_code, 409)
+
+    def test_20_verify_render_fails_on_missing_loudness(self):
+        with tempfile.TemporaryDirectory() as td:
+            mp4_path = os.path.join(td, "sample_1080p.mp4")
+            qc_dir = os.path.join(td, "qc")
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=2.5:size=1080x1920:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2.5",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "48000", "-ac", "2",
+                    mp4_path,
+                ],
+                check=True,
+            )
+            with patch.object(verify_render, "check_ebu_r128_loudness", return_value=None):
+                summary = verify_render.verify_and_inspect_render(mp4_path, qc_dir=qc_dir)
+            self.assertFalse(summary["all_passed"])
+            self.assertFalse(summary["checks"]["Integrated Loudness (-14 ± 2 LUFS)"]["passed"])
+
+    def test_21_comparison_split_preserves_longest_duration(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            clip_a = os.path.join(iso, "a_short.mp4")
+            clip_b = os.path.join(iso, "b_long.mp4")
+            for path, dur in ((clip_a, 1.5), (clip_b, 3.0)):
+                subprocess.run(
+                    [
+                        FFMPEG_BIN, "-y", "-v", "error",
+                        "-f", "lavfi", "-i", f"testsrc=duration={dur}:size=320x240:rate=30",
+                        "-f", "lavfi", "-i", f"sine=frequency=440:duration={dur}",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac",
+                        path,
+                    ],
+                    check=True,
+                )
+            res = comparison_split.run_comparison_split(
+                source_a=clip_a,
+                source_b=clip_b,
+                top_label="SHORT A",
+                bottom_label="LONG B",
+                output_dir=os.path.join(iso, "output", "shorts"),
+                start_a=0.0,
+                end_a=1.5,
+                start_b=0.0,
+                end_b=3.0,
+                audio_source="both",
+                render=False,
+                prepare_only=True,
+                no_sfx=True,
+                repo_root=iso,
+                output_name="comp_max_dur",
+            )
+            self.assertAlmostEqual(float(res["manifest"]["durationSec"]), 3.0, places=2)
+
+    def test_22_live_watch_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            db_path = os.path.join(iso, "output", "tmp", "jobs.sqlite3")
+            app = create_app(db_path=db_path, start_workers=False, repo_root=iso)
+            with TestClient(app) as client:
+                r_start = client.post(
+                    "/api/live/watch-vod",
+                    json={
+                        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                        "mode_action": "watch_until_end",
+                        "streamer": "TestCreator",
+                    },
+                )
+                self.assertEqual(r_start.status_code, 200)
+                watch_id = r_start.json()["watcher"]["watch_id"]
+
+                r_stop = client.post("/api/live/watch/stop", json={"watch_id": watch_id})
+                self.assertEqual(r_stop.status_code, 200)
+                body = r_stop.json()
+                self.assertTrue(body["ok"])
+                self.assertIn(watch_id, body["stopped"])
+                stopped_map = {w["watch_id"]: w for w in body["watchers"]}
+                self.assertEqual(stopped_map[watch_id]["status"], "stopped")
 
 
 if __name__ == "__main__":

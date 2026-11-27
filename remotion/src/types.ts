@@ -136,6 +136,7 @@ export const ComparisonConfigSchema = z.object({
   topSrc: z.string(),
   bottomSrc: z.string(),
   audioSource: z.enum(['top', 'bottom', 'both', 'tts']).default('top'),
+  ttsAudio: z.string().optional(),
 });
 
 export const TextStyleSchema = z.object({

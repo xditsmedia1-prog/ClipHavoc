@@ -27,7 +27,7 @@ Work step-by-step and do NOT guess paths or hardcode any personal usernames or d
        - Multi-Platform Webhook (n8n/Make/Discord/etc.): `PUBLISH_WEBHOOK_URL` (+ optional `PUBLISH_WEBHOOK_TOKEN`)
 
 4. VERIFY HEALTH & UNIT TESTS:
-   - Run `.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_step*.py" -v` and confirm all tests pass.
+   - Run `.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v` and confirm all tests pass.
    - Run `npx.cmd tsc --noEmit` inside `remotion/` and `studio/` and confirm zero TypeScript errors.
 
 5. LAUNCH CLIPHAVOC STUDIO:

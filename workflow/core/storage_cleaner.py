@@ -290,10 +290,8 @@ def _extract_clip_refs(
     # 2. Per-clip temp folders & manifest-declared clip-local files
     _add_own(os.path.join(tmp_dir, clip_id))
     _add_own(os.path.join(tmp_dir, f"{clip_id}_source"))
-    if os.path.isdir(tmp_dir):
-        for fn in os.listdir(tmp_dir):
-            if fn.startswith(f"{clip_id}_") and fn != f"{clip_id}_source":
-                _add_own(os.path.join(tmp_dir, fn))
+    for exact_tmp_name in (f"{clip_id}_remotion_raw.mp4", f"{clip_id}_source.mp4"):
+        _add_own(os.path.join(tmp_dir, exact_tmp_name))
 
     sfp = manifest.get("sourceFramePath")
     if sfp:

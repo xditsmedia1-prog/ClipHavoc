@@ -34,9 +34,9 @@ jobs:
         run: |
           python -m py_compile workflow/*.py workflow/core/*.py workflow/modes/*.py
 
-      - name: Run Step 2-4C unit tests
+      - name: Run full unit test suite
         run: |
-          python -m unittest discover -s tests -p "test_step*.py" -v
+          python -m unittest discover -s tests -p "test_*.py" -v
 
   node-builds:
     name: Node 20 Typecheck & Studio Build

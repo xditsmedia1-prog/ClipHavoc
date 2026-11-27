@@ -630,6 +630,23 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           </div>
         </div>
 
+        {/* Audio QA Warning Banner */}
+        {(() => {
+          const activeQa = manifest?.audioQa || validSummary?.audio_qa;
+          if (!activeQa || activeQa.status !== 'WARN') return null;
+          return (
+            <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/45 text-xs text-amber-200 space-y-1">
+              <div className="font-semibold flex items-center justify-between gap-2">
+                <span>Audio QC Warning ({activeQa.integrated_lufs?.toFixed?.(1) ?? 'N/A'} LUFS • Peak {activeQa.true_peak_dbtp?.toFixed?.(1) ?? 'N/A'} dBTP)</span>
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/25 text-[10px] font-mono uppercase">WARN</span>
+              </div>
+              {Array.isArray(activeQa.warnings) && activeQa.warnings.length > 0 && (
+                <div className="text-[11px] text-amber-100/90">{activeQa.warnings.join(' · ')}</div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Live Re-export Progress Banner */}
         {activeReexportJob && (
           <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-1.5">

@@ -26,7 +26,7 @@ if _REPO_ROOT not in sys.path:
 from workflow.moment_detector import fetch_ytdlp_heatmap
 
 # Load local environment secrets
-load_dotenv(r"c:\gta clip\.env")
+load_dotenv(os.path.join(_REPO_ROOT, ".env"))
 
 WAITING_ROOM_KEYWORDS = [
     r"\bwaiting\s*room\b",
@@ -80,15 +80,16 @@ def find_live_streams(
     max_results: int = 15,
     min_viewers: int = 25,
     check_gameplay: bool = True,
-    output_path: str = r"c:\gta clip\output\candidates\streams.json"
+    output_path: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
     Search YouTube Data API v3 for active GTA 6 live streams, query live metrics,
     verify gameplay heuristics, and store candidate metadata.
     """
+    output_path = output_path or os.path.join(_REPO_ROOT, "output", "candidates", "streams.json")
     api_key = os.getenv("YOUTUBE_API_KEY")
     if not api_key:
-        raise ValueError("YOUTUBE_API_KEY is not set in c:\\gta clip\\.env")
+        raise ValueError("YOUTUBE_API_KEY is not set in .env")
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     print(f"\n[find_streams] Searching active livestreams for query: '{query}'...")
@@ -201,16 +202,18 @@ def find_live_streams(
     return candidates
 
 def find_creator_vods(
-    creators_json_path: str = r"c:\gta clip\profiles\creators.json",
+    creators_json_path: Optional[str] = None,
     creator_filter: Optional[str] = None,
     hours_window: int = 72,
-    output_path: str = r"c:\gta clip\output\candidates\vods.json",
+    output_path: Optional[str] = None,
     max_results_per_creator: int = 3
 ) -> List[Dict[str, Any]]:
     """
     Fetch completed streams / VODs uploaded in the last 48-72 hours from creator roster
     (Indian & International) using yt-dlp, query heatmap spikes, and save candidate metadata.
     """
+    creators_json_path = creators_json_path or os.path.join(_REPO_ROOT, "profiles", "creators.json")
+    output_path = output_path or os.path.join(_REPO_ROOT, "output", "candidates", "vods.json")
     if not os.path.isfile(creators_json_path):
         raise FileNotFoundError(f"Creators profile not found at {creators_json_path}")
 
@@ -350,7 +353,7 @@ def main():
     args = parser.parse_args()
 
     if args.mode == "vods":
-        out_p = args.output or r"c:\gta clip\output\candidates\vods.json"
+        out_p = args.output or os.path.join(_REPO_ROOT, "output", "candidates", "vods.json")
         find_creator_vods(
             creator_filter=args.creator,
             hours_window=args.hours_window,
@@ -358,7 +361,7 @@ def main():
             max_results_per_creator=min(5, args.max_results)
         )
     else:
-        out_p = args.output or r"c:\gta clip\output\candidates\streams.json"
+        out_p = args.output or os.path.join(_REPO_ROOT, "output", "candidates", "streams.json")
         find_live_streams(
             query=args.query,
             max_results=args.max_results,

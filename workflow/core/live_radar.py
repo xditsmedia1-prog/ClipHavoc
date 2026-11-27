@@ -191,6 +191,7 @@ def _normalize_stream_item(
     url: str = "",
     started_at: str = "",
     is_live: bool = True,
+    viewers_is_concurrent: bool = True,
 ) -> Dict[str, Any]:
     ctx = detect_game_context(title=title, fallback_game=game_hint or "Gaming")
     return {
@@ -199,6 +200,7 @@ def _normalize_stream_item(
         "channel": channel,
         "game_tag": ctx.canonical_name if (title or game_hint) else "Gaming",
         "viewers": max(0, int(viewers or 0)),
+        "viewers_is_concurrent": bool(viewers_is_concurrent),
         "thumbnail": thumbnail or (f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg" if video_id else ""),
         "url": url or (f"https://www.youtube.com/watch?v={video_id}" if video_id else ""),
         "started_at": started_at or "",
@@ -362,16 +364,19 @@ def _search_live_ytdlp(
                 continue
             thumbs = item.get("thumbnails") or []
             thumb_url = thumbs[-1].get("url", "") if isinstance(thumbs, list) and thumbs else str(item.get("thumbnail") or "")
+            raw_concurrent = item.get("concurrent_viewers")
+            is_concurrent = raw_concurrent is not None
             streams.append(
                 _normalize_stream_item(
                     video_id=vid,
                     title=title,
                     channel=str(item.get("channel") or item.get("uploader") or "Streamer"),
                     game_hint=game_tag,
-                    viewers=int(item.get("concurrent_viewers") or item.get("view_count") or 0),
+                    viewers=int(raw_concurrent or item.get("view_count") or 0),
                     thumbnail=thumb_url,
                     url=f"https://www.youtube.com/watch?v={vid}",
                     is_live=True,
+                    viewers_is_concurrent=is_concurrent,
                 )
             )
     except Exception:
@@ -445,6 +450,7 @@ def fetch_live_streams(
     api_key = os.getenv("YOUTUBE_API_KEY", "").strip()
     used_source = "yt_dlp"
     collected: List[Dict[str, Any]] = []
+    api_succeeded = False
 
     if api_key:
         try:
@@ -452,11 +458,12 @@ def fetch_live_streams(
             for query_s, tag_s in search_terms[:3]:
                 collected.extend(call_api(query_s, tag_s, api_key))
             used_source = "youtube_api"
+            api_succeeded = True
         except Exception as exc:
             print(f"[live_radar:warning] YouTube Data API unavailable ({exc}); falling back to yt-dlp.")
             collected = []
 
-    if not collected:
+    if not api_succeeded and not collected:
         search_fn = ytdlp_search_fn or (lambda query_s, tag_s: _search_live_ytdlp(query_s, tag_s))
         probe_fn = channel_probe_fn or _probe_channel_live_ytdlp
 
@@ -530,7 +537,7 @@ def capture_live_recent_segment(
     duration_sec: float = 40.0,
     output_dir: Optional[str] = None,
 ) -> str:
-    """Capture a short recent segment of an active stream safely via yt-dlp + FFmpeg."""
+    """Record the next N seconds live from an active stream starting at capture call time via yt-dlp + FFmpeg."""
     from workflow.core.hinglish_captions import derive_video_id
     from workflow.media_utils import FFMPEG_BIN
 

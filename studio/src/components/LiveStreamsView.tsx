@@ -399,9 +399,20 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                         {st.game_tag}
                       </span>
                     </div>
-                    <div className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm text-white text-[10px] font-mono-numbers flex items-center gap-1 border border-white/10">
+                    <div
+                      className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm text-white text-[10px] font-mono-numbers flex items-center gap-1 border border-white/10"
+                      title={
+                        st.viewers > 0
+                          ? st.viewers_is_concurrent === false
+                            ? 'Total views fallback (concurrent viewer count unavailable)'
+                            : 'Live concurrent viewers'
+                          : 'Live stream'
+                      }
+                    >
                       <Eye className="w-3 h-3 text-red-400" />
-                      {st.viewers > 0 ? st.viewers.toLocaleString() : 'Live'}
+                      {st.viewers > 0
+                        ? `${st.viewers.toLocaleString()} ${st.viewers_is_concurrent === false ? 'views' : 'watching'}`
+                        : 'Live'}
                     </div>
                   </div>
 
@@ -446,7 +457,7 @@ export const LiveStreamsView: React.FC<LiveStreamsViewProps> = ({
                       type="button"
                       disabled={busy}
                       onClick={() => handleWatchVod(st, 'capture_recent')}
-                      title="Capture recent 40s segment right now as draft"
+                      title="Record next 40s live from stream as draft"
                       className="p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] text-zinc-200 transition"
                     >
                       <Flame className="w-3.5 h-3.5 text-orange-400" />

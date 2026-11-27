@@ -21,6 +21,7 @@ import re
 import json
 import shutil
 import subprocess
+import tempfile
 from typing import Dict, Any, Optional, Tuple
 import numpy as np
 
@@ -101,8 +102,10 @@ def master_and_remux(
         raise FileNotFoundError(f"Source video not found: {rendered_mp4_path}")
 
     dest_mp4 = output_mp4_path or rendered_mp4_path
-    temp_dir = os.path.join(os.path.dirname(os.path.abspath(rendered_mp4_path)), "_temp_mastering")
-    os.makedirs(temp_dir, exist_ok=True)
+    temp_dir = tempfile.mkdtemp(
+        prefix="_temp_mastering_",
+        dir=os.path.dirname(os.path.abspath(rendered_mp4_path)),
+    )
 
     raw_wav = os.path.join(temp_dir, "raw_audio_48k.wav")
     mix_m4a = os.path.join(temp_dir, "mix.m4a")
@@ -152,12 +155,9 @@ def master_and_remux(
         post_comp_lufs = measure_loudness_ebur128(raw_wav, filter_prefix=pre_comp_str)
         g2 = target_lufs - post_comp_lufs
 
-        # Limiter leaving -2.0 dBFS AAC headroom followed by volume=g2
-        limit_val = 10.0 ** ((-2.0 - g2) / 20.0)
-        clamped_limit = max(0.0625, min(1.0, limit_val))
-
-        final_chain = f"{pre_comp_str},alimiter=limit={clamped_limit:.4f}:level=false,volume={g2:.2f}dB"
-        print(f"[audio_master] Post-comp: {post_comp_lufs:.1f} LUFS -> Final gain g2: {g2:+.2f}dB | Limiter limit: {clamped_limit:.4f} (-2.0 dBFS headroom)")
+        # Apply gain first, then enforce -2.0 dBFS true-peak brickwall limiter
+        final_chain = f"{pre_comp_str},volume={g2:.2f}dB,alimiter=limit=0.7943:level=false"
+        print(f"[audio_master] Post-comp: {post_comp_lufs:.1f} LUFS -> Final gain g2: {g2:+.2f}dB | Post-gain limiter: 0.7943 (-2.0 dBFS ceiling)")
 
         # 4. Encode mastered audio to mix.m4a (192k AAC 48kHz stereo)
         cmd_master = [

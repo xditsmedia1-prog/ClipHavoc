@@ -842,7 +842,7 @@ def render_viral_short(
 
     # Resolve creator metadata from roster if creator_name or streamer_name is passed
     target_creator = creator_name or streamer_name
-    creators_json_path = r"c:\gta clip\profiles\creators.json"
+    creators_json_path = os.path.join(_REPO_ROOT, "profiles", "creators.json")
     roster_crop_raw = None
     if os.path.isfile(creators_json_path) and target_creator:
         try:
@@ -1449,7 +1449,7 @@ def main():
     parser.add_argument("--stills", action="store_true", default=False, help="Render fast JPEG contact sheet with safe zones and exit")
     parser.add_argument("--layout", default=None, choices=["split_50_50", "split_42_58", "fullscreen", "blurred_pillarbox"], help="Layout override")
     parser.add_argument("--brand-kit", default=None, help="Path to optional client brand kit JSON")
-    parser.add_argument("--output", "-o", default=r"c:\gta clip\output\viral_short.mp4", help="Path to output vertical short MP4")
+    parser.add_argument("--output", "-o", default=os.path.join(_REPO_ROOT, "output", "viral_short.mp4"), help="Path to output vertical short MP4")
     parser.add_argument(
         "--style", "-st",
         choices=["viral_split_topcam", "viral_box_hook", "viral_gameplay_fill", "auto"],

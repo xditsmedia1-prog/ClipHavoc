@@ -52,6 +52,18 @@ CANONICAL_STAGES = (
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 _MAX_LOG_TAIL_LINES = 120
 
+GPU_RENDER_SEMAPHORE = threading.Semaphore(1)
+
+DEFAULT_STAGE_TIMEOUTS_SEC: Dict[str, float] = {
+    "Ingesting": 600.0,
+    "DSP": 600.0,
+    "Hinglish": 900.0,
+    "TTS": 600.0,
+    "Remotion": 1200.0,
+}
+DEFAULT_JOB_TOTAL_DEADLINE_SEC = 2400.0
+DEFAULT_INGEST_STALL_TIMEOUT_SEC = 180.0
+
 
 def _now() -> float:
     return round(time.time(), 3)
@@ -414,13 +426,20 @@ class JobQueue:
         pipeline_runner_fn: Optional[
             Callable[[Dict[str, Any], Callable[..., None], Callable[[], bool]], Dict[str, Any]]
         ] = None,
-        ingest_stall_timeout_sec: float = 120.0,
+        ingest_stall_timeout_sec: float = DEFAULT_INGEST_STALL_TIMEOUT_SEC,
+        stage_timeouts_sec: Optional[Dict[str, float]] = None,
+        total_deadline_sec: float = DEFAULT_JOB_TOTAL_DEADLINE_SEC,
     ) -> None:
         self.repo_root = repo_root or _REPO_ROOT
         self.db_path = db_path or DEFAULT_JOBS_DB_PATH
         os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
 
         self.ingest_stall_timeout_sec = float(ingest_stall_timeout_sec)
+        self.stage_timeouts_sec = dict(DEFAULT_STAGE_TIMEOUTS_SEC)
+        if stage_timeouts_sec:
+            self.stage_timeouts_sec.update({str(k): float(v) for k, v in stage_timeouts_sec.items()})
+        self.total_deadline_sec = float(total_deadline_sec)
+        self.gpu_semaphore = GPU_RENDER_SEMAPHORE
         self._reexport_handler = reexport_handler
         self._pipeline_runner_fn = pipeline_runner_fn
 
@@ -611,7 +630,8 @@ class JobQueue:
                     )
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         for jid in recovered_ids:
@@ -702,7 +722,8 @@ class JobQueue:
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (jid,)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         job = self._row_to_dict(row)
@@ -770,7 +791,8 @@ class JobQueue:
                 row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (cand["id"],)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         job = self._row_to_dict(row)
@@ -802,6 +824,16 @@ class JobQueue:
         with self._db_lock:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [d for d in (self._row_to_dict(r) for r in rows) if d is not None]
+
+    def register_active_proc(self, job_id: str, proc: Optional[subprocess.Popen]) -> None:
+        """Register or clear a spawned child process (e.g., Remotion during reexport) for cancellation."""
+        with self._proc_lock:
+            if proc is None:
+                self._active_procs.pop(job_id, None)
+            else:
+                self._active_procs[job_id] = proc
+        if proc is not None and proc.pid:
+            self.update_job_progress(job_id, pid=proc.pid)
 
     def _is_cancel_requested(self, job_id: str) -> bool:
         with self._proc_lock:
@@ -854,7 +886,8 @@ class JobQueue:
                 updated_row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         with self._proc_lock:
@@ -887,9 +920,10 @@ class JobQueue:
                     self._conn.execute("ROLLBACK")
                     return None
 
-                if row["status"] in ("queued", "running"):
-                    self._conn.execute("COMMIT")
-                    return self._row_to_dict(row)
+                if row["status"] in ("queued", "running", "completed"):
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
+                    raise ValueError(f"Cannot retry job in '{row['status']}' state")
 
                 lane = row["lane"]
                 tail = json.loads(row["log_tail"] or "[]")
@@ -919,7 +953,8 @@ class JobQueue:
                 updated = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         job = self._row_to_dict(updated)
@@ -996,7 +1031,8 @@ class JobQueue:
                 updated = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         job = self._row_to_dict(updated)
@@ -1046,7 +1082,8 @@ class JobQueue:
                 updated = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         job = self._row_to_dict(updated)
@@ -1088,7 +1125,8 @@ class JobQueue:
                 updated = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
 
         job = self._row_to_dict(updated)
@@ -1177,11 +1215,29 @@ class JobQueue:
         def is_cancelled_cb() -> bool:
             return self._is_cancel_requested(jid) or self._stop_event.is_set()
 
+        def _acquire_gpu_slot() -> bool:
+            while not self._stop_event.is_set():
+                if is_cancelled_cb():
+                    return False
+                if GPU_RENDER_SEMAPHORE.acquire(timeout=0.5):
+                    return True
+            return False
+
         try:
             if lane == LANE_REEXPORT and self._reexport_handler is not None:
-                result = self._reexport_handler(job, progress_cb, is_cancelled_cb)
+                if not _acquire_gpu_slot():
+                    return
+                try:
+                    result = self._reexport_handler(job, progress_cb, is_cancelled_cb)
+                finally:
+                    GPU_RENDER_SEMAPHORE.release()
             elif lane == LANE_PIPELINE and self._pipeline_runner_fn is not None:
-                result = self._pipeline_runner_fn(job, progress_cb, is_cancelled_cb)
+                if not _acquire_gpu_slot():
+                    return
+                try:
+                    result = self._pipeline_runner_fn(job, progress_cb, is_cancelled_cb)
+                finally:
+                    GPU_RENDER_SEMAPHORE.release()
             elif lane == LANE_PIPELINE:
                 result = self._run_pipeline_subprocess(job, progress_cb, is_cancelled_cb)
             else:
@@ -1239,12 +1295,15 @@ class JobQueue:
 
         cur_stage = "Ingesting"
         cur_prog = 0.05
-        last_activity = time.monotonic()
+        job_start_mono = time.monotonic()
+        stage_start_mono = job_start_mono
+        last_activity = job_start_mono
         stall_abort_reason: Optional[str] = None
         collected_tail: List[str] = []
         emitted_clip_ids: List[str] = []
+        gpu_sem_held = False
 
-        # Stall watchdog thread (especially if Ingesting hangs silently beyond 120s)
+        # Watchdog thread: enforces Ingest stall timeout, per-stage limits, and total job deadline
         watchdog_stop = threading.Event()
 
         def _watchdog() -> None:
@@ -1252,9 +1311,23 @@ class JobQueue:
             while not watchdog_stop.wait(timeout=2.0):
                 if proc.poll() is not None or is_cancelled_cb():
                     return
-                if cur_stage == "Ingesting" and (time.monotonic() - last_activity) > self.ingest_stall_timeout_sec:
+                now_m = time.monotonic()
+                if (now_m - job_start_mono) > self.total_deadline_sec:
+                    stall_abort_reason = (
+                        f"Job exceeded total deadline ({int(self.total_deadline_sec)}s) — aborted."
+                    )
+                    _terminate_process_tree(proc, proc.pid)
+                    return
+                if cur_stage == "Ingesting" and (now_m - last_activity) > self.ingest_stall_timeout_sec:
                     stall_abort_reason = (
                         f"Ingest stalled with no output for {int(self.ingest_stall_timeout_sec)}s — aborted."
+                    )
+                    _terminate_process_tree(proc, proc.pid)
+                    return
+                stage_limit = self.stage_timeouts_sec.get(cur_stage)
+                if stage_limit is not None and (now_m - stage_start_mono) > stage_limit:
+                    stall_abort_reason = (
+                        f"Stage '{cur_stage}' exceeded {int(stage_limit)}s timeout — aborted."
                     )
                     _terminate_process_tree(proc, proc.pid)
                     return
@@ -1286,6 +1359,16 @@ class JobQueue:
                     cur_stage,
                     cur_prog,
                 )
+                if next_stage != cur_stage:
+                    stage_start_mono = time.monotonic()
+                if next_stage in ("Hinglish", "TTS", "Remotion") and not gpu_sem_held:
+                    while not self._stop_event.is_set():
+                        if is_cancelled_cb():
+                            _terminate_process_tree(proc, proc.pid)
+                            break
+                        if GPU_RENDER_SEMAPHORE.acquire(timeout=0.5):
+                            gpu_sem_held = True
+                            break
                 cur_stage = next_stage
                 cur_prog = next_prog
 
@@ -1301,6 +1384,8 @@ class JobQueue:
             rc = proc.wait()
         finally:
             watchdog_stop.set()
+            if gpu_sem_held:
+                GPU_RENDER_SEMAPHORE.release()
             with self._proc_lock:
                 self._active_procs.pop(jid, None)
 

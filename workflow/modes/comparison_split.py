@@ -18,6 +18,7 @@ from workflow.core.media_guard import (
     is_frozen_clip,
     probe_best_h264_encoder,
 )
+from workflow.core.tts_client import synthesize_story_beats
 from workflow.media_utils import (
     FFMPEG_BIN,
     is_youtube_url,
@@ -136,6 +137,28 @@ def run_comparison_split(
     valid_audio_sources = {"top", "bottom", "both", "tts"}
     eff_audio_source = audio_source.lower() if audio_source.lower() in valid_audio_sources else "both"
 
+    tts_words: List[Dict[str, Any]] = []
+    tts_audio_path: Optional[str] = None
+    if eff_audio_source == "tts":
+        narration_text = (hook_text or f"Comparing {top_label} versus {bottom_label}.").strip()
+        tts_engine = kwargs.get("tts_engine") or ("qwen3" if kwargs.get("voice_ref") else "kokoro")
+        dry_run_tts = bool(kwargs.get("dry_run_tts", False))
+        if dry_run_tts:
+            tts_engine = "dry_run"
+        synth_beats = synthesize_story_beats(
+            beats=[{"id": "comp_tts", "role": "narration", "line": narration_text}],
+            out_dir=tmp_dir,
+            engine=str(tts_engine),
+            ref_audio=kwargs.get("voice_ref"),
+            ref_text=kwargs.get("voice_ref_text"),
+            qwen_model=str(kwargs.get("qwen_model") or "1.7b"),
+            force_dry_run=dry_run_tts,
+        )
+        if not synth_beats or not synth_beats[0].get("ttsAudio"):
+            raise RuntimeError("Comparison split TTS requested but narration synthesis returned no audio.")
+        tts_audio_path = synth_beats[0]["ttsAudio"]
+        tts_words = synth_beats[0].get("words") or []
+
     comparison_config = {
         "topLabel": top_label,
         "bottomLabel": bottom_label,
@@ -143,6 +166,8 @@ def run_comparison_split(
         "bottomSrc": clip_b_path,
         "audioSource": eff_audio_source,
     }
+    if tts_audio_path:
+        comparison_config["ttsAudio"] = tts_audio_path
 
     # 4. Configure Pre-Effect
     has_pe = pre_effect.strip().lower() not in ("", "none", "false")
@@ -184,7 +209,7 @@ def run_comparison_split(
 
     manifest = build_clip_manifest(
         source_clip_path=clip_a_path,
-        raw_words=[],
+        raw_words=tts_words,
         output_manifest_path=manifest_path,
         hook_text=hook_text,
         game_badge=game_badge,
@@ -206,6 +231,7 @@ def run_comparison_split(
         repo_root=repo_root,
         caption_route="hinglish" if str(kwargs.get("spoken_language") or "").lower() in ("hi", "hinglish") else "english",
         detected_language="hi" if str(kwargs.get("spoken_language") or "").lower() in ("hi", "hinglish") else "en",
+        duration_override=actual_dur,
     )
     print(f"[comparison_split] Manifest ({clip_status}) written: {manifest_path}")
 

@@ -3,7 +3,7 @@ Zernio Multi-Day Batch Scheduling & Multi-Platform Publishing Client
 for YouTube Shorts and Instagram Reels.
 
 Features:
-- Reads ZERNIO_API_KEY, ZERNIO_YT_ACCOUNT_ID, and ZERNIO_IG_ACCOUNT_ID from c:\\gta clip\\.env.
+- Reads ZERNIO_API_KEY, ZERNIO_YT_ACCOUNT_ID, and ZERNIO_IG_ACCOUNT_ID from repo-root `.env`.
 - Enforces an Approval Gate ('approved': true in clip companion metadata JSON).
 - Multi-day batch scheduling (--batch-dir, --per-day 1/2/3, --slots "21:30", --start-date YYYY-MM-DD).
 - Uploads media via Zernio Cloudflare R2 presigned URLs.
@@ -22,15 +22,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List, Tuple
 from dotenv import load_dotenv
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # Load local environment secrets
-load_dotenv(r"c:\gta clip\.env")
+load_dotenv(os.path.join(_REPO_ROOT, ".env"))
 
 ZERNIO_BASE_URL = "https://zernio.com/api/v1"
 
 def get_zernio_headers() -> Dict[str, str]:
     api_key = os.getenv("ZERNIO_API_KEY")
     if not api_key:
-        raise ValueError("ZERNIO_API_KEY is not set in c:\\gta clip\\.env")
+        raise ValueError("ZERNIO_API_KEY is not set in .env")
     return {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",

@@ -104,8 +104,15 @@ def _call_gemini_rest(
     last_err: Optional[Exception] = None
 
     for cand in candidates:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent?key={api_key}"
-        req = urllib.request.Request(url, data=req_bytes, headers={"Content-Type": "application/json"})
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=req_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+        )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))

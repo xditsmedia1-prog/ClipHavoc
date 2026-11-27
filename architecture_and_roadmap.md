@@ -1,7 +1,7 @@
 # ClipHavoc — Architecture & Roadmap
 
 ## Overview
-ClipHavoc is an autonomous AI-powered video editing system designed to ingest long-form gaming broadcasts, detect viral moments, and automatically produce high-converting vertical (9:16) YouTube Shorts and TikToks.
+ClipHavoc is a local-first AI video clipping and publishing engine designed to ingest long-form gaming broadcasts and VODs, detect or draft viral moments across 4 production modes, edit at 60fps in a browser Studio UI, and render broadcast-compliant `1080x1920` vertical YouTube Shorts, Instagram Reels, and TikToks.
 
 ---
 
@@ -9,34 +9,30 @@ ClipHavoc is an autonomous AI-powered video editing system designed to ingest lo
 
 ```
 +------------------------------------------------------------------------+
-|                            INPUT STAGE                                 |
-|  - Local Video Files (MP4, MOV, MKV, WebM)                             |
-|  - YouTube Live Broadcasts (HLS DVR manifest extraction via yt-dlp)    |
+|                         DISCOVERY & INGEST                             |
+|  - Local Video/Audio Upload (HTTP multipart chunked upload, max 2 GB)  |
+|  - YouTube VOD / Live Broadcasts (yt-dlp + fast_ingest + Live Radar)   |
 +-----------------------------------v------------------------------------+
-|                         SIGNAL ANALYSIS                                |
-|  - Audio RMS & Loudness Peak Scanning                                  |
-|  - Scene Change & Energy Detection                                     |
-|  - Whisper Word-Level Speech Transcription & Alignment                 |
+|                  SIGNAL, TRANSCRIPTION & CAPTION ROUTER                |
+|  - Dynamic VRAM-Guarded Whisper (`faster-whisper` / Oriserve Apex CT2) |
+|  - Auto English / Hinglish Caption Router + Permanent Glossary Lock    |
+|  - LLM Story-Arc / Beat Director (`gemini-2.5-flash` / Groq / Ollama)  |
 +-----------------------------------v------------------------------------+
-|                    VIRAL SHORT COMPOSITION ENGINE                      |
-|  - Split 9:16 Canvas (1080 x 1920)                                     |
-|    * Top Panel: Gameplay (Centered 9:8 aspect ratio)                   |
-|    * Bottom Panel: Facecam (Proportional centered crop)                |
-|  - Prominent Text Hook (Upper pill badge, glowing neon, first 2-3s)    |
-|  - Dynamic Camera Zooms (Sine-eased 1.12x - 1.18x punch zoom)          |
-|  - Subtitles (Impact uppercase, active word amber highlight)           |
-|  - Neon Divider Accent                                                 |
+|                CANONICAL MODES & STUDIO CANVAS EDITOR                  |
+|  - Canonical Dispatcher (`workflow/run_mode.py`):                      |
+|      `stream_clip` | `npc_chaos` | `faceless_guide` | `comparison_split`|
+|  - Browser Studio (`workflow/studio_server.py` + `studio/` React UI)   |
+|    with interactive 60fps Canvas 2D preview, 2-box cropper, trim & speed|
+|  - SQLite WAL Queues (`output/tmp/jobs.sqlite3`): GPU-serialized lanes |
 +-----------------------------------v------------------------------------+
-|                         AUDIO MIXING ENGINE                            |
-|  - Level 1: Speech & Gameplay Track (0 dB)                             |
-|  - Level 2: Discrete Sound FX (-10 dB to -12 dB, Whoosh, Boom, Bell)   |
-|  - Level 3: Trending BGM Groove (-24 dB to -26 dB, ducked under voice) |
-|  - EBU R128 Broadcast Normalization (-14.0 LUFS, -1 dBTP true peak)    |
+|                REMOTION RENDERER & AUDIO MASTERING                     |
+|  - Remotion 4 (`1080x1920` @ 60fps, `--gl=swangle`) + `.srt` export    |
+|  - EBU R128 Audio Mastering (`workflow/audio_master.py`: `-14.0 LUFS`) |
+|  - Automated QC Gate (`workflow/verify_render.py`: A/V sync, FPS, LUFS)|
 +-----------------------------------v------------------------------------+
-|                            OUTPUT STAGE                                |
-|  - H.264 High Profile / AAC 192 kbps                                   |
-|  - 1080x1920 @ 60 FPS, 30–40s Duration                                 |
-|  - Export Directory: `output/`                                         |
+|                        PUBLISH PORTAL & CLEANUP                        |
+|  - YouTube Shorts OAuth 2.0, Instagram Reels Graph API, Webhooks       |
+|  - Reference-Counted Temp & Orphan Storage Cleaner (`workflow/cleanup`) |
 +------------------------------------------------------------------------+
 ```
 
@@ -44,19 +40,18 @@ ClipHavoc is an autonomous AI-powered video editing system designed to ingest lo
 
 ## 2. Implemented Features & Milestones
 
-### Phase 1 & 2: Local & Stream Signal Analysis
-- [x] Stream metadata and DVR buffer scanning.
-- [x] Multiprocess segment extraction.
-- [x] Speech transcription with Whisper base model.
-- [x] Facecam and gameplay bounding box detection.
+### Core Production Engine (`workflow/run_mode.py`)
+- [x] **4 Production Modes**: `stream_clip`, `npc_chaos`, `faceless_guide`, and `comparison_split` emitting unified `remotion/public/job` + `output/shorts/*.manifest.json` drafts.
+- [x] **Auto English / Hinglish Caption Routing**: Automatic language classification (`spoken_language=auto`), 5-layer Hinglish transliteration/repair + permanent glossary lock, optional Oriserve CT2 direct Hinglish model, and `.srt` export.
+- [x] **Local Qwen3-TTS Voiceover Cloning**: Isolated subprocess synthesis (`qwen_clone_worker.py`) with strict fail-fast error handling (`--dry-run-tts` required for synthetic timing placeholders).
 
-### Phase 3: Viral Short Creation & Audio Mixing
-- [x] Prominent Text Hook: High-contrast pill container with neon outline and bright yellow typography.
-- [x] Audio SFX palette: `whoosh.wav`, `impact_boom.wav`, `bell_ding.wav`, `pop.wav`, `riser.wav`.
-- [x] Trending BGM ducking: Mixed at -24 to -26 dB to prevent audio overlap or dialogue masking.
-- [x] Dynamic Zooms: Smooth sine-curve zoom-in and zoom-out transitions on high-intensity reactions.
-- [x] Broadcast compliance: EBU R128 `-14.0 LUFS` loudness normalization.
+### Browser Studio, Queueing & Publishing
+- [x] **Draft-First Studio UI (`studio/`)**: Live 60fps Canvas 2D preview (`CanvasPreview.tsx`), facecam/gameplay crop boxes (`split_50_50`, `split_30_70`, `split_42_58`, `full_game`, `full_cam`, `blurred_pillarbox`), In/Out trim, dead-air cuts, inline caption editing, and audio QA banners.
+- [x] **Hardened SQLite WAL Job Queue**: Process-wide GPU/Remotion semaphore, per-stage subprocess watchdogs, and cancellable re-export process trees.
+- [x] **Publish Portal (`workflow/core/publisher.py`)**: Per-platform spacing, rolling 24h limits, OAuth CSRF state validation, streamed uploads, and Dry-Run (`dry_run_ok`) testing.
+- [x] **Broadcast Audio & QC**: `-14.0 LUFS` EBU R128 loudness normalization, pre-limiter gain staging, FPS/stream QC (`workflow/verify_render.py`), and safe storage cleanup (`workflow/core/storage_cleaner.py`).
 
-### Extensible Skills & Workflows
-- **Skill Definition**: `.agents/skills/viral-short-creation/SKILL.md`
-- **Workflow Module**: `workflow/viral_short_pipeline.py`
+### Legacy / Standalone Utilities
+- **Canonical Entrypoint**: `workflow/run_mode.py` and `workflow/studio_server.py`
+- **Legacy FFmpeg Pipeline & Longform**: `workflow/viral_short_pipeline.py`, `workflow/longform_builder.py`, `workflow/zernio_publish.py`
+- **Agent Skill Definition**: `.agents/skills/viral-short-creation/SKILL.md`

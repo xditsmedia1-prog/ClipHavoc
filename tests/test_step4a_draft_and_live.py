@@ -253,7 +253,7 @@ class TestStep4ADraftAndLive(unittest.TestCase):
                     f,
                 )
 
-            def fake_remotion(_props, out_mp4):
+            def fake_remotion(_props, out_mp4, **_kw):
                 shutil.copy2(raw_clip, out_mp4)
                 return out_mp4
 

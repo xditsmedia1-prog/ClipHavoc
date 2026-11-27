@@ -40,7 +40,7 @@ from workflow.media_utils import (
 # ---------------------------------------------------------------------------
 
 def generate_vice_city_overlay(
-    out_path: str = r"c:\gta clip\assets\overlays\vice_city_light_overlay_1080p.png",
+    out_path: Optional[str] = None,
     width: int = 1920,
     height: int = 1080,
     neon_opacity: float = 0.10,
@@ -53,6 +53,8 @@ def generate_vice_city_overlay(
     - Gentle outer edge vignette framing the 16:9 gameplay.
     - Central action and streamer facecam remain 100% crystal clear.
     """
+    if not out_path:
+        out_path = os.path.join(_REPO_ROOT, "assets", "overlays", "vice_city_light_overlay_1080p.png")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     if os.path.isfile(out_path):
         return out_path
@@ -199,7 +201,7 @@ def create_reaction_compilation(
     clip_specs: List[Dict[str, Any]],
     teaser_spec: Dict[str, Any],
     temp_dir: str,
-    whoosh_sfx_path: str = r"c:\gta clip\assets\sfx\whoosh.wav"
+    whoosh_sfx_path: Optional[str] = None
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """
     Trim, assemble, and prepare the 5 reaction segments + 2.0s cold-open teaser.
@@ -207,6 +209,8 @@ def create_reaction_compilation(
     - Path to intermediate concatenated raw video/audio file.
     - Global timeline words list for continuous ASS captioning.
     """
+    if not whoosh_sfx_path:
+        whoosh_sfx_path = os.path.join(_REPO_ROOT, "assets", "sfx", "whoosh.wav")
     os.makedirs(temp_dir, exist_ok=True)
     concat_list_path = os.path.join(temp_dir, "concat_list.txt")
 
@@ -359,9 +363,9 @@ def render_longform_master(
     concat_video_path: str,
     ass_subtitles_path: str,
     output_path: str,
-    bgm_path: str = r"c:\gta clip\assets\bgm\trending_groove.wav",
-    light_overlay_path: str = r"c:\gta clip\assets\overlays\vice_city_light_overlay_1080p.png",
-    whoosh_sfx_path: str = r"c:\gta clip\assets\sfx\whoosh.wav",
+    bgm_path: Optional[str] = None,
+    light_overlay_path: Optional[str] = None,
+    whoosh_sfx_path: Optional[str] = None,
     teaser_duration: float = 2.0,
     bgm_volume_db: float = -25.0,
     target_lufs: float = -14.0
@@ -379,6 +383,12 @@ def render_longform_master(
        - FFmpeg sidechaincompress automatically ducks BGM when streamer screams/speaks.
        - Master normalized to -14 LUFS (EBU R128).
     """
+    if not bgm_path:
+        bgm_path = os.path.join(_REPO_ROOT, "assets", "bgm", "trending_groove.wav")
+    if not light_overlay_path:
+        light_overlay_path = os.path.join(_REPO_ROOT, "assets", "overlays", "vice_city_light_overlay_1080p.png")
+    if not whoosh_sfx_path:
+        whoosh_sfx_path = os.path.join(_REPO_ROOT, "assets", "sfx", "whoosh.wav")
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     media_info = probe_media(concat_video_path)
     total_dur = media_info.get("duration", 120.0) or 120.0
@@ -541,11 +551,11 @@ def build_jynxzi_gta6_compilation(
     """Build the complete 2-minute GTA 6 compilation from downloaded peaks."""
     if output_video is None:
         if edition in ("speed", "ishowspeed"):
-            output_video = r"c:\gta clip\output\longform\speed_gta6_2min.mp4"
+            output_video = os.path.join(_REPO_ROOT, "output", "longform", "speed_gta6_2min.mp4")
         elif edition == "day2":
-            output_video = r"c:\gta clip\output\longform\jynxzi_gta6_day2_2min.mp4"
+            output_video = os.path.join(_REPO_ROOT, "output", "longform", "jynxzi_gta6_day2_2min.mp4")
         else:
-            output_video = r"c:\gta clip\output\longform\jynxzi_gta6_2min.mp4"
+            output_video = os.path.join(_REPO_ROOT, "output", "longform", "jynxzi_gta6_2min.mp4")
 
     temp_dir = os.path.join(os.path.dirname(os.path.abspath(output_video)), f"_temp_longform_{edition}")
     output_dir = os.path.dirname(os.path.abspath(output_video))
@@ -554,7 +564,7 @@ def build_jynxzi_gta6_compilation(
 
     # 1. Generate Vice City Light Overlay PNG
     overlay_path = generate_vice_city_overlay(
-        r"c:\gta clip\assets\overlays\vice_city_light_overlay_1080p.png"
+        os.path.join(_REPO_ROOT, "assets", "overlays", "vice_city_light_overlay_1080p.png")
     )
 
     if edition in ("speed", "ishowspeed"):
@@ -562,35 +572,35 @@ def build_jynxzi_gta6_compilation(
         clip_specs = [
             {
                 "name": "Peak 1: Convenience Store Duffel Bag Robbery",
-                "file": r"c:\gta clip\output\candidates\speed_cand_store.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "speed_cand_store.mp4"),
                 "start": 0.0,
                 "duration": 27.0,
                 "punch_in": True
             },
             {
                 "name": "Peak 2: Vice City Boat Cruise & Biplane Flight",
-                "file": r"c:\gta clip\output\candidates\speed_cand_boat.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "speed_cand_boat.mp4"),
                 "start": 3.0,
                 "duration": 24.0,
                 "punch_in": False
             },
             {
                 "name": "Peak 3: Everglades Swamp Dock Shotgun Encounter",
-                "file": r"c:\gta clip\output\candidates\speed_cand_shotgun.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "speed_cand_shotgun.mp4"),
                 "start": 0.0,
                 "duration": 26.0,
                 "punch_in": True
             },
             {
                 "name": "Peak 4: Armored Truck Police Shootout & Rage",
-                "file": r"c:\gta clip\output\candidates\speed_cand_truck.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "speed_cand_truck.mp4"),
                 "start": 0.0,
                 "duration": 25.0,
                 "punch_in": True
             },
             {
                 "name": "Peak 5: Smuggler Hangar & Kingfisher Plane Inspection",
-                "file": r"c:\gta clip\output\candidates\speed_cand_shipyard.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "speed_cand_shipyard.mp4"),
                 "start": 0.0,
                 "duration": 26.0,
                 "punch_in": False
@@ -599,7 +609,7 @@ def build_jynxzi_gta6_compilation(
         # Teaser: 2.0-second cold-open from Armored Truck Police Shootout
         teaser_spec = {
             "name": "Teaser: Armored Truck Shootout Scream",
-            "file": r"c:\gta clip\output\candidates\speed_cand_truck.mp4",
+            "file": os.path.join(_REPO_ROOT, "output", "candidates", "speed_cand_truck.mp4"),
             "start": 13.5,
             "duration": 2.0
         }
@@ -639,35 +649,35 @@ def build_jynxzi_gta6_compilation(
         clip_specs = [
             {
                 "name": "Peak 1: The Dock Gym Bench Press",
-                "file": r"c:\gta clip\output\candidates\day2_gym.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "day2_gym.mp4"),
                 "start": 4.5,
                 "duration": 29.5,
                 "punch_in": True
             },
             {
                 "name": "Peak 2: Vice City Supercar Highway Cruise",
-                "file": r"c:\gta clip\output\candidates\day2_supercar_test.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "day2_supercar_test.mp4"),
                 "start": 8.0,
                 "duration": 28.0,
                 "punch_in": False
             },
             {
                 "name": "Peak 3: Convenience Store Encounter",
-                "file": r"c:\gta clip\output\candidates\day2_robbery.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "day2_robbery.mp4"),
                 "start": 15.0,
                 "duration": 22.0,
                 "punch_in": False
             },
             {
                 "name": "Peak 4: Crop Duster Flight & Crash Landing",
-                "file": r"c:\gta clip\output\candidates\day2_plane.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "day2_plane.mp4"),
                 "start": 13.5,
                 "duration": 25.5,
                 "punch_in": True
             },
             {
                 "name": "Peak 5: Everglades Alligator Dock Confrontation",
-                "file": r"c:\gta clip\output\candidates\jynx_peak_5.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "jynx_peak_5.mp4"),
                 "start": 2.0,
                 "duration": 22.0,
                 "punch_in": True
@@ -676,7 +686,7 @@ def build_jynxzi_gta6_compilation(
         # Teaser: 2.0-second cold-open from Plane Crash Explosion
         teaser_spec = {
             "name": "Teaser: Crop Duster Explosion",
-            "file": r"c:\gta clip\output\candidates\day2_plane.mp4",
+            "file": os.path.join(_REPO_ROOT, "output", "candidates", "day2_plane.mp4"),
             "start": 26.5,
             "duration": 2.0
         }
@@ -716,35 +726,35 @@ def build_jynxzi_gta6_compilation(
         clip_specs = [
             {
                 "name": "Peak 1: Vice City Getaway & Explosion",
-                "file": r"c:\gta clip\output\candidates\jynxzi_gta6_real_gameplay.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "jynxzi_gta6_real_gameplay.mp4"),
                 "start": 0.0,
                 "duration": 27.0,
                 "punch_in": False
             },
             {
                 "name": "Peak 2: Jason Balcony Encounter",
-                "file": r"c:\gta clip\output\candidates\jynx_peak_2.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "jynx_peak_2.mp4"),
                 "start": 0.0,
                 "duration": 24.0,
                 "punch_in": False
             },
             {
                 "name": "Peak 3: What In The Cosmos",
-                "file": r"c:\gta clip\output\candidates\jynx_peak_3.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "jynx_peak_3.mp4"),
                 "start": 8.0,
                 "duration": 20.0,
                 "punch_in": True
             },
             {
                 "name": "Peak 4: Mariana Hoops Basketball Shot",
-                "file": r"c:\gta clip\output\candidates\jynx_peak_4.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "jynx_peak_4.mp4"),
                 "start": 4.0,
                 "duration": 23.0,
                 "punch_in": False
             },
             {
                 "name": "Peak 5: Everglades Alligator Dock Confrontation",
-                "file": r"c:\gta clip\output\candidates\jynx_peak_5.mp4",
+                "file": os.path.join(_REPO_ROOT, "output", "candidates", "jynx_peak_5.mp4"),
                 "start": 2.0,
                 "duration": 25.0,
                 "punch_in": True
@@ -752,7 +762,7 @@ def build_jynxzi_gta6_compilation(
         ]
         teaser_spec = {
             "name": "Teaser: Redneck Confrontation",
-            "file": r"c:\gta clip\output\candidates\jynx_peak_5.mp4",
+            "file": os.path.join(_REPO_ROOT, "output", "candidates", "jynx_peak_5.mp4"),
             "start": 14.2,
             "duration": 2.0
         }
@@ -807,9 +817,9 @@ def build_jynxzi_gta6_compilation(
         concat_video_path=concat_video,
         ass_subtitles_path=ass_path,
         output_path=output_video,
-        bgm_path=r"c:\gta clip\assets\bgm\trending_groove.wav",
+        bgm_path=os.path.join(_REPO_ROOT, "assets", "bgm", "trending_groove.wav"),
         light_overlay_path=overlay_path,
-        whoosh_sfx_path=r"c:\gta clip\assets\sfx\whoosh.wav",
+        whoosh_sfx_path=os.path.join(_REPO_ROOT, "assets", "sfx", "whoosh.wav"),
         teaser_duration=2.0,
         bgm_volume_db=-25.0,
         target_lufs=-14.0

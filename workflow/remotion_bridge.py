@@ -10,7 +10,7 @@ import json
 import logging
 import shutil
 import subprocess
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Callable
 import numpy as np
 
 logger = logging.getLogger(__name__)
@@ -572,6 +572,7 @@ def build_clip_manifest(
     repo_root: Optional[str] = None,
     caption_route: Optional[str] = None,
     detected_language: Optional[str] = None,
+    duration_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -605,7 +606,7 @@ def build_clip_manifest(
 
     # Probe clip details
     probe = probe_media(source_clip_path)
-    dur = float(probe.get("duration", 30.0) or 30.0)
+    dur = float(duration_override) if (duration_override is not None and float(duration_override) > 0) else float(probe.get("duration", 30.0) or 30.0)
     w_src = float(probe.get("width", 1920) or 1920)
     h_src = float(probe.get("height", 1080) or 1080)
 
@@ -986,6 +987,13 @@ def build_clip_manifest(
             shutil.copy2(bottom_s, dest_b)
             processed_comparison["bottomSrc"] = f"job/{dest_b_name}"
 
+        comp_tts = processed_comparison.get("ttsAudio")
+        if comp_tts and os.path.isfile(comp_tts):
+            dest_ct_name = f"{clean_stem}_comp_tts.wav"
+            dest_ct = os.path.join(eff_job_dir, dest_ct_name)
+            shutil.copy2(comp_tts, dest_ct)
+            processed_comparison["ttsAudio"] = f"job/{dest_ct_name}"
+
     eff_trim_in = round(max(0.0, float(trim_start_sec or 0.0)), 2)
     eff_trim_out = round(float(trim_end_sec), 2) if (trim_end_sec is not None and float(trim_end_sec) > 0) else round(dur, 2)
     eff_pacing = pacing_mode if pacing_mode in ("raw", "normal", "tight") else "normal"
@@ -1052,7 +1060,8 @@ def render_with_remotion(
     manifest_path: str,
     output_mp4: str,
     composition_id: str = "ClipHavocShort",
-    timeout_sec: int = 600
+    timeout_sec: int = 600,
+    proc_cb: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> str:
     """
     Renders the composition via Remotion CLI:
@@ -1084,17 +1093,24 @@ def render_with_remotion(
     render_env["NODE_OPTIONS"] = "--max-old-space-size=8192"
 
     print(f"\n[remotion:render] Executing Remotion render command:\n{' '.join(cmd)}")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=REMOTION_DIR,
-        env=render_env,
-        shell=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    popen_kw: Dict[str, Any] = {
+        "cwd": REMOTION_DIR,
+        "env": render_env,
+        "shell": False,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(cmd, **popen_kw)
+    if proc_cb is not None:
+        try:
+            proc_cb(proc)
+        except Exception:
+            pass
     collected_output = []
     try:
         for line in proc.stdout:
@@ -1106,6 +1122,12 @@ def render_with_remotion(
     except Exception as e:
         proc.kill()
         raise e
+    finally:
+        if proc_cb is not None:
+            try:
+                proc_cb(None)
+            except Exception:
+                pass
 
     if proc.returncode != 0:
         tail = "".join(collected_output[-25:])

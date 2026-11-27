@@ -30,6 +30,7 @@ Clean-Room FastAPI + Uvicorn Backend for ClipHavoc Studio:
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Dict, List, Optional
 
@@ -90,6 +92,7 @@ from workflow.core.publisher import (
     test_instagram_connection,
     test_webhook_connection,
     test_youtube_connection,
+    verify_and_consume_youtube_oauth_state,
 )
 from workflow.core.storage_cleaner import (
     _all_manifests_refs,
@@ -639,6 +642,7 @@ def _execute_reexport_job(
     progress_cb: Callable[..., None],
     is_cancelled_cb: Callable[[], bool],
     repo_root: str = _REPO_ROOT,
+    proc_cb: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> Dict[str, Any]:
     payload = job.get("payload") or {}
     clip_id = _clean_id(str(payload.get("clip_id") or ""))
@@ -719,7 +723,7 @@ def _execute_reexport_job(
     final_mp4 = os.path.join(shorts_dir, f"{clip_id}.mp4")
 
     progress_cb(stage="Remotion", progress=0.35, log_line=f"[reexport] Rendering {clip_id} via Remotion (0 Whisper/yt-dlp)...")
-    render_with_remotion(render_props_path, raw_mp4)
+    render_with_remotion(render_props_path, raw_mp4, proc_cb=proc_cb)
 
     if is_cancelled_cb():
         return {"cancelled": True}
@@ -732,6 +736,13 @@ def _execute_reexport_job(
     export_srt(paced_words or manifest.get("words") or [], srt_path)
 
     manifest["status"] = "exported"
+    manifest["audioQa"] = {
+        "status": qa_result.get("status", "PASS"),
+        "integrated_lufs": qa_result.get("integrated_lufs"),
+        "true_peak_dbtp": qa_result.get("true_peak_dbtp"),
+        "lra_lu": qa_result.get("lra_lu"),
+        "warnings": qa_result.get("warnings") or [],
+    }
     _atomic_write_json(manifest_path, manifest)
 
     sheet_url = None
@@ -871,6 +882,10 @@ class WatchVodPayload(BaseModel):
     prepare_only: bool = True
 
 
+class WatchStopPayload(BaseModel):
+    watch_id: Optional[str] = None
+
+
 class SettingsUpdatePayload(BaseModel):
     default_cookie_browser: Optional[str] = None
     words_to_avoid: Optional[str] = None
@@ -948,7 +963,16 @@ def create_app(
                 start_worker=start_workers,
                 recover_stale=True,
                 repo_root=repo_root,
-                reexport_handler=reexport_handler or (lambda j, pcb, icb: _execute_reexport_job(j, pcb, icb, repo_root)),
+                reexport_handler=reexport_handler
+                or (
+                    lambda j, pcb, icb: _execute_reexport_job(
+                        j,
+                        pcb,
+                        icb,
+                        repo_root,
+                        proc_cb=lambda p, _jid=j["id"]: get_queue().register_active_proc(_jid, p),
+                    )
+                ),
                 pipeline_runner_fn=pipeline_runner_fn,
             )
             queue_ref["q"] = jq
@@ -1075,7 +1099,10 @@ def create_app(
     @application.post("/api/jobs/{job_id}/retry")
     def api_retry_job(job_id: str):
         jq = get_queue()
-        job = jq.retry_job(job_id)
+        try:
+            job = jq.retry_job(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         if not job:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
         return {"status": "ok", "job": job}
@@ -1255,7 +1282,8 @@ def create_app(
             "disk_mb": fp["own_mb"],
             "raw_shared": fp["shared_with_other_clips"],
             "unreferenced_raw_mb": fp["unreferenced_raw_mb"],
-            "audio_qa": meta.get("audio_qa") if isinstance(meta, dict) else None,
+            "audio_qa": (meta.get("audio_qa") if isinstance(meta, dict) and meta.get("audio_qa") else None)
+            or (data.get("audioQa") if isinstance(data.get("audioQa"), dict) else None),
             "game_badge": data.get("gameBadge", ""),
             "modified_at": iso_time,
             "modified_timestamp": mtime,
@@ -1430,6 +1458,13 @@ def create_app(
     live_watchers: Dict[str, Dict[str, Any]] = {}
     live_watchers_lock = threading.Lock()
 
+    def _serialize_watchers() -> List[Dict[str, Any]]:
+        with live_watchers_lock:
+            return [
+                {k: v for k, v in w.items() if k != "stop_event"}
+                for w in live_watchers.values()
+            ]
+
     @application.get("/api/live")
     def api_list_live_streams(
         game: str = Query(default=""),
@@ -1443,8 +1478,7 @@ def create_app(
             cache_path=radar_cache_file,
             watchlist_path=watchlist_file,
         )
-        with live_watchers_lock:
-            data["watchers"] = list(live_watchers.values())
+        data["watchers"] = _serialize_watchers()
         return data
 
     @application.get("/api/live/watchlist")
@@ -1499,25 +1533,33 @@ def create_app(
             }
 
         # Watch active stream and auto-queue Draft batch once stream ends -> VOD
-        import uuid as _uuid
-
-        watch_id = f"watch_{int(time.time())}_{_uuid.uuid4().hex[:6]}"
+        watch_id = f"watch_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        stop_evt = threading.Event()
+        max_ttl_sec = 6.0 * 3600.0
         watcher_info: Dict[str, Any] = {
             "watch_id": watch_id,
             "url": url,
             "streamer": payload.streamer or "",
             "status": "watching",
             "created_at": time.time(),
+            "expires_at": time.time() + max_ttl_sec,
+            "error_count": 0,
             "job_id": None,
+            "stop_event": stop_evt,
         }
         with live_watchers_lock:
             live_watchers[watch_id] = watcher_info
 
         def _watch_until_end() -> None:
-            while True:
-                time.sleep(60.0)
+            while not stop_evt.wait(timeout=60.0):
+                if time.time() >= watcher_info["expires_at"]:
+                    with live_watchers_lock:
+                        watcher_info["status"] = "expired"
+                    return
                 try:
                     meta = probe_youtube_metadata(url, reject_live=False, stall_timeout_sec=30.0)
+                    with live_watchers_lock:
+                        watcher_info["error_count"] = 0
                     is_still_live = bool(meta.get("is_live")) or str(meta.get("live_status", "")).lower() == "is_live"
                     if not is_still_live:
                         jq = get_queue()
@@ -1542,9 +1584,42 @@ def create_app(
                 except Exception as exc:
                     with live_watchers_lock:
                         watcher_info["last_error"] = str(exc)
+                        watcher_info["error_count"] = int(watcher_info.get("error_count", 0)) + 1
+                        if watcher_info["error_count"] >= 5:
+                            watcher_info["status"] = "stopped_error"
+                            return
 
         threading.Thread(target=_watch_until_end, daemon=True, name=watch_id).start()
-        return {"ok": True, "action": "auto_clip_on_end", "watcher": watcher_info}
+        return {
+            "ok": True,
+            "action": "auto_clip_on_end",
+            "watcher": {k: v for k, v in watcher_info.items() if k != "stop_event"},
+        }
+
+    @application.post("/api/live/watch/stop")
+    def api_stop_live_watch(payload: Optional[WatchStopPayload] = None):
+        target_id = (payload.watch_id if payload else None) or ""
+        target_id = target_id.strip()
+        stopped_ids: List[str] = []
+        with live_watchers_lock:
+            if target_id:
+                w = live_watchers.get(target_id)
+                if not w:
+                    raise HTTPException(status_code=404, detail=f"Watcher '{target_id}' not found")
+                evt = w.get("stop_event")
+                if evt is not None:
+                    evt.set()
+                w["status"] = "stopped"
+                stopped_ids.append(target_id)
+            else:
+                for wid, w in live_watchers.items():
+                    evt = w.get("stop_event")
+                    if evt is not None:
+                        evt.set()
+                    if w.get("status") == "watching":
+                        w["status"] = "stopped"
+                        stopped_ids.append(wid)
+        return {"ok": True, "stopped": stopped_ids, "watchers": _serialize_watchers()}
 
     # -----------------------------------------------------------------------
     # 4. Creators Layout & Glossary & Presets & Settings
@@ -1844,13 +1919,32 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     @application.get("/api/publish/youtube/callback", include_in_schema=False)
-    def api_publish_youtube_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None):
+    def api_publish_youtube_callback(
+        request: Request,
+        code: Optional[str] = None,
+        state: Optional[str] = None,
+        error: Optional[str] = None,
+        error_description: Optional[str] = None,
+    ):
         if error:
-            html = (
+            safe_err = html.escape(str(error), quote=True)
+            safe_desc = html.escape(str(error_description or ""), quote=True)
+            desc_html = f"<p>{safe_desc}</p>" if safe_desc else ""
+            html_body = (
                 "<html><body style='background:#09090B;color:#FCA5A5;font-family:sans-serif;padding:40px;'>"
-                f"<h2>YouTube OAuth Failed</h2><p>{error}</p></body></html>"
+                f"<h2>YouTube OAuth Failed</h2><p>{safe_err}</p>{desc_html}</body></html>"
             )
-            return Response(content=html, media_type="text/html", status_code=400)
+            return Response(content=html_body, media_type="text/html", status_code=400)
+
+        state_ok, state_reason = verify_and_consume_youtube_oauth_state(state, repo_root=repo_root)
+        if not state_ok:
+            safe_reason = html.escape(state_reason, quote=True)
+            html_body = (
+                "<html><body style='background:#09090B;color:#FCA5A5;font-family:sans-serif;padding:40px;'>"
+                f"<h2>YouTube OAuth Blocked</h2><p>{safe_reason}</p></body></html>"
+            )
+            return Response(content=html_body, media_type="text/html", status_code=400)
+
         if not code:
             raise HTTPException(status_code=400, detail="Missing authorization code")
 
@@ -1864,21 +1958,23 @@ def create_app(
                 msg = chk.get("message", msg)
             except Exception as exc:
                 logger.debug("YouTube connection verification after OAuth callback failed: %s", exc)
-            html = (
+            safe_msg = html.escape(str(msg), quote=True)
+            html_body = (
                 "<html><body style='background:#09090B;color:#E4E4E7;font-family:sans-serif;padding:40px;'>"
                 "<h2 style='color:#34D399;'>YouTube Connected</h2>"
-                f"<p>{msg}</p>"
+                f"<p>{safe_msg}</p>"
                 "<p>You can close this window and click Refresh in ClipHavoc Studio.</p>"
                 "<script>if(window.opener){window.opener.postMessage({type:'cliphavoc_yt_connected'},'*');}</script>"
                 "</body></html>"
             )
-            return Response(content=html, media_type="text/html")
+            return Response(content=html_body, media_type="text/html")
         except Exception as exc:
-            html = (
+            safe_exc = html.escape(str(exc), quote=True)
+            html_body = (
                 "<html><body style='background:#09090B;color:#FCA5A5;font-family:sans-serif;padding:40px;'>"
-                f"<h2>Token Exchange Error</h2><pre>{exc}</pre></body></html>"
+                f"<h2>Token Exchange Error</h2><pre>{safe_exc}</pre></body></html>"
             )
-            return Response(content=html, media_type="text/html", status_code=500)
+            return Response(content=html_body, media_type="text/html", status_code=500)
 
     @application.get("/api/publish/queue")
     def api_publish_list_queue(limit: int = Query(default=100, ge=1, le=500)):
@@ -1940,7 +2036,12 @@ def create_app(
 
         mode = (payload.mode or "now").strip().lower()
         status_to_use = "draft" if mode == "draft" else "scheduled"
-        sched_epoch = _parse_schedule_epoch(payload.scheduled_at) if mode == "schedule" else None
+        if mode == "schedule":
+            if payload.scheduled_at is None or str(payload.scheduled_at).strip() == "":
+                raise HTTPException(status_code=400, detail="scheduled_at is required when mode is 'schedule'")
+            sched_epoch = _parse_schedule_epoch(payload.scheduled_at)
+        else:
+            sched_epoch = None
 
         pq = get_publish_queue()
         created: List[Dict[str, Any]] = []
@@ -1973,7 +2074,10 @@ def create_app(
     @application.post("/api/publish/queue/{pub_id}/cancel")
     def api_publish_cancel(pub_id: str):
         pq = get_publish_queue()
-        job = pq.cancel_job(pub_id)
+        try:
+            job = pq.cancel_job(pub_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         if not job:
             raise HTTPException(status_code=404, detail=f"Publish job '{pub_id}' not found")
         return {"status": "ok", "job": job}
@@ -1981,7 +2085,10 @@ def create_app(
     @application.post("/api/publish/queue/{pub_id}/retry")
     def api_publish_retry(pub_id: str):
         pq = get_publish_queue()
-        job = pq.retry_job(pub_id)
+        try:
+            job = pq.retry_job(pub_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         if not job:
             raise HTTPException(status_code=404, detail=f"Publish job '{pub_id}' not found")
         return {"status": "ok", "job": job}
@@ -1989,12 +2096,27 @@ def create_app(
     # -----------------------------------------------------------------------
     # 5. File Upload & HTTP Range Media Serving
     # -----------------------------------------------------------------------
+    ALLOWED_UPLOAD_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".m4a"}
+    MAX_UPLOAD_BYTES = int(os.getenv("CLIPHAVOC_MAX_UPLOAD_BYTES", str(2 * 1024 * 1024 * 1024)))
+    TMP_ALLOWED_MEDIA_EXTS = {
+        ".mp4", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".wav", ".mp3", ".m4a", ".srt",
+    }
+
     @application.post("/api/upload")
     async def api_upload(
         file: UploadFile = File(...),
         kind: str = Query(default="video"),
     ):
-        clean_name = re.sub(r"[^a-zA-Z0-9._\-]", "_", os.path.basename(file.filename or "upload.mp4"))
+        raw_name = os.path.basename(file.filename or "upload.mp4")
+        stem_raw, ext_raw = os.path.splitext(raw_name)
+        ext = ext_raw.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file extension '{ext or '(none)'}'. Allowed: {', '.join(sorted(ALLOWED_UPLOAD_EXTS))}",
+            )
+        clean_stem = re.sub(r"[^a-zA-Z0-9._\-]", "_", stem_raw).strip("._") or "upload"
+        clean_name = f"{clean_stem}_{uuid.uuid4().hex[:8]}{ext}"
         if kind == "voice":
             dest_dir = _voices_dir(repo_root)
         else:
@@ -2002,14 +2124,41 @@ def create_app(
         os.makedirs(dest_dir, exist_ok=True)
         dest_path = os.path.join(dest_dir, clean_name)
 
-        with open(dest_path, "wb") as buf:
-            shutil.copyfileobj(file.file, buf)
+        total_written = 0
+        chunk_size = 1024 * 1024
+        try:
+            with open(dest_path, "wb") as buf:
+                while True:
+                    chunk = await file.read(chunk_size)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Upload exceeds maximum limit ({MAX_UPLOAD_BYTES} bytes)",
+                        )
+                    buf.write(chunk)
+        except HTTPException:
+            try:
+                if os.path.isfile(dest_path):
+                    os.remove(dest_path)
+            except OSError:
+                pass
+            raise
+        except Exception as exc:
+            try:
+                if os.path.isfile(dest_path):
+                    os.remove(dest_path)
+            except OSError:
+                pass
+            raise HTTPException(status_code=500, detail=f"Failed writing upload: {exc}")
 
         return {
             "status": "ok",
             "filename": clean_name,
             "path": dest_path,
-            "size": os.path.getsize(dest_path),
+            "size": total_written,
             "kind": kind,
         }
 
@@ -2025,38 +2174,48 @@ def create_app(
         if folder not in folder_map:
             raise HTTPException(status_code=400, detail=f"Invalid media folder: {folder}")
 
-        base_dir = os.path.abspath(folder_map[folder])
-        resolved = os.path.abspath(os.path.join(base_dir, filepath))
+        base_dir = os.path.realpath(folder_map[folder])
+        resolved = os.path.realpath(os.path.join(base_dir, filepath))
         if not resolved.startswith(base_dir + os.sep) and resolved != base_dir:
             raise HTTPException(status_code=403, detail="Invalid media path")
+
+        ext = os.path.splitext(resolved)[1].lower()
+        if folder == "tmp":
+            rel_parts = os.path.relpath(resolved, base_dir).split(os.sep)
+            if any(part.lower() == "tokens" for part in rel_parts):
+                raise HTTPException(status_code=403, detail="Access to tokens directory denied")
+            if ext not in TMP_ALLOWED_MEDIA_EXTS:
+                raise HTTPException(status_code=403, detail="Media file type not permitted in tmp")
+
         if not os.path.isfile(resolved):
             raise HTTPException(status_code=404, detail=f"File not found: {filepath}")
 
         file_size = os.path.getsize(resolved)
-        ext = os.path.splitext(resolved)[1].lower()
         content_types = {
             ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
             ".webm": "video/webm",
             ".jpg": "image/jpeg",
             ".jpeg": "image/jpeg",
             ".png": "image/png",
+            ".webp": "image/webp",
             ".wav": "audio/wav",
             ".mp3": "audio/mpeg",
             ".m4a": "audio/mp4",
             ".json": "application/json",
+            ".srt": "text/plain; charset=utf-8",
             ".txt": "text/plain; charset=utf-8",
         }
         content_type = content_types.get(ext, "application/octet-stream")
 
         range_header = request.headers.get("Range")
-        if not range_header or ext not in (".mp4", ".webm", ".wav", ".mp3", ".m4a"):
+        if not range_header or ext not in (".mp4", ".mov", ".webm", ".wav", ".mp3", ".m4a"):
             return FileResponse(
                 resolved,
                 media_type=content_type,
                 headers={
                     "Accept-Ranges": "bytes",
                     "Content-Length": str(file_size),
-                    "Access-Control-Allow-Origin": "*",
                 },
             )
 
@@ -2091,7 +2250,6 @@ def create_app(
                 "Accept-Ranges": "bytes",
                 "Content-Length": str(length),
                 "Content-Type": content_type,
-                "Access-Control-Allow-Origin": "*",
             },
         )
 

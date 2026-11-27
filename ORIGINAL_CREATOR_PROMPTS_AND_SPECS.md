@@ -1,6 +1,6 @@
 # Original Creator Prompts & Viral Clipping Workflow Specifications
 
-This document contains every creator prompt, workflow instruction, and technical specification that drove the development of the autonomous viral shorts clipping engine in `c:\gta clip`.
+This document contains historical creator prompts, workflow instructions, and technical specifications from the original development of the autonomous viral shorts clipping engine in ClipHavoc.
 
 ---
 

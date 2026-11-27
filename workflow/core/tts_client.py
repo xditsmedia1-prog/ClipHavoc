@@ -283,7 +283,7 @@ def synthesize_story_beats(
 
         print(f"[tts_client:qwen3] Launching isolated voice clone worker: {cmd[0]} {cmd[1]}")
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=300)
             print(f"[tts_client:qwen3] Worker completed successfully. Output snippet:\n{proc.stdout[-300:].strip()}")
         except Exception as exc:
             print(f"[tts_client:qwen3:error] Voice cloning worker failed ({exc}). Falling back to Kokoro.")
@@ -336,13 +336,7 @@ def synthesize_story_beats(
                 item["words"] = words
                 results.append(item)
             else:
-                print(f"[tts_client:qwen3:warning] Raw WAV missing for {b_id}. Generating dry-run.")
-                wav_path, dur_sec, words = _generate_dry_run_voiceover(b_line, norm_wav)
-                item = dict(beat)
-                item["ttsAudio"] = wav_path
-                item["ttsDurationSec"] = dur_sec
-                item["words"] = words
-                results.append(item)
+                raise RuntimeError(f"Qwen3-TTS failed to produce output WAV for beat '{b_id}'")
 
         return results
 
@@ -356,6 +350,7 @@ def synthesize_story_beats(
             text=b_line,
             output_wav_path=out_wav,
             voice=voice,
+            force_dry_run=force_dry_run,
         )
         if glossary_dict:
             words = apply_glossary(words, glossary_dict)
@@ -442,7 +437,12 @@ def generate_voiceover(
                 print(f"[tts_client] Kokoro-FastAPI returned raw WAV: {output_wav_path} ({dur:.2f}s)")
                 return output_wav_path, dur, words
 
-    except Exception as e:
-        print(f"[tts_client:notice] TTS service offline ({endpoint}: {e}). Engaging dry-run fallback.")
+            raise RuntimeError(
+                f"Kokoro TTS returned unsupported response from {endpoint} (Content-Type: {content_type})"
+            )
 
-    return _generate_dry_run_voiceover(clean_text, output_wav_path, speed=speed)
+    except Exception as e:
+        raise RuntimeError(
+            f"TTS voiceover unavailable (Qwen3-TTS unavailable/failed and Kokoro offline at {endpoint}: {e}). "
+            "Configure Qwen3-TTS or Kokoro, or pass dry_run=True / --dry-run-tts."
+        ) from e

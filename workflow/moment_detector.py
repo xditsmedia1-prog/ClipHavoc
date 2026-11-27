@@ -1,5 +1,7 @@
 """
-Local Multi-Signal Moment Detection Engine for Long-Form Broadcasts and Gameplay VODs.
+[LEGACY / EXPERIMENTAL] Local Multi-Signal Moment Detection Engine for Long-Form Broadcasts and Gameplay VODs.
+NOTE: The canonical production pipeline uses `workflow/run_mode.py` + `workflow/core/audio_dsp.py` + `workflow/modes/`.
+This legacy utility remains for experimental multi-signal research and handles audio-only inputs safely.
 
 Detects high-energy, viral-worthy clips using 100% local signals:
 1. Audio Energy (1-sec sliding RMS / dBFS peak surges).
@@ -119,7 +121,7 @@ def compute_audio_energy_profile(
 
 def fetch_or_parse_live_chat(
     source_url_or_file: str,
-    output_dir: str = r"c:\gta clip\output"
+    output_dir: Optional[str] = None
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Parse live chat messages and compute chat velocity (messages per second).
@@ -130,6 +132,7 @@ def fetch_or_parse_live_chat(
         times: timestamps in seconds
         velocities: messages per second
     """
+    output_dir = output_dir or os.path.join(_REPO_ROOT, "output")
     # Check if a live_chat JSON file is directly provided or adjacent
     chat_file = None
     if os.path.isfile(source_url_or_file) and source_url_or_file.endswith(".json"):
@@ -145,7 +148,7 @@ def fetch_or_parse_live_chat(
     # If YouTube URL, first try fast live chat via YouTube Data API v3 if API key available
     if not chat_file and is_youtube_url(source_url_or_file):
         from dotenv import load_dotenv
-        load_dotenv(r"c:\gta clip\.env")
+        load_dotenv(os.path.join(_REPO_ROOT, ".env"))
         api_key = os.getenv("YOUTUBE_API_KEY")
         vid_id = extract_youtube_id(source_url_or_file)
         if api_key and vid_id:
@@ -357,7 +360,7 @@ def check_face_presence(
     end_sec: float,
     facecam_crop: Tuple[int, int, int, int] = (435, 615, 34, 288),
     sample_interval: float = 2.0,
-    cascade_path: str = r"c:\gta clip\assets\haarcascade_frontalface_default.xml"
+    cascade_path: Optional[str] = None
 ) -> float:
     """
     Sample streamer face presence every sample_interval seconds in facecam crop region
@@ -366,6 +369,7 @@ def check_face_presence(
         face_ratio (0.0 to 1.0): fraction of sampled frames containing a detected face.
         A ratio < 0.70 indicates streamer AFK, empty chair, or disabled webcam.
     """
+    cascade_path = cascade_path or os.path.join(_REPO_ROOT, "assets", "haarcascade_frontalface_default.xml")
     if not os.path.isfile(cascade_path):
         return 1.0  # Cascade unavailable, avoid false negative rejection
 
@@ -645,7 +649,7 @@ def generate_contact_sheet(
 def find_viral_moments(
     media_path: str,
     top_n: int = 3,
-    output_dir: str = r"c:\gta clip\output",
+    output_dir: Optional[str] = None,
     source_url: Optional[str] = None,
     moment_source: str = "combined",
     spoken_language: str = "auto",
@@ -661,6 +665,7 @@ def find_viral_moments(
     Main entry point for local moment detection across any video or audio stream.
     Supports chat burst velocity scoring, cutscene rejection, and multi-language spoken awareness.
     """
+    output_dir = output_dir or os.path.join(_REPO_ROOT, "output")
     os.makedirs(output_dir, exist_ok=True)
     candidates_dir = output_dir if output_dir.endswith("candidates") else os.path.join(output_dir, "candidates")
     os.makedirs(candidates_dir, exist_ok=True)
@@ -677,7 +682,8 @@ def find_viral_moments(
 
     info = probe_media(media_path)
     total_duration = info["duration"]
-    print(f"\n[moment_detector] Loaded Media: {os.path.basename(media_path)} ({total_duration:.1f}s, {info['width']}x{info['height']})")
+    has_video = bool((info.get("width") or 0) > 0 and (info.get("height") or 0) > 0 and info.get("video_codec"))
+    print(f"\n[moment_detector] Loaded Media: {os.path.basename(media_path)} ({total_duration:.1f}s, {info['width']}x{info['height']}, has_video={has_video})")
     print(f"[moment_detector] Config -> Moment Source: '{moment_source}', Spoken Language: '{spoken_language}', Min Speech Ratio: {min_speech_ratio*100:.0f}%")
 
     # 1. Extract 16kHz mono PCM directly via FFmpeg pipe (Zero PyAV)
@@ -721,13 +727,17 @@ def find_viral_moments(
                 print("[moment_detector] Notice: Live chat unavailable. Falling back cleanly to audio+speech energy.")
                 moment_source = "audio"
 
-    # 5. Extract Streamer Webcam Motion Energy (Cutscene & Inactive Streamer Gate)
-    print("[moment_detector] Extracting streamer webcam visual motion energy...")
-    motion_times, motion_vals = compute_webcam_motion_energy(media_path)
-    if len(motion_vals) > 0:
-        mean_m = float(np.mean(motion_vals))
-        max_m = float(np.max(motion_vals))
-        print(f"[moment_detector] Webcam Motion -> Mean: {mean_m:.1f}, Peak: {max_m:.1f}")
+    # 5. Extract Streamer Webcam Motion Energy (skip cleanly on audio-only inputs)
+    if has_video:
+        print("[moment_detector] Extracting streamer webcam visual motion energy...")
+        motion_times, motion_vals = compute_webcam_motion_energy(media_path)
+        if len(motion_vals) > 0:
+            mean_m = float(np.mean(motion_vals))
+            max_m = float(np.max(motion_vals))
+            print(f"[moment_detector] Webcam Motion -> Mean: {mean_m:.1f}, Peak: {max_m:.1f}")
+    else:
+        print("[moment_detector] Audio-only input detected; skipping webcam motion & visual face checks.")
+        motion_times, motion_vals = np.zeros(0), np.zeros(0)
 
     # 6. Ingest Heatmap Data (if available)
     heatmap_data = fetch_ytdlp_heatmap(source_url) if source_url else []
@@ -802,25 +812,26 @@ def find_viral_moments(
             print(f"[moment_detector] Skipping candidate at {t_peak:.1f}s: Long silence gap detected ({max_gap:.1f}s > 8.0s dead air - non-vocal filler)")
             continue
 
-        # 3. Streamer Face Presence Check (Reject AFK / Empty Chair / Hidden Webcam)
-        face_ratio = check_face_presence(media_path, start_sec, end_sec, facecam_crop=(435, 615, 34, 288), sample_interval=2.0)
-        if face_ratio < 0.70:
-            print(f"[moment_detector] Skipping candidate at {t_peak:.1f}s: Streamer face missing ({face_ratio*100:.0f}% < 70% threshold - streamer AFK / empty chair)")
-            continue
+        # 3. Streamer Face Presence Check (skip on audio-only inputs)
+        if has_video:
+            face_ratio = check_face_presence(media_path, start_sec, end_sec, facecam_crop=(435, 615, 34, 288), sample_interval=2.0)
+            if face_ratio < 0.70:
+                print(f"[moment_detector] Skipping candidate at {t_peak:.1f}s: Streamer face missing ({face_ratio*100:.0f}% < 70% threshold - streamer AFK / empty chair)")
+                continue
 
         # 4. Webcam Motion Check (Reject NPC Cutscenes / Streamer Inactive)
         cand_motion = 5.0
-        if len(motion_times) > 0:
+        if has_video and len(motion_times) > 0:
             mask = (motion_times >= start_sec) & (motion_times <= end_sec)
             if np.any(mask):
                 cand_motion = float(np.mean(motion_vals[mask]))
 
-        if cand_motion < 3.2:
+        if has_video and cand_motion < 3.2:
             print(f"[moment_detector] Skipping candidate at {t_peak:.1f}s: Streamer inactive / static webcam ({cand_motion:.1f} < 3.2 motion threshold - likely NPC cutscene)")
             continue
 
         # Scene Cuts within interval
-        scene_cuts = detect_scene_cuts(media_path, start_sec=start_sec, duration_sec=clip_dur, threshold=0.45)
+        scene_cuts = detect_scene_cuts(media_path, start_sec=start_sec, duration_sec=clip_dur, threshold=0.45) if has_video else []
 
         # Heatmap score
         heat_score = 0.0
@@ -843,13 +854,14 @@ def find_viral_moments(
         )
 
         contact_path = os.path.join(output_dir, f"contact_sheet_cand_{idx + 1}.jpg")
-        generate_contact_sheet(
-            media_path=media_path,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            output_path=contact_path,
-            num_frames=5
-        )
+        if has_video:
+            generate_contact_sheet(
+                media_path=media_path,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                output_path=contact_path,
+                num_frames=5
+            )
 
         reason_parts = [f"Energy: {dbfs_peak:.1f} dBFS (+{(dbfs_peak - mean_dbfs):.1f}dB)"]
         if c_peak > 0:
@@ -891,7 +903,8 @@ def find_viral_moments(
                 end_sec=c.end_sec,
                 output_path=clip_path
             )
-        else:
+            c.clip_path = clip_path
+        elif has_video:
             print(f"[moment_detector] Extracting candidate #{c.candidate_id} ({c.start_sec:.2f}s - {c.end_sec:.2f}s) -> {clip_path}...")
             slice_cmd = [
                 FFMPEG_BIN, "-y", "-v", "error",
@@ -914,7 +927,9 @@ def find_viral_moments(
                     clip_path
                 ]
                 subprocess.run(slice_cmd_fallback, check=True)
-        c.clip_path = clip_path
+            c.clip_path = clip_path
+        else:
+            c.clip_path = None
 
     manifest_path = os.path.join(candidates_dir, "candidates_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
@@ -930,7 +945,7 @@ def main():
     parser = argparse.ArgumentParser(description="Multi-Signal Local Viral Moment Detector (Chat + Audio + Cutscene Gate)")
     parser.add_argument("--input", "-i", required=True, help="Path to input video/audio file or stream URL")
     parser.add_argument("--top", "-n", type=int, default=3, help="Number of viral clips to extract (default: 3)")
-    parser.add_argument("--output-dir", "-o", default=r"c:\gta clip\output", help="Directory for output manifest and contact sheets")
+    parser.add_argument("--output-dir", "-o", default=os.path.join(_REPO_ROOT, "output"), help="Directory for output manifest and contact sheets")
     parser.add_argument("--url", help="Optional YouTube URL for live chat and heatmap correlation")
     parser.add_argument(
         "--moment-source",

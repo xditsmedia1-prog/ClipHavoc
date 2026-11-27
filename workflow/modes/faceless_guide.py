@@ -157,34 +157,55 @@ Return a JSON object with:
         except Exception as e:
             print(f"[faceless_guide] LLM planning failed ({e}). Using deterministic fallback.")
 
-    # High-retention deterministic fallback
+    # Neutral deterministic fallback grounded strictly in video metadata/chapters
     step_span = max(5.0, dur / 5.0)
+    if len(chapters) >= 2:
+        beats: List[Dict[str, Any]] = []
+        roles = ("hook", "step_1", "step_2", "payoff")
+        for idx, role in enumerate(roles):
+            ch = chapters[min(idx, len(chapters) - 1)]
+            ch_title = str(ch.get("title") or effective_topic).strip()
+            s_t = float(ch.get("start_time") or (idx * step_span))
+            e_t = float(ch.get("end_time") or (s_t + 5.5))
+            if e_t <= s_t + 1.0:
+                e_t = s_t + 5.5
+            beats.append(
+                {
+                    "id": f"beat_{idx + 1}",
+                    "role": role,
+                    "line": f"{effective_topic}: {ch_title}." if idx == 0 else f"Section {idx + 1}: {ch_title}.",
+                    "sourceStart": round(s_t, 2),
+                    "sourceEnd": round(min(s_t + 6.0, e_t), 2),
+                }
+            )
+        return beats
+
     return [
         {
             "id": "beat_1",
             "role": "hook",
-            "line": f"This hidden {effective_topic} trick changes everything in GTA.",
+            "line": f"Overview of {effective_topic} from {title}.",
             "sourceStart": 0.0,
             "sourceEnd": 4.5,
         },
         {
             "id": "beat_2",
             "role": "step_1",
-            "line": "First, make your way directly to this unmarked spot on the map.",
+            "line": f"Part one: key moment covering {effective_topic}.",
             "sourceStart": min(dur * 0.2, step_span),
             "sourceEnd": min(dur * 0.2, step_span) + 6.0,
         },
         {
             "id": "beat_3",
             "role": "step_2",
-            "line": "Here is the part most players miss: time it exactly before sunset.",
+            "line": f"Part two: continuing {title}.",
             "sourceStart": min(dur * 0.5, step_span * 2),
             "sourceEnd": min(dur * 0.5, step_span * 2) + 6.0,
         },
         {
             "id": "beat_4",
             "role": "payoff",
-            "line": "Boom. Unlimited payout instantly unlocked. Follow for more secret guides.",
+            "line": f"Final wrap-up on {effective_topic}.",
             "sourceStart": min(dur * 0.75, step_span * 3),
             "sourceEnd": min(dur * 0.75, step_span * 3) + 5.0,
         },

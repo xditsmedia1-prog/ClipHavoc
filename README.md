@@ -9,11 +9,11 @@ An open-source, clean-room Python + FFmpeg + Remotion pipeline paired with a loc
 | Capability | Details |
 | :--- | :--- |
 | **4 Production Modes** | `stream_clip` (audio/caption-first splits & blurred pillarbox), `npc_chaos` (in-game chaos bursts & cold opens), `faceless_guide` (4-beat AI-scripted guides + TTS), and `comparison_split` (locked 50/50 A/B comparison) via `workflow/run_mode.py`. |
-| **5-Layer Hinglish Captions** | Devanagari script gate (`\u0900-\u097F`) → deterministic transliterator (gaming loanwords + schwa deletion) → glossary alignment lock → LLM spelling repair with 6 timestamp/semantic validators → hard sanitizer & `snap_clean_end`. |
-| **Draft-First 60fps Studio** | Generate cheap multi-clip drafts (`--prepare-only --count N`), trim/split/drag captions & hook cards at 60fps in `@remotion/player`, edit words inline, inspect 5-panel safe-zone sheets, and bulk-clean temp media (`workflow/cleanup.py` or UI multi-select). |
-| **Multi-Game Live Radar** | `workflow/core/live_radar.py` monitors watched creators across games, filters live streams, and sends picks straight into the Clip Generator queue. |
-| **Publish Portal** | Local SQLite scheduler (`output/tmp/jobs.sqlite3`) with configurable per-platform spacing (`minutes_between_posts`) & rolling 24h cap (`daily_post_limit`) supporting **YouTube Shorts** (OAuth 2.0), **Instagram Reels** (Graph API), and **Webhook Bridge** (n8n, Make, Discord, custom). |
-| **Local Qwen3-TTS Cloning** | `workflow/core/tts_client.py` runs `Qwen3-TTS-12Hz` (`1.7B-Base` / `0.6B-Base`) in an isolated subprocess per script, releases 100% VRAM cleanly, aligns timestamps with Whisper, and falls back to Kokoro or silent dry-run WAVs. |
+| **Auto EN / Hinglish Captions** | `spoken_language=auto` routes clean English vs. Hinglish automatically: 5-layer Hinglish pipeline (Devanagari `\u0900-\u097F` gate → transliterator → permanent glossary lock → Gemini repair with validators → hard sanitizer) + optional **Oriserve Apex CT2** direct-Hinglish override (`HI2HINGLISH_MODEL`) and `.srt` sidecar export. |
+| **Draft-First 60fps Studio** | Generate cheap multi-clip drafts (`--prepare-only --count N`), inspect 60fps HTML5 **Canvas 2D** preview with 2-box facecam/gameplay cropping, In/Out trim, dead-air pacing (`raw`/`normal`/`tight`), `1.0x–1.25x` speed, inline word edits, 5-panel safe-zone sheets, and bulk temp cleanup (`workflow/cleanup.py` or UI multi-select). |
+| **Multi-Game Live Radar** | `workflow/core/live_radar.py` monitors watched creators across games, distinguishes live concurrent viewers from recent-VOD views, filters active streams, and records live segments or sends VODs into the Clip Generator queue. |
+| **Publish Portal** | Local SQLite scheduler (`output/tmp/jobs.sqlite3`) with configurable per-platform spacing (`minutes_between_posts`), rolling 24h cap (`daily_post_limit`), and Dry-Run preview (`dry_run_ok`) supporting **YouTube Shorts** (OAuth 2.0), **Instagram Reels** (Graph API), and **Webhook Bridge** (n8n, Make, Discord, custom). |
+| **Local Qwen3-TTS Cloning** | `workflow/core/tts_client.py` runs `Qwen3-TTS-12Hz` (`1.7B-Base` / `0.6B-Base`) in an isolated subprocess per script, releases 100% VRAM cleanly, falls back to Kokoro if configured, and aligns timestamps with Whisper (failing loudly unless `--dry-run-tts` is explicitly set). |
 
 ---
 
@@ -29,7 +29,7 @@ An open-source, clean-room Python + FFmpeg + Remotion pipeline paired with a loc
 1. **Double-click `ClipHavoc-Setup.bat`** (or run `.\scripts\install.ps1` in PowerShell):
    - Checks Python 3.10–3.12, Node.js >= 18, and FFmpeg (with `winget` prompts if missing).
    - Prompts for your AI cache drive/folder (defaults to `D:\ai-cache` if `D:` exists, or your repo drive) and sets `HF_HOME` and `TORCH_HOME` in `.env` + Windows User env vars so Whisper/PyTorch weights do not fill `C:`.
-   - Creates `.venv`, installs `requirements.txt` (`--no-cache-dir`), installs `remotion/` and `studio/` Node dependencies, builds `studio/dist`, copies `.env.example` → `.env` if absent, and optionally creates a Desktop shortcut.
+   - Creates `.venv`, installs `requirements.txt` (`--no-cache-dir`), installs `remotion/` (and verifies the Chromium Headless Shell via `npx.cmd remotion browser ensure`) and `studio/` Node dependencies, builds `studio/dist`, copies `.env.example` → `.env` if absent, and optionally creates a Desktop shortcut.
 2. **Add your keys in `.env`:**
    - At minimum, set `GEMINI_API_KEY` (or `GROQ_API_KEY` / local Ollama) for AI hook selection & edit actions, and `YOUTUBE_API_KEY` if you use Live Radar search.
 3. **Double-click `ClipHavoc-Start.bat`:**
@@ -80,7 +80,7 @@ Before deploying ClipHavoc in production, keep these real-world platform and lic
 .\.venv\Scripts\python.exe workflow/cleanup.py --list --orphans --dry-run
 
 # 6. Run the full clean-room unit test suite
-.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_step*.py" -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ---

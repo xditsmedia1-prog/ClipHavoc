@@ -160,6 +160,7 @@ export interface ClipSummary {
 
 export interface ClipManifest {
   status?: 'draft' | 'exported';
+  audioQa?: AudioQA | null;
   captionRoute?: string;
   detectedLanguage?: string;
   videoSrc?: string;
@@ -316,6 +317,7 @@ export interface LiveStreamItem {
   channel: string;
   game_tag: string;
   viewers: number;
+  viewers_is_concurrent?: boolean;
   thumbnail: string;
   url: string;
   started_at: string;
@@ -348,7 +350,7 @@ export interface LiveRadarResponse {
 
 export type PublishPlatformId = 'youtube' | 'instagram' | 'webhook';
 
-export type PublishStatusId = 'draft' | 'scheduled' | 'uploading' | 'published' | 'failed' | 'canceled';
+export type PublishStatusId = 'draft' | 'scheduled' | 'uploading' | 'published' | 'dry_run_ok' | 'failed' | 'canceled';
 
 export interface PublishAccountInfo {
   platform: PublishPlatformId;

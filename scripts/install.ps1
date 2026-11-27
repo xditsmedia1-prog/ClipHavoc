@@ -328,16 +328,20 @@ Write-Step "5/6" "Installing Remotion & Studio Node dependencies..."
 $remotionDir = Join-Path $RepoRoot "remotion"
 Push-Location $remotionDir
 try {
-    Write-Step "NPM" "Installing Remotion dependencies (npm.cmd install)..."
+    Write-Step "NPM" "Installing Remotion dependencies..."
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $npmCmd.Source install
+        if (Test-Path (Join-Path $remotionDir "package-lock.json")) {
+            & $npmCmd.Source ci
+        } else {
+            & $npmCmd.Source install
+        }
         $npmExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
-    if ($npmExit -ne 0) { throw "npm.cmd install failed in remotion/." }
+    if ($npmExit -ne 0) { throw "npm dependency install failed in remotion/." }
 
     Write-Step "BROWSER" "Ensuring Remotion Chrome Headless Shell (npx.cmd remotion browser ensure)..."
     $prevEap = $ErrorActionPreference

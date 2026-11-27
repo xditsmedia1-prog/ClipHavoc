@@ -69,6 +69,8 @@ const statusPillClass = (status: PublishJobRecord['status']) => {
   switch (status) {
     case 'published':
       return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+    case 'dry_run_ok':
+      return 'bg-teal-500/15 text-teal-300 border-teal-500/40';
     case 'uploading':
       return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
     case 'scheduled':

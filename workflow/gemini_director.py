@@ -2,7 +2,7 @@ r"""
 workflow/gemini_director.py
 
 Google Gemini AI Director for High-Retention Gaming Shorts:
-- Uses google-genai SDK + python-dotenv (GEMINI_API_KEY from C:\gta clip\.env).
+- Uses google-genai SDK + python-dotenv (GEMINI_API_KEY from repo .env).
 - Model priority chain: gemini-3.8-flash FIRST, followed by active free-tier models:
   gemini-3-flash, gemini-2.5-flash, gemini-2.5-flash-lite (no deprecated 404 models).
 - Anti-hang resilience: 25s HTTP options timeout + 30s Python concurrent.futures thread timeout per model.

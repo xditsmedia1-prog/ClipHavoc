@@ -21,6 +21,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -36,7 +37,7 @@ DEFAULT_JOBS_DB_PATH = os.path.join(_REPO_ROOT, "output", "tmp", "jobs.sqlite3")
 DEFAULT_TOKENS_DIR = os.path.join(_REPO_ROOT, "output", "tmp", "tokens")
 
 PUBLISH_PLATFORMS = ("youtube", "instagram", "webhook")
-PUBLISH_STATUSES = ("draft", "scheduled", "uploading", "published", "failed", "canceled")
+PUBLISH_STATUSES = ("draft", "scheduled", "uploading", "published", "dry_run_ok", "failed", "canceled")
 PUBLISH_VISIBILITIES = ("public", "unlisted", "private")
 
 YOUTUBE_AUTH_BASE = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -48,8 +49,12 @@ YOUTUBE_SCOPES = (
     "https://www.googleapis.com/auth/youtube.readonly"
 )
 
-IG_GRAPH_BASE = "https://graph.facebook.com/v21.0"
-IG_RUPLOAD_BASE = "https://rupload.facebook.com/ig-api-upload/v21.0"
+IG_GRAPH_API_VERSION = os.getenv("IG_GRAPH_API_VERSION", "v25.0")
+IG_GRAPH_BASE = f"https://graph.facebook.com/{IG_GRAPH_API_VERSION}"
+IG_RUPLOAD_BASE = f"https://rupload.facebook.com/ig-api-upload/{IG_GRAPH_API_VERSION}"
+
+UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+STREAM_READ_CHUNK_BYTES = 1024 * 1024
 
 
 def _now() -> float:
@@ -137,11 +142,64 @@ def _get_cred(env_map: Dict[str, str], key: str, fallback: str = "") -> str:
     return (env_map.get(key) or os.getenv(key) or fallback or "").strip()
 
 
+class _ChunkedFileStream:
+    """Iterable file reader yielding 1 MB chunks with known length for zero-RAM streaming."""
+
+    def __init__(self, path: str, total_size: int, chunk_size: int = STREAM_READ_CHUNK_BYTES) -> None:
+        self.path = path
+        self.total_size = total_size
+        self.chunk_size = chunk_size
+
+    def __len__(self) -> int:
+        return self.total_size
+
+    def __iter__(self):
+        with open(self.path, "rb") as f:
+            while True:
+                chunk = f.read(self.chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+
+
+class _MultipartStream:
+    """Iterable multipart/form-data body streaming file bytes in chunks."""
+
+    def __init__(
+        self,
+        prefix: bytes,
+        video_path: str,
+        suffix: bytes,
+        total_size: int,
+        chunk_size: int = STREAM_READ_CHUNK_BYTES,
+    ) -> None:
+        self.prefix = prefix
+        self.video_path = video_path
+        self.suffix = suffix
+        self.total_size = total_size
+        self.chunk_size = chunk_size
+
+    def __len__(self) -> int:
+        return self.total_size
+
+    def __iter__(self):
+        if self.prefix:
+            yield self.prefix
+        with open(self.video_path, "rb") as f:
+            while True:
+                chunk = f.read(self.chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+        if self.suffix:
+            yield self.suffix
+
+
 def _http_request(
     url: str,
     method: str = "GET",
     headers: Optional[Dict[str, str]] = None,
-    data: Optional[bytes] = None,
+    data: Optional[Any] = None,
     timeout: float = 30.0,
 ) -> Tuple[int, Dict[str, str], bytes]:
     req = urllib.request.Request(url, data=data, method=method.upper())
@@ -341,7 +399,17 @@ def build_youtube_oauth_url(
     client_id = _get_cred(env_map, "GOOGLE_CLIENT_ID")
     if not client_id:
         raise ValueError("GOOGLE_CLIENT_ID is not configured in .env")
-    oauth_state = state or uuid.uuid4().hex
+    oauth_state = state or secrets.token_urlsafe(24)
+    now = _now()
+    state_path = os.path.join(get_tokens_dir(repo_root), "youtube_oauth_state.json")
+    _atomic_write_json(
+        state_path,
+        {
+            "state": oauth_state,
+            "created_at": now,
+            "expires_at": now + 900.0,
+        },
+    )
     params = urllib.parse.urlencode(
         {
             "client_id": client_id,
@@ -358,6 +426,34 @@ def build_youtube_oauth_url(
         "redirect_uri": redirect_uri,
         "state": oauth_state,
     }
+
+
+def verify_and_consume_youtube_oauth_state(
+    state: Optional[str],
+    repo_root: str = _REPO_ROOT,
+) -> Tuple[bool, str]:
+    """Verify OAuth state nonce against persisted file with 15-min TTL and consume on success."""
+    if not state or not str(state).strip():
+        return False, "Missing OAuth state parameter."
+    state_path = os.path.join(get_tokens_dir(repo_root), "youtube_oauth_state.json")
+    if not os.path.isfile(state_path):
+        return False, "OAuth state missing or already consumed. Restart YouTube OAuth."
+    data = _read_json(state_path)
+    expected = str(data.get("state") or "")
+    expires_at = float(data.get("expires_at") or 0.0)
+    if expires_at < _now():
+        try:
+            os.remove(state_path)
+        except OSError:
+            pass
+        return False, "OAuth state expired. Please retry connecting YouTube."
+    if not expected or not secrets.compare_digest(str(state), expected):
+        return False, "Invalid OAuth state parameter (CSRF validation failed)."
+    try:
+        os.remove(state_path)
+    except OSError:
+        pass
+    return True, ""
 
 
 def exchange_youtube_oauth_code(
@@ -553,20 +649,47 @@ def publish_youtube_short(
     if not upload_session_url:
         raise RuntimeError("YouTube resumable session response missing Location header")
 
+    # Streamed 8 MB resumable upload (keeps RAM flat even for large files)
+    up_status = 0
+    up_raw = b""
     with open(video_path, "rb") as vf:
-        video_bytes = vf.read()
-
-    up_status, _, up_raw = http_fn(
-        upload_session_url,
-        method="PUT",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "video/mp4",
-            "Content-Length": str(len(video_bytes)),
-        },
-        data=video_bytes,
-        timeout=300.0,
-    )
+        if file_size <= UPLOAD_CHUNK_BYTES:
+            chunk = vf.read(UPLOAD_CHUNK_BYTES)
+            up_status, _, up_raw = http_fn(
+                upload_session_url,
+                method="PUT",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "video/mp4",
+                    "Content-Length": str(len(chunk)),
+                },
+                data=chunk,
+                timeout=300.0,
+            )
+        else:
+            offset = 0
+            while offset < file_size:
+                chunk = vf.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                chunk_end = offset + len(chunk) - 1
+                up_status, _, up_raw = http_fn(
+                    upload_session_url,
+                    method="PUT",
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "video/mp4",
+                        "Content-Length": str(len(chunk)),
+                        "Content-Range": f"bytes {offset}-{chunk_end}/{file_size}",
+                    },
+                    data=chunk,
+                    timeout=300.0,
+                )
+                offset += len(chunk)
+                if up_status in (200, 201):
+                    break
+                if up_status != 308:
+                    break
     up_data = _parse_json_bytes(up_raw)
     if up_status >= 400 or not up_data.get("id"):
         raise RuntimeError(f"YouTube video upload failed ({up_status}): {up_data}")
@@ -597,8 +720,13 @@ def test_instagram_connection(
     ig_user_id, ig_token = _get_instagram_creds(repo_root)
     if not ig_user_id or not ig_token:
         raise ValueError("IG_USER_ID and IG_ACCESS_TOKEN must be configured first.")
-    qs = urllib.parse.urlencode({"fields": "id,username", "access_token": ig_token})
-    status, _, raw = http_fn(f"{IG_GRAPH_BASE}/{ig_user_id}?{qs}", method="GET", timeout=15.0)
+    qs = urllib.parse.urlencode({"fields": "id,username"})
+    status, _, raw = http_fn(
+        f"{IG_GRAPH_BASE}/{ig_user_id}?{qs}",
+        method="GET",
+        headers={"Authorization": f"Bearer {ig_token}"},
+        timeout=15.0,
+    )
     data = _parse_json_bytes(raw)
     if status >= 400 or "error" in data:
         raise RuntimeError(f"Instagram Graph API check failed ({status}): {data}")
@@ -648,13 +776,15 @@ def publish_instagram_reel(
             "upload_type": "resumable",
             "caption": caption or "",
             "share_to_feed": "true",
-            "access_token": ig_token,
         }
     ).encode("utf-8")
     st1, _, raw1 = http_fn(
         f"{IG_GRAPH_BASE}/{ig_user_id}/media",
         method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": f"Bearer {ig_token}",
+        },
         data=init_body,
         timeout=30.0,
     )
@@ -665,19 +795,24 @@ def publish_instagram_reel(
     creation_id = str(d1["id"])
     upload_uri = str(d1.get("uri") or f"{IG_RUPLOAD_BASE}/{creation_id}")
 
-    # Step 2: Resumable binary upload to rupload.facebook.com
-    with open(video_path, "rb") as vf:
-        video_bytes = vf.read()
+    # Step 2: Resumable binary upload to rupload.facebook.com (streamed in chunks)
+    file_size = os.path.getsize(video_path)
+    if http_fn is _http_request or file_size > UPLOAD_CHUNK_BYTES:
+        upload_body: Any = _ChunkedFileStream(video_path, file_size)
+    else:
+        with open(video_path, "rb") as vf:
+            upload_body = vf.read()
     st2, _, raw2 = http_fn(
         upload_uri,
         method="POST",
         headers={
-            "Authorization": f"OAuth {ig_token}",
+            "Authorization": f"Bearer {ig_token}",
             "offset": "0",
-            "file_size": str(len(video_bytes)),
+            "file_size": str(file_size),
+            "Content-Length": str(file_size),
             "Content-Type": "application/octet-stream",
         },
-        data=video_bytes,
+        data=upload_body,
         timeout=300.0,
     )
     d2 = _parse_json_bytes(raw2)
@@ -688,8 +823,13 @@ def publish_instagram_reel(
     finished = False
     last_status: Dict[str, Any] = {}
     for _ in range(max(1, max_polls)):
-        qs = urllib.parse.urlencode({"fields": "status_code,status", "access_token": ig_token})
-        st_p, _, raw_p = http_fn(f"{IG_GRAPH_BASE}/{creation_id}?{qs}", method="GET", timeout=15.0)
+        qs = urllib.parse.urlencode({"fields": "status_code,status"})
+        st_p, _, raw_p = http_fn(
+            f"{IG_GRAPH_BASE}/{creation_id}?{qs}",
+            method="GET",
+            headers={"Authorization": f"Bearer {ig_token}"},
+            timeout=15.0,
+        )
         dp = _parse_json_bytes(raw_p)
         last_status = dp
         code = str(dp.get("status_code") or "").upper()
@@ -705,11 +845,14 @@ def publish_instagram_reel(
         raise TimeoutError(f"Instagram container {creation_id} timed out waiting for FINISHED: {last_status}")
 
     # Step 4: media_publish
-    pub_body = urllib.parse.urlencode({"creation_id": creation_id, "access_token": ig_token}).encode("utf-8")
+    pub_body = urllib.parse.urlencode({"creation_id": creation_id}).encode("utf-8")
     st3, _, raw3 = http_fn(
         f"{IG_GRAPH_BASE}/{ig_user_id}/media_publish",
         method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": f"Bearer {ig_token}",
+        },
         data=pub_body,
         timeout=30.0,
     )
@@ -720,8 +863,13 @@ def publish_instagram_reel(
     media_id = str(d3["id"])
     permalink = ""
     try:
-        qs_link = urllib.parse.urlencode({"fields": "permalink", "access_token": ig_token})
-        st_l, _, raw_l = http_fn(f"{IG_GRAPH_BASE}/{media_id}?{qs_link}", method="GET", timeout=10.0)
+        qs_link = urllib.parse.urlencode({"fields": "permalink"})
+        st_l, _, raw_l = http_fn(
+            f"{IG_GRAPH_BASE}/{media_id}?{qs_link}",
+            method="GET",
+            headers={"Authorization": f"Bearer {ig_token}"},
+            timeout=10.0,
+        )
         if st_l < 400:
             permalink = str(_parse_json_bytes(raw_l).get("permalink") or "")
     except Exception:
@@ -771,23 +919,28 @@ def test_webhook_connection(
     }
 
 
-def _encode_multipart(fields: Dict[str, str], file_field: str, filename: str, file_bytes: bytes) -> Tuple[bytes, str]:
+def _build_multipart_envelope(fields: Dict[str, str], file_field: str, filename: str) -> Tuple[bytes, bytes, str]:
     boundary = f"----ClipHavocBoundary{uuid.uuid4().hex}"
-    chunks: List[bytes] = []
+    pre_chunks: List[bytes] = []
     for k, v in fields.items():
-        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
-        chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
-        chunks.append(f"{v}\r\n".encode("utf-8"))
+        pre_chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+        pre_chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        pre_chunks.append(f"{v}\r\n".encode("utf-8"))
 
     mime_type = mimetypes.guess_type(filename)[0] or "video/mp4"
-    chunks.append(f"--{boundary}\r\n".encode("utf-8"))
-    chunks.append(
+    pre_chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+    pre_chunks.append(
         f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
         f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
     )
-    chunks.append(file_bytes)
-    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+    prefix = b"".join(pre_chunks)
+    suffix = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return prefix, suffix, f"multipart/form-data; boundary={boundary}"
+
+
+def _encode_multipart(fields: Dict[str, str], file_field: str, filename: str, file_bytes: bytes) -> Tuple[bytes, str]:
+    prefix, suffix, ctype = _build_multipart_envelope(fields, file_field, filename)
+    return prefix + file_bytes + suffix, ctype
 
 
 def publish_webhook(
@@ -825,15 +978,20 @@ def publish_webhook(
         headers["Authorization"] = f"Bearer {wh_token}"
 
     if send_mode == "multipart":
-        with open(video_path, "rb") as vf:
-            video_bytes = vf.read()
-        body, ctype = _encode_multipart(
+        file_size = os.path.getsize(video_path)
+        prefix, suffix, ctype = _build_multipart_envelope(
             {"metadata": json.dumps(payload_meta, ensure_ascii=False)},
             file_field="file",
             filename=os.path.basename(video_path),
-            file_bytes=video_bytes,
         )
+        total_len = len(prefix) + file_size + len(suffix)
         headers["Content-Type"] = ctype
+        headers["Content-Length"] = str(total_len)
+        if http_fn is _http_request or file_size > UPLOAD_CHUNK_BYTES:
+            body: Any = _MultipartStream(prefix, video_path, suffix, total_len)
+        else:
+            with open(video_path, "rb") as vf:
+                body = prefix + vf.read() + suffix
     else:
         body = json.dumps(payload_meta, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -1110,7 +1268,10 @@ class PublishQueue:
                 if not row:
                     conn.execute("COMMIT")
                     return None
-                if row["status"] in ("published", "canceled"):
+                if row["status"] == "uploading":
+                    conn.execute("COMMIT")
+                    raise ValueError("Cannot cancel a publish job while uploading")
+                if row["status"] in ("published", "dry_run_ok", "canceled"):
                     conn.execute("COMMIT")
                     return self._row_to_dict(row)
                 conn.execute(
@@ -1138,9 +1299,9 @@ class PublishQueue:
                 if not row:
                     conn.execute("COMMIT")
                     return None
-                if row["status"] == "published":
+                if row["status"] in ("published", "uploading"):
                     conn.execute("COMMIT")
-                    return self._row_to_dict(row)
+                    raise ValueError(f"Cannot retry a publish job in '{row['status']}' state")
                 conn.execute(
                     """
                     UPDATE publish_jobs
@@ -1322,6 +1483,7 @@ class PublishQueue:
             try:
                 res = self._execute_publish(job)
                 done_ts = now if now is not None else _now()
+                final_status = "dry_run_ok" if res.get("dry_run") else "published"
                 with self._lock:
                     conn = self._connect()
                     try:
@@ -1329,16 +1491,17 @@ class PublishQueue:
                         conn.execute(
                             """
                             UPDATE publish_jobs
-                            SET status='published',
+                            SET status=?,
                                 published_url=?,
                                 remote_id=?,
                                 response_json=?,
                                 error=NULL,
                                 updated_at=?,
                                 published_at=?
-                            WHERE id=?
+                            WHERE id=? AND status='uploading'
                             """,
                             (
+                                final_status,
                                 str(res.get("published_url") or ""),
                                 str(res.get("remote_id") or ""),
                                 json.dumps(res, ensure_ascii=False),
@@ -1363,7 +1526,7 @@ class PublishQueue:
                             """
                             UPDATE publish_jobs
                             SET status='failed', error=?, updated_at=?
-                            WHERE id=?
+                            WHERE id=? AND status='uploading'
                             """,
                             (str(exc), err_ts, job["id"]),
                         )

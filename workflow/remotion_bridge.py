@@ -50,6 +50,71 @@ REMOTION_PUBLIC_DIR = os.path.join(REMOTION_DIR, "public")
 REMOTION_JOB_DIR = os.path.join(REMOTION_PUBLIC_DIR, "job")
 REMOTION_SFX_DIR = os.path.join(REMOTION_PUBLIC_DIR, "sfx")
 
+SLICE_PAD_SEC = 15.0
+
+
+def compute_padded_slice_bounds(
+    win_start: float,
+    win_end: float,
+    source_total_dur: float = 0.0,
+    pad_sec: float = SLICE_PAD_SEC,
+) -> tuple[float, float]:
+    """
+    Compute non-destructive +/-15s padded extraction bounds `[slice_start, slice_end]`
+    around `[win_start, win_end]`, safely clamped to `[0, source_total_dur]` when known.
+    """
+    ws = max(0.0, float(win_start))
+    we = max(ws + 0.5, float(win_end))
+    pad = max(0.0, float(pad_sec))
+    total = float(source_total_dur or 0.0)
+
+    slice_start = round(max(0.0, ws - pad), 3)
+    if total > 0.0:
+        we = min(total, we)
+        if we <= ws:
+            ws = max(0.0, total - 0.5)
+            we = total
+            slice_start = round(max(0.0, ws - pad), 3)
+        slice_end = round(min(total, we + pad), 3)
+    else:
+        slice_end = round(we, 3)
+
+    if slice_end <= slice_start:
+        slice_end = round(slice_start + max(0.5, we - ws), 3)
+    return slice_start, slice_end
+
+
+def compute_slice_padding_metadata(
+    win_start: float,
+    win_end: float,
+    slice_end: float,
+    effective_slice_start: float,
+    source_dur: float,
+) -> Dict[str, float]:
+    """
+    Compute manifest padding and default In/Out trim bounds clamped strictly within
+    `[0, sourceDurationSec]`.
+    """
+    src_dur = round(max(0.1, float(source_dur)), 3)
+    win_len = max(0.1, float(win_end) - float(win_start))
+    raw_pad_before = round(max(0.0, float(win_start) - float(effective_slice_start)), 3)
+    pad_before = round(min(raw_pad_before, max(0.0, src_dur - min(0.5, win_len))), 3)
+    raw_pad_after = round(max(0.0, float(slice_end) - float(win_end)), 3)
+
+    trim_start = round(max(0.0, min(src_dur, pad_before)), 3)
+    trim_end = round(max(trim_start, min(src_dur, pad_before + win_len)), 3)
+    pad_after = round(min(raw_pad_after, max(0.0, src_dur - trim_end)), 3)
+    active_dur = round(max(0.1, trim_end - trim_start), 2)
+
+    return {
+        "sourceDurationSec": src_dur,
+        "padBeforeSec": pad_before,
+        "padAfterSec": pad_after,
+        "trimStartSec": trim_start,
+        "trimEndSec": trim_end,
+        "durationSec": active_dur,
+    }
+
 
 def sync_assets_to_remotion(repo_root: Optional[str] = None):
     """Ensure essential SFX and overlay assets exist in Remotion public folder."""
@@ -415,43 +480,65 @@ def prepare_paced_clip_source(
     trim_end_sec: Optional[float] = None,
     pacing_mode: str = "normal",
     playback_speed: float = 1.0,
+    segments: Optional[List[Dict[str, Any]]] = None,
 ) -> tuple[str, List[Dict[str, Any]], float]:
     """
-    Non-destructively apply trim In/Out, pacingMode (raw | normal | tight),
-    and playbackSpeed (1.0 - 1.25) to produce an export-ready clip source and
-    synchronized word timestamps without mutating the original draft clip.
+    Non-destructively apply ordered `segments` (when non-empty) OR trim In/Out,
+    pacingMode (raw | normal | tight), and playbackSpeed (1.0 - 1.25) to produce
+    an export-ready clip source and synchronized word timestamps without mutating
+    the original draft clip.
     """
-    from workflow.dead_air_cutter import adjust_words_for_cuts, detect_speech_gaps
+    from workflow.dead_air_cutter import (
+        adjust_words_for_cuts,
+        detect_speech_gaps,
+        normalize_segments,
+        remap_words_for_segments,
+        subtract_cuts_from_segments,
+    )
 
     probe = probe_media(source_clip_path)
     orig_dur = float(probe.get("duration", 30.0) or 30.0)
-    t_in = max(0.0, min(orig_dur - 0.5, float(trim_start_sec or 0.0)))
-    t_out = orig_dur if (trim_end_sec is None or float(trim_end_sec) <= 0) else min(orig_dur, float(trim_end_sec))
-    if t_out <= t_in + 0.5:
-        t_in, t_out = 0.0, orig_dur
+    has_audio = bool(probe.get("audio_codec"))
 
     eff_mode = str(pacing_mode or "normal").lower()
     if eff_mode not in ("raw", "normal", "tight"):
         eff_mode = "normal"
 
     eff_speed = max(1.0, min(1.25, float(playback_speed or 1.0)))
-
-    # Slice words inside [t_in, t_out] shifted cleanly to trimmed timeline
-    trimmed_words: List[Dict[str, Any]] = []
-    for w in (raw_words or []):
-        ws = float(w.get("start", 0.0))
-        we = float(w.get("end", ws + 0.25))
-        if we >= t_in and ws <= t_out:
-            item = dict(w)
-            item["start"] = round(max(0.0, ws - t_in), 3)
-            item["end"] = round(max(item["start"] + 0.05, min(t_out - t_in, we - t_in)), 3)
-            trimmed_words.append(item)
-
-    trim_dur = max(0.5, t_out - t_in)
-    needs_trim = t_in > 0.05 or t_out < (orig_dur - 0.05)
     needs_speed = abs(eff_speed - 1.0) > 0.01
 
-    # Detect dead-air intervals for tight / normal pacing
+    norm_segs = normalize_segments(segments, max_duration=orig_dur, min_len_sec=0.05) if segments else []
+    if norm_segs:
+        trimmed_words = remap_words_for_segments(raw_words or [], norm_segs)
+        trim_dur = max(0.5, sum(e - s for s, e in norm_segs))
+        needs_trim = not (
+            len(norm_segs) == 1
+            and norm_segs[0][0] <= 0.05
+            and norm_segs[0][1] >= (orig_dur - 0.05)
+        )
+        base_segments = norm_segs
+    else:
+        t_in = max(0.0, min(orig_dur - 0.5, float(trim_start_sec or 0.0)))
+        t_out = orig_dur if (trim_end_sec is None or float(trim_end_sec) <= 0) else min(orig_dur, float(trim_end_sec))
+        if t_out <= t_in + 0.5:
+            t_in, t_out = 0.0, orig_dur
+
+        # Slice words inside [t_in, t_out] shifted cleanly to trimmed timeline
+        trimmed_words = []
+        for w in (raw_words or []):
+            ws = float(w.get("start", 0.0))
+            we = float(w.get("end", ws + 0.25))
+            if we >= t_in and ws <= t_out:
+                item = dict(w)
+                item["start"] = round(max(0.0, ws - t_in), 3)
+                item["end"] = round(max(item["start"] + 0.05, min(t_out - t_in, we - t_in)), 3)
+                trimmed_words.append(item)
+
+        trim_dur = max(0.5, t_out - t_in)
+        needs_trim = t_in > 0.05 or t_out < (orig_dur - 0.05)
+        base_segments = [(t_in, t_out)]
+
+    # Detect dead-air intervals for tight / normal pacing on the active timeline
     cuts: List[tuple[float, float]] = []
     if eff_mode == "tight" and trimmed_words:
         cuts = detect_speech_gaps(trimmed_words, trim_dur, min_gap_sec=0.85, breath_buffer=0.18)
@@ -462,42 +549,47 @@ def prepare_paced_clip_source(
         return source_clip_path, trimmed_words, round(trim_dur, 2)
 
     os.makedirs(os.path.dirname(os.path.abspath(dest_video_path)), exist_ok=True)
-    kept_segments: List[tuple[float, float]] = []
-    if cuts:
-        cur = t_in
-        for cs_rel, ce_rel in cuts:
-            cs_abs = t_in + cs_rel
-            ce_abs = t_in + ce_rel
-            if cs_abs > cur + 0.05:
-                kept_segments.append((cur, cs_abs))
-            cur = max(cur, ce_abs)
-        if t_out > cur + 0.05:
-            kept_segments.append((cur, t_out))
+    kept_segments = subtract_cuts_from_segments(base_segments, cuts) if cuts else list(base_segments)
     if not kept_segments:
-        kept_segments = [(t_in, t_out)]
+        kept_segments = list(base_segments)
 
     filter_parts: List[str] = []
     concat_inputs: List[str] = []
     for idx, (s_t, e_t) in enumerate(kept_segments):
-        filter_parts.append(
-            f"[0:v]trim=start={s_t:.3f}:end={e_t:.3f},setpts=PTS-STARTPTS[v{idx}];"
-            f"[0:a]atrim=start={s_t:.3f}:end={e_t:.3f},asetpts=PTS-STARTPTS[a{idx}]"
-        )
-        concat_inputs.append(f"[v{idx}][a{idx}]")
+        if has_audio:
+            filter_parts.append(
+                f"[0:v]trim=start={s_t:.3f}:end={e_t:.3f},setpts=PTS-STARTPTS[v{idx}];"
+                f"[0:a]atrim=start={s_t:.3f}:end={e_t:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+            )
+            concat_inputs.append(f"[v{idx}][a{idx}]")
+        else:
+            filter_parts.append(
+                f"[0:v]trim=start={s_t:.3f}:end={e_t:.3f},setpts=PTS-STARTPTS[v{idx}]"
+            )
+            concat_inputs.append(f"[v{idx}]")
 
     n_seg = len(kept_segments)
     if n_seg > 1:
-        filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[vc][ac]")
-        v_tag, a_tag = "[vc]", "[ac]"
+        if has_audio:
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[vc][ac]")
+            v_tag, a_tag = "[vc]", "[ac]"
+        else:
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=0[vc]")
+            v_tag, a_tag = "[vc]", ""
     else:
-        v_tag, a_tag = "[v0]", "[a0]"
+        v_tag = "[v0]"
+        a_tag = "[a0]" if has_audio else ""
 
     if needs_speed:
-        filter_parts.append(
-            f"{v_tag}setpts=PTS/{eff_speed:.4f}[vout];"
-            f"{a_tag}atempo={eff_speed:.4f}[aout]"
-        )
-        map_v, map_a = "[vout]", "[aout]"
+        if has_audio:
+            filter_parts.append(
+                f"{v_tag}setpts=PTS/{eff_speed:.4f}[vout];"
+                f"{a_tag}atempo={eff_speed:.4f}[aout]"
+            )
+            map_v, map_a = "[vout]", "[aout]"
+        else:
+            filter_parts.append(f"{v_tag}setpts=PTS/{eff_speed:.4f}[vout]")
+            map_v, map_a = "[vout]", ""
     else:
         map_v, map_a = v_tag, a_tag
 
@@ -507,11 +599,16 @@ def prepare_paced_clip_source(
         "-i", source_clip_path,
         "-filter_complex", filter_complex,
         "-map", map_v,
-        "-map", map_a,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
-        dest_video_path,
     ]
+    if has_audio and map_a:
+        cmd.extend(["-map", map_a])
+    cmd.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p"])
+    if has_audio and map_a:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.append("-an")
+    cmd.append(dest_video_path)
+
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 or not os.path.isfile(dest_video_path):
         print(f"[remotion:pacing:warning] FFmpeg pacing transform failed ({res.stderr.strip()[:200]}); using raw source.")
@@ -574,6 +671,10 @@ def build_clip_manifest(
     caption_route: Optional[str] = None,
     detected_language: Optional[str] = None,
     duration_override: Optional[float] = None,
+    source_duration_sec: Optional[float] = None,
+    pad_before_sec: Optional[float] = None,
+    pad_after_sec: Optional[float] = None,
+    segments: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -607,7 +708,30 @@ def build_clip_manifest(
 
     # Probe clip details
     probe = probe_media(source_clip_path)
-    dur = float(duration_override) if (duration_override is not None and float(duration_override) > 0) else float(probe.get("duration", 30.0) or 30.0)
+    probe_dur = float(probe.get("duration", 30.0) or 30.0)
+    eff_source_dur = (
+        float(source_duration_sec)
+        if (source_duration_sec is not None and float(source_duration_sec) > 0)
+        else (float(duration_override) if (duration_override is not None and float(duration_override) > 0) else probe_dur)
+    )
+    eff_pad_before = round(max(0.0, float(pad_before_sec or 0.0)), 3)
+    eff_pad_after = round(max(0.0, float(pad_after_sec or 0.0)), 3)
+    if trim_start_sec is not None:
+        eff_trim_in = round(max(0.0, min(eff_source_dur, float(trim_start_sec))), 3)
+    else:
+        eff_trim_in = round(max(0.0, min(eff_source_dur, eff_pad_before)), 3)
+    if trim_end_sec is not None and float(trim_end_sec) > 0:
+        eff_trim_out = round(max(eff_trim_in, min(eff_source_dur, float(trim_end_sec))), 3)
+    else:
+        eff_trim_out = round(eff_source_dur, 3)
+
+    if duration_override is not None and float(duration_override) > 0:
+        dur = float(duration_override)
+    elif trim_start_sec is not None or trim_end_sec is not None or pad_before_sec is not None or pad_after_sec is not None:
+        dur = max(0.1, eff_trim_out - eff_trim_in)
+    else:
+        dur = eff_source_dur
+
     w_src = float(probe.get("width", 1920) or 1920)
     h_src = float(probe.get("height", 1080) or 1080)
 
@@ -979,6 +1103,9 @@ def build_clip_manifest(
 
         if mode == "faceless_guide":
             dur = sum(float(b.get("ttsDurationSec", 0.0)) for b in processed_story_beats)
+            eff_source_dur = dur
+            eff_trim_in = 0.0
+            eff_trim_out = round(dur, 3)
 
     # Asset sync for comparison mode (comparison_split)
     processed_comparison = None
@@ -1005,8 +1132,6 @@ def build_clip_manifest(
             shutil.copy2(comp_tts, dest_ct)
             processed_comparison["ttsAudio"] = f"job/{dest_ct_name}"
 
-    eff_trim_in = round(max(0.0, float(trim_start_sec or 0.0)), 2)
-    eff_trim_out = round(float(trim_end_sec), 2) if (trim_end_sec is not None and float(trim_end_sec) > 0) else round(dur, 2)
     eff_pacing = pacing_mode if pacing_mode in ("raw", "normal", "tight") else "normal"
     eff_speed = round(max(1.0, min(1.25, float(playback_speed or 1.0))), 2)
     eff_status = status if status in ("draft", "exported") else "exported"
@@ -1018,6 +1143,9 @@ def build_clip_manifest(
         "topVideoSrc": top_video_src,
         "bottomVideoSrc": bottom_video_src,
         "durationSec": round(dur, 2),
+        "sourceDurationSec": round(eff_source_dur, 3),
+        "padBeforeSec": eff_pad_before,
+        "padAfterSec": eff_pad_after,
         "fps": 60,
         "status": eff_status,
         "captionRoute": eff_route,
@@ -1055,6 +1183,8 @@ def build_clip_manifest(
         "hookCard": hook_card,
         "backdrop": backdrop
     }
+    if segments is not None:
+        manifest["segments"] = segments
 
     if output_manifest_path is None:
         output_manifest_path = os.path.join(eff_job_dir, "clip_manifest.json")
@@ -1065,6 +1195,72 @@ def build_clip_manifest(
 
     print(f"[remotion:bridge] Clip manifest successfully created -> {output_manifest_path}")
     return manifest
+
+
+def prepare_trimmed_render_props(
+    manifest: Dict[str, Any],
+    manifest_path: str,
+    source_clip_path: str,
+    clip_tmp_dir: str,
+    manifest_stem: str,
+    repo_root: str = _REPO_ROOT,
+) -> tuple[str, List[Dict[str, Any]]]:
+    """
+    When a manifest holds +/-15s padded source media, produce a trimmed render
+    source + temporary render props JSON for immediate `--render` / `--review-sheet`
+    passes while preserving the non-destructive padded draft manifest on disk.
+    """
+    src_dur = float(manifest.get("sourceDurationSec") or manifest.get("durationSec") or 0.0)
+    t_in = float(manifest.get("trimStartSec") or 0.0)
+    t_out = float(manifest.get("trimEndSec") or src_dur)
+    raw_words = list(manifest.get("words") or [])
+    if t_in <= 0.05 and (src_dur <= 0.0 or t_out >= src_dur - 0.05):
+        return manifest_path, raw_words
+
+    os.makedirs(clip_tmp_dir, exist_ok=True)
+    trimmed_dest = os.path.join(clip_tmp_dir, f"{manifest_stem}_render_trim.mp4")
+    render_src, trimmed_words, trimmed_dur = prepare_paced_clip_source(
+        source_clip_path=source_clip_path,
+        raw_words=raw_words,
+        dest_video_path=trimmed_dest,
+        trim_start_sec=t_in,
+        trim_end_sec=t_out,
+        pacing_mode="raw",
+        playback_speed=1.0,
+    )
+
+    clean_stem = re.sub(r"[^a-zA-Z0-9_\-]", "_", manifest_stem)
+    eff_job_dir = os.path.join(os.path.abspath(repo_root), "remotion", "public", "job")
+    os.makedirs(eff_job_dir, exist_ok=True)
+    dest_remotion_src = os.path.join(eff_job_dir, f"{clean_stem}_source.mp4")
+    if os.path.abspath(render_src) != os.path.abspath(dest_remotion_src):
+        shutil.copy2(render_src, dest_remotion_src)
+
+    render_manifest = json.loads(json.dumps(manifest))
+    render_manifest["videoSrc"] = f"job/{clean_stem}_source.mp4"
+    render_manifest["words"] = trimmed_words
+    render_manifest["durationSec"] = trimmed_dur
+    eff_layout = render_manifest.get("layoutPreset") or "split_50_50"
+    render_manifest["layoutRanges"] = [
+        {"start": 0.0, "end": trimmed_dur, "layout": eff_layout, "content": [0.0, 1.0]}
+    ]
+    if eff_layout in ("split_50_50", "split_30_70", "split_42_58") and render_manifest.get("facecamCrop"):
+        top_src, bot_src = preprocess_intermediate_panes(
+            source_clip_path=render_src,
+            facecam_crop=render_manifest.get("facecamCrop"),
+            dest_dir=eff_job_dir,
+            job_stem=clean_stem,
+            layout_preset=eff_layout,
+            face_size_percent=int(render_manifest.get("faceSizePercent") or (30 if eff_layout == "split_30_70" else 50)),
+            gameplay_crop=render_manifest.get("gameplayCrop"),
+        )
+        render_manifest["topVideoSrc"] = top_src
+        render_manifest["bottomVideoSrc"] = bot_src
+
+    render_props_path = os.path.join(clip_tmp_dir, f"{manifest_stem}_render_props.json")
+    with open(render_props_path, "w", encoding="utf-8") as f:
+        json.dump(render_manifest, f, indent=2)
+    return render_props_path, trimmed_words
 
 
 def render_with_remotion(

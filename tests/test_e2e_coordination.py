@@ -1267,6 +1267,308 @@ class TestE2ECoordination(unittest.TestCase):
             self.assertEqual(fast_ingest.select_safe_whisper_model(), "small")
             m_off.assert_called_once_with("large-v3")
 
+    def test_26_clip_source_range_streaming_and_containment(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            db_path = os.path.join(iso, "output", "tmp", "jobs.sqlite3")
+            cid = "clip_src_test"
+            src_mp4 = os.path.join(iso, "output", "tmp", cid, "source_clip.mp4")
+            os.makedirs(os.path.dirname(src_mp4), exist_ok=True)
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    src_mp4,
+                ],
+                check=True,
+            )
+            with open(os.path.join(iso, "output", "shorts", f"{cid}.manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "status": "draft",
+                        "sourceClipPath": src_mp4,
+                        "durationSec": 2.0,
+                        "words": [],
+                    },
+                    f,
+                )
+
+            # Comparison split dual source A/B
+            comp_id = "clip_comp_src"
+            comp_a = os.path.join(iso, "remotion", "public", "job", f"{comp_id}_comp_top.mp4")
+            comp_b = os.path.join(iso, "remotion", "public", "job", f"{comp_id}_comp_bottom.mp4")
+            shutil.copy2(src_mp4, comp_a)
+            with open(comp_b, "wb") as fb:
+                fb.write(b"SIDEB_" + b"0" * 128)
+            with open(os.path.join(iso, "output", "shorts", f"{comp_id}.manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "status": "draft",
+                        "mode": "comparison_split",
+                        "comparison": {
+                            "topSrc": f"job/{comp_id}_comp_top.mp4",
+                            "bottomSrc": f"job/{comp_id}_comp_bottom.mp4",
+                        },
+                        "durationSec": 2.0,
+                        "words": [],
+                    },
+                    f,
+                )
+
+            # Unsafe paths outside output/ or remotion/public/job/ and inside tokens/
+            outside_mp4 = os.path.join(iso, "outside_secret.mp4")
+            shutil.copy2(src_mp4, outside_mp4)
+            tok_mp4 = os.path.join(iso, "output", "tmp", "tokens", "secret.mp4")
+            os.makedirs(os.path.dirname(tok_mp4), exist_ok=True)
+            shutil.copy2(src_mp4, tok_mp4)
+            not_video = os.path.join(iso, "output", "tmp", "clip_notvid.json")
+            with open(not_video, "w", encoding="utf-8") as f:
+                f.write('{"secret": 1}')
+
+            for bad_cid, bad_path in (
+                ("clip_outside", outside_mp4),
+                ("clip_tokens", tok_mp4),
+                ("clip_nonvid", not_video),
+            ):
+                with open(os.path.join(iso, "output", "shorts", f"{bad_cid}.manifest.json"), "w", encoding="utf-8") as f:
+                    json.dump({"status": "draft", "sourceClipPath": bad_path, "durationSec": 2.0, "words": []}, f)
+
+            expected_size = os.path.getsize(src_mp4)
+            app = create_app(db_path=db_path, start_workers=False, repo_root=iso)
+            with TestClient(app) as client:
+                r_full = client.get(f"/api/clips/{cid}/source")
+                self.assertEqual(r_full.status_code, 200)
+                self.assertEqual(r_full.headers.get("content-type"), "video/mp4")
+                self.assertEqual(len(r_full.content), expected_size)
+
+                r_range = client.get(f"/api/clips/{cid}/source", headers={"Range": "bytes=0-63"})
+                self.assertEqual(r_range.status_code, 206)
+                self.assertEqual(len(r_range.content), 64)
+                self.assertEqual(r_range.headers.get("content-range"), f"bytes 0-63/{expected_size}")
+
+                r_comp_b = client.get(f"/api/clips/{comp_id}/source?side=b")
+                self.assertEqual(r_comp_b.status_code, 200)
+                self.assertTrue(r_comp_b.content.startswith(b"SIDEB_"))
+
+                self.assertEqual(client.get("/api/clips/missing_clip_xyz/source").status_code, 404)
+                self.assertEqual(client.get("/api/clips/clip_outside/source").status_code, 404)
+                self.assertEqual(client.get("/api/clips/clip_tokens/source").status_code, 404)
+                self.assertEqual(client.get("/api/clips/clip_nonvid/source").status_code, 404)
+
+    def test_27_filmstrip_cache_and_storage_cleaner_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            db_path = os.path.join(iso, "output", "tmp", "jobs.sqlite3")
+            cid = "clip_filmstrip_1"
+            src_mp4 = os.path.join(iso, "output", "tmp", cid, "source_clip.mp4")
+            os.makedirs(os.path.dirname(src_mp4), exist_ok=True)
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    src_mp4,
+                ],
+                check=True,
+            )
+            with open(os.path.join(iso, "output", "shorts", f"{cid}.manifest.json"), "w", encoding="utf-8") as f:
+                json.dump({"status": "draft", "sourceClipPath": src_mp4, "durationSec": 4.0, "words": []}, f)
+
+            app = create_app(db_path=db_path, start_workers=False, repo_root=iso)
+            with TestClient(app) as client:
+                r1 = client.get(f"/api/clips/{cid}/filmstrip?count=6")
+                self.assertEqual(r1.status_code, 200)
+                b1 = r1.json()
+                self.assertTrue(b1["ok"])
+                self.assertFalse(b1.get("cached"))
+                self.assertEqual(len(b1["frames"]), 6)
+                self.assertAlmostEqual(b1["durationSec"], 4.0, delta=0.5)
+
+                # Verify generated thumbnail URLs resolve cleanly via /api/media/tmp/...
+                first_url = b1["frames"][0]["url"].split("?", 1)[0]
+                img_res = client.get(first_url)
+                self.assertEqual(img_res.status_code, 200)
+                self.assertEqual(img_res.headers.get("content-type"), "image/jpeg")
+
+                # Repeat call MUST reuse cache (skip FFmpeg)
+                with patch("workflow.studio_server.subprocess.run", side_effect=AssertionError("must use filmstrip cache")):
+                    r2 = client.get(f"/api/clips/{cid}/filmstrip?count=6")
+                self.assertEqual(r2.status_code, 200)
+                b2 = r2.json()
+                self.assertTrue(b2["ok"])
+                self.assertTrue(b2["cached"])
+                self.assertEqual(b2["frames"], b1["frames"])
+
+            filmstrip_dir = os.path.join(iso, "output", "tmp", cid, "filmstrip")
+            self.assertTrue(os.path.isdir(filmstrip_dir))
+            del_res = delete_clips([cid], repo_root=iso)
+            self.assertIn(cid, del_res["deleted_clips"])
+            self.assertFalse(os.path.exists(os.path.join(iso, "output", "tmp", cid)))
+
+    def test_28_segments_draft_roundtrip_and_word_remapping(self):
+        from workflow.dead_air_cutter import remap_words_for_segments
+        from workflow.remotion_bridge import prepare_paced_clip_source
+
+        words = [
+            {"text": "FIRST", "start": 1.0, "end": 1.5, "style": "normal"},
+            {"text": "MIDDLE", "start": 4.2, "end": 4.8, "style": "scream"},
+            {"text": "DROP", "start": 5.1, "end": 5.6, "style": "normal"},
+            {"text": "LATER", "start": 8.5, "end": 9.2, "style": "normal"},
+        ]
+        segs = [
+            {"id": "s1", "start": 0.5, "end": 3.0},   # 2.5s -> [0.0, 2.5]
+            {"id": "s2", "start": 7.5, "end": 10.0},  # 2.5s -> [2.5, 5.0]
+        ]
+        remapped = remap_words_for_segments(words, segs)
+        self.assertEqual([w["text"] for w in remapped], ["FIRST", "LATER"])
+        self.assertAlmostEqual(remapped[0]["start"], 0.5, places=2)
+        self.assertAlmostEqual(remapped[0]["end"], 1.0, places=2)
+        # LATER moved from 8.5s (in 7.5..10.0) onto 2.5 + (8.5 - 7.5) = 3.5s
+        self.assertAlmostEqual(remapped[1]["start"], 3.5, places=2)
+        self.assertAlmostEqual(remapped[1]["end"], 4.2, places=2)
+
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            db_path = os.path.join(iso, "output", "tmp", "jobs.sqlite3")
+            cid = "clip_seg_rt"
+            src_mp4 = os.path.join(iso, "output", "tmp", cid, "source_clip.mp4")
+            os.makedirs(os.path.dirname(src_mp4), exist_ok=True)
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=10:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    src_mp4,
+                ],
+                check=True,
+            )
+            with open(os.path.join(iso, "output", "shorts", f"{cid}.manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "status": "draft",
+                        "sourceClipPath": src_mp4,
+                        "sourceDurationSec": 10.0,
+                        "durationSec": 10.0,
+                        "pacingMode": "raw",
+                        "playbackSpeed": 1.0,
+                        "words": words,
+                    },
+                    f,
+                )
+
+            app = create_app(db_path=db_path, start_workers=False, repo_root=iso)
+            with TestClient(app) as client:
+                r_patch = client.patch(
+                    f"/api/clips/{cid}/draft",
+                    json={"segments": segs, "pacingMode": "raw"},
+                )
+                self.assertEqual(r_patch.status_code, 200)
+                patched_m = r_patch.json()["manifest"]
+                self.assertEqual(len(patched_m["segments"]), 2)
+                self.assertEqual(patched_m["segments"][0]["id"], "s1")
+                self.assertAlmostEqual(patched_m["durationSec"], 5.0, places=2)
+
+                detail = client.get(f"/api/clips/{cid}").json()
+                self.assertEqual(len(detail["manifest"]["segments"]), 2)
+
+            paced_out = os.path.join(iso, "output", "tmp", cid, "paced_segs.mp4")
+            out_path, paced_words, paced_dur = prepare_paced_clip_source(
+                source_clip_path=src_mp4,
+                raw_words=words,
+                dest_video_path=paced_out,
+                pacing_mode="raw",
+                playback_speed=1.0,
+                segments=segs,
+            )
+            self.assertEqual(out_path, paced_out)
+            self.assertTrue(os.path.isfile(paced_out))
+            self.assertAlmostEqual(paced_dur, 5.0, delta=0.4)
+            self.assertEqual([w["text"] for w in paced_words], ["FIRST", "LATER"])
+            self.assertAlmostEqual(paced_words[1]["start"], 3.5, places=2)
+
+    def test_29_slice_padding_metadata_clamped_within_source_duration(self):
+        import workflow.modes.stream_clip as stream_clip
+        from workflow.remotion_bridge import compute_padded_slice_bounds, compute_slice_padding_metadata
+
+        # Bounds helper checks: 45s source with window [18, 22] -> [3, 37]
+        s_start, s_end = compute_padded_slice_bounds(18.0, 22.0, source_total_dur=45.0, pad_sec=15.0)
+        self.assertEqual((s_start, s_end), (3.0, 37.0))
+
+        # Unknown total duration pads start by min(win_start, 15.0) and keeps end safe
+        u_start, u_end = compute_padded_slice_bounds(10.0, 25.0, source_total_dur=0.0, pad_sec=15.0)
+        self.assertEqual((u_start, u_end), (0.0, 25.0))
+
+        meta = compute_slice_padding_metadata(
+            win_start=18.0,
+            win_end=22.0,
+            slice_end=37.0,
+            effective_slice_start=3.0,
+            source_dur=34.0,
+        )
+        self.assertEqual(meta["sourceDurationSec"], 34.0)
+        self.assertEqual(meta["padBeforeSec"], 15.0)
+        self.assertEqual(meta["padAfterSec"], 15.0)
+        self.assertEqual(meta["trimStartSec"], 15.0)
+        self.assertEqual(meta["trimEndSec"], 19.0)
+        self.assertEqual(meta["durationSec"], 4.0)
+
+        # Full end-to-end stream_clip prepare_only with a 12s local clip and [4, 7] window
+        with tempfile.TemporaryDirectory() as td:
+            iso = _make_iso_repo(td)
+            src_mp4 = os.path.join(iso, "pad_vod.mp4")
+            subprocess.run(
+                [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=12:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac",
+                    src_mp4,
+                ],
+                check=True,
+            )
+            fake_words = [
+                {"word": "pre", "start": 1.0, "end": 1.4},
+                {"word": "boom", "start": 4.5, "end": 5.0},
+                {"word": "post", "start": 9.5, "end": 10.0},
+            ]
+            with (
+                patch.object(stream_clip, "transcribe_with_cache", return_value=fake_words),
+                patch.object(stream_clip, "align_slice_by_pcm_correlation", return_value={"real_start_sec": 0.0, "drift_sec": 0.0}),
+            ):
+                res = stream_clip.run_stream_clip(
+                    url_or_path=src_mp4,
+                    output_dir=os.path.join(iso, "output", "shorts"),
+                    start=4.0,
+                    end=7.0,
+                    prepare_only=True,
+                    no_ai=True,
+                    no_sfx=True,
+                    output_name="pad_test_clip",
+                    repo_root=iso,
+                )
+            m = res["manifest"]
+            src_dur = float(m["sourceDurationSec"])
+            self.assertGreaterEqual(src_dur, 11.5)
+            self.assertGreaterEqual(m["padBeforeSec"], 0.0)
+            self.assertGreaterEqual(m["padAfterSec"], 0.0)
+            self.assertLessEqual(m["padBeforeSec"], src_dur)
+            self.assertGreaterEqual(m["trimStartSec"], 0.0)
+            self.assertLessEqual(m["trimStartSec"], m["trimEndSec"])
+            self.assertLessEqual(m["trimEndSec"], src_dur)
+            # Buffer words before and after [4, 7] are preserved in the padded timeline
+            texts = [w["text"] for w in m["words"]]
+            self.assertIn("PRE", texts)
+            self.assertIn("BOOM", texts)
+            self.assertIn("POST", texts)
+
 
 if __name__ == "__main__":
     unittest.main()

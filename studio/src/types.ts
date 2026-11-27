@@ -35,6 +35,24 @@ export interface Word {
   style?: 'normal' | 'scream' | 'profanity';
 }
 
+export interface ClipSegment {
+  id: string;
+  start: number;
+  end: number;
+}
+
+export interface FilmstripFrame {
+  time: number;
+  url: string;
+}
+
+export interface FilmstripResponse {
+  ok: boolean;
+  durationSec: number;
+  cached?: boolean;
+  frames: FilmstripFrame[];
+}
+
 export interface AudioQA {
   integrated_lufs: number;
   true_peak_dbtp: number;
@@ -128,12 +146,16 @@ export interface ClipSummary {
   title: string;
   mode: ModeId | string;
   duration: number;
+  source_duration_sec?: number;
+  pad_before_sec?: number;
+  pad_after_sec?: number;
   fps: number;
   caption_style: string;
   layout_preset: string;
   face_size_percent: number;
   trim_start_sec: number;
   trim_end_sec: number;
+  segments?: ClipSegment[];
   pacing_mode: PacingModeId;
   playback_speed: number;
   caption_route?: string;
@@ -169,9 +191,13 @@ export interface ClipManifest {
   sourceClipPath?: string;
   sourceFramePath?: string;
   durationSec: number;
+  sourceDurationSec?: number;
+  padBeforeSec?: number;
+  padAfterSec?: number;
   fps?: number;
   trimStartSec?: number;
   trimEndSec?: number;
+  segments?: ClipSegment[];
   pacingMode?: PacingModeId;
   playbackSpeed?: number;
   gameBadge?: string;
@@ -201,6 +227,9 @@ export interface ClipManifest {
   comparison?: {
     topLabel?: string;
     bottomLabel?: string;
+    topSrc?: string;
+    bottomSrc?: string;
+    audioSource?: string;
   } | null;
   styleConfig?: {
     name?: string;

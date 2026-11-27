@@ -14,6 +14,7 @@ Hardened Step 2 audio-first ingest path:
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional
@@ -66,8 +67,12 @@ from workflow.media_utils import (
     probe_media,
 )
 from workflow.remotion_bridge import (
+    SLICE_PAD_SEC,
     build_clip_manifest,
+    compute_padded_slice_bounds,
+    compute_slice_padding_metadata,
     extract_preview_frame,
+    prepare_trimmed_render_props,
     render_still_review_sheet,
     render_with_remotion,
 )
@@ -197,14 +202,21 @@ def run_stream_clip(
         print(f"[stream_clip] Loaded cached transcript ({len(words)} words) for '{video_id}'.")
 
     # 3. Audio Ingestion (strictly inside output/tmp/<job_id>/)
+    yt_dur = float(yt_meta.get("duration") or 0.0) if yt_meta else 0.0
     if is_yt:
         print("[stream_clip] Acquiring YouTube audio stream inside tmp workspace...")
+        pad_aud_s = max(0.0, float(start) - SLICE_PAD_SEC) if (start is not None and end is not None) else start
+        pad_aud_e = (
+            (min(yt_dur, float(end) + SLICE_PAD_SEC) if yt_dur > 0.0 else float(end))
+            if (start is not None and end is not None)
+            else end
+        )
         audio_path = download_youtube_audio_resilient(
             url_or_path,
             output_dir=tmp_dir,
             cookies_from_browser=cookies_from_browser,
-            start_sec=start,
-            end_sec=end,
+            start_sec=pad_aud_s,
+            end_sec=pad_aud_e,
         )
     else:
         audio_path = os.path.join(tmp_dir, "source_audio.wav")
@@ -255,11 +267,12 @@ def run_stream_clip(
     print(f"[stream_clip] Caption route={caption_route} (detected={detected_language}, direct_hinglish={direct_hinglish})")
 
     # Probe source duration so snap_clean_end stays inside media bounds
+    yt_dur = float(yt_meta.get("duration") or 0.0) if yt_meta else 0.0
     try:
         src_probe = probe_media(url_or_path if not is_yt else audio_path)
-        source_total_dur = float(src_probe.get("duration", 0.0) or 0.0)
+        source_total_dur = max(yt_dur, float(src_probe.get("duration", 0.0) or 0.0))
     except Exception:
-        source_total_dur = 0.0
+        source_total_dur = yt_dur
 
     # 5. Audio DSP + Heatmap Blending & Multi-Moment Selection (up to `count` clips)
     eff_count = max(1, min(15, int(kwargs.get("count", 1) or 1)))
@@ -386,28 +399,34 @@ def run_stream_clip(
                     win_start = round(win_start + shift, 3)
                     print(f"[stream_clip] Clip #{clip_idx}: trimmed {shift:.2f}s leading dead air -> start={win_start:.2f}s")
 
-        # 6. Precise Video Slicing into output/tmp/<clip_stem>/ (NEVER output/shorts/)
+        # 6. Precise +/-15s Padded Video Slicing into output/tmp/<clip_stem>/ (NEVER output/shorts/)
+        slice_start, slice_end = compute_padded_slice_bounds(
+            win_start=win_start,
+            win_end=win_end,
+            source_total_dur=source_total_dur,
+            pad_sec=SLICE_PAD_SEC,
+        )
         video_slice_path = os.path.join(clip_tmp_dir, "source_clip.mp4")
         if is_yt:
-            print(f"[stream_clip] Slicing HD video #{clip_idx} from YouTube ({win_start:.1f}s to {win_end:.1f}s)...")
+            print(f"[stream_clip] Slicing HD video #{clip_idx} from YouTube ({slice_start:.1f}s to {slice_end:.1f}s, window {win_start:.1f}s-{win_end:.1f}s)...")
             download_youtube_video_slice_resilient(
                 url_or_path,
-                win_start,
-                win_end,
+                slice_start,
+                slice_end,
                 video_slice_path,
                 cookies_from_browser=cookies_from_browser,
                 temp_dir=clip_tmp_dir,
             )
         else:
-            if source_total_dur > 0 and win_start <= 0.05 and abs(win_end - source_total_dur) <= 0.25:
-                video_slice_path = os.path.abspath(url_or_path)
+            if source_total_dur > 0 and slice_start <= 0.05 and abs(slice_end - source_total_dur) <= 0.25:
+                shutil.copy2(os.path.abspath(url_or_path), video_slice_path)
             else:
-                print(f"[stream_clip] Slicing local file #{clip_idx} via {encoder} ({win_start:.1f}s to {win_end:.1f}s)...")
-                slice_dur = max(1.0, win_end - win_start)
+                print(f"[stream_clip] Slicing local file #{clip_idx} via {encoder} ({slice_start:.1f}s to {slice_end:.1f}s, window {win_start:.1f}s-{win_end:.1f}s)...")
+                slice_dur = max(1.0, slice_end - slice_start)
                 enc_args = get_encoder_video_args(encoder)
                 cmd = [
                     FFMPEG_BIN, "-y",
-                    "-ss", str(win_start),
+                    "-ss", str(slice_start),
                     "-i", url_or_path,
                     "-t", str(slice_dur),
                     *enc_args,
@@ -420,38 +439,55 @@ def run_stream_clip(
         if is_frozen_clip(video_slice_path):
             print(f"[stream_clip:warning] Video slice #{clip_idx} detected as frozen.")
 
-        frame_jpg = extract_preview_frame(
-            video_slice_path,
-            os.path.join(clip_tmp_dir, "editor_frame.jpg"),
-            timestamp_sec=1.0,
-        )
+        try:
+            slice_probe = probe_media(video_slice_path)
+            actual_slice_dur = float(slice_probe.get("duration") or 0.0)
+        except Exception:
+            actual_slice_dur = 0.0
+        if actual_slice_dur <= 0.0:
+            actual_slice_dur = max(1.0, slice_end - slice_start)
 
         # 7. Sample-Accurate GOP Keyframe Alignment
         align_info = align_slice_by_pcm_correlation(
             master_audio_path=audio_path,
             slice_video_path=video_slice_path,
-            requested_start_sec=win_start,
+            requested_start_sec=slice_start,
         )
-        effective_start = align_info["real_start_sec"]
+        effective_slice_start = float(align_info["real_start_sec"])
         drift_sec = align_info["drift_sec"]
 
-        # 8. Slice words & run 5-Layer Hinglish Caption Pipeline (Stages a-e)
+        pad_meta = compute_slice_padding_metadata(
+            win_start=win_start,
+            win_end=win_end,
+            slice_end=slice_end,
+            effective_slice_start=effective_slice_start,
+            source_dur=actual_slice_dur,
+        )
+        effective_start = round(effective_slice_start + pad_meta["padBeforeSec"], 3)
+
+        frame_jpg = extract_preview_frame(
+            video_slice_path,
+            os.path.join(clip_tmp_dir, "editor_frame.jpg"),
+            timestamp_sec=pad_meta["padBeforeSec"] + 1.0,
+        )
+
+        # 8. Slice words across full padded slice relative to effective_slice_start & run 5-Layer Hinglish Caption Pipeline
         sliced_words: List[Dict[str, Any]] = []
         if words:
-            slice_dur = max(1.0, win_end - win_start)
             for w in words:
                 ws = float(w.get("start", 0.0))
                 we = float(w.get("end", ws + 0.25))
-                if effective_start - 0.05 <= ws <= (effective_start + slice_dur):
+                if (effective_slice_start - 0.05) <= ws <= (effective_slice_start + actual_slice_dur):
+                    rel_s = max(0.0, round(ws - effective_slice_start, 3))
+                    rel_e = max(round(rel_s + 0.05, 3), round(min(actual_slice_dur, we - effective_slice_start), 3))
                     sliced_words.append({
                         "word": w.get("word") or w.get("text") or "",
-                        "start": max(0.0, round(ws - effective_start, 3)),
-                        "end": max(0.05, round(we - effective_start, 3)),
+                        "start": rel_s,
+                        "end": rel_e,
                         "style": w.get("style", "normal"),
                     })
 
         if sliced_words:
-            sliced_words, _ = trim_leading_dead_air(sliced_words, max_leading_dead_air=2.5)
             sliced_words = process_hinglish_captions(
                 sliced_words,
                 glossary_dict=merged_glossary,
@@ -462,11 +498,15 @@ def run_stream_clip(
                 skip_translit=direct_hinglish,
             )
 
-        # 9. Verified Hook Gate
+        # 9. Verified Hook Gate (prioritize words inside the active [trimStartSec, trimEndSec] window)
         effective_hook = hook_text
         if not effective_hook and creator_profile.get("hook_mode", "auto") != "off" and sliced_words:
+            hook_words = [
+                sw for sw in sliced_words
+                if (pad_meta["trimStartSec"] - 0.1) <= float(sw.get("start", 0.0)) <= (pad_meta["trimEndSec"] + 0.1)
+            ] or sliced_words
             hook_res = generate_verified_hook(
-                sliced_words,
+                hook_words,
                 game_hint=llm_game_hint,
                 no_ai=no_ai,
                 route=caption_route,
@@ -522,6 +562,11 @@ def run_stream_clip(
             face_size_percent=face_size_percent,
             show_safe_zones=False,
             status=clip_status,
+            trim_start_sec=pad_meta["trimStartSec"],
+            trim_end_sec=pad_meta["trimEndSec"],
+            source_duration_sec=pad_meta["sourceDurationSec"],
+            pad_before_sec=pad_meta["padBeforeSec"],
+            pad_after_sec=pad_meta["padAfterSec"],
             source_clip_path_meta=video_slice_path,
             source_frame_path=frame_jpg,
             skip_panes=eff_prepare_only,
@@ -533,22 +578,34 @@ def run_stream_clip(
 
         rendered_mp4: Optional[str] = None
         sheet_jpg: Optional[str] = None
+        render_props_path = manifest_path
+        render_words = manifest.get("words") or sliced_words
+        if eff_render or (review_sheet and not eff_prepare_only):
+            render_props_path, render_words = prepare_trimmed_render_props(
+                manifest=manifest,
+                manifest_path=manifest_path,
+                source_clip_path=video_slice_path,
+                clip_tmp_dir=clip_tmp_dir,
+                manifest_stem=manifest_stem,
+                repo_root=eff_repo_root,
+            )
+
         if eff_render:
             mp4_filename = f"{manifest_stem}.mp4" if clean_stem or len(target_windows) > 1 else "rendered_short.mp4"
             rendered_mp4 = os.path.join(output_dir, mp4_filename)
             raw_rendered = os.path.join(clip_tmp_dir, f"{manifest_stem}_remotion_raw.mp4")
             print(f"[stream_clip] Triggering headless Remotion render: {rendered_mp4}...")
-            render_with_remotion(manifest_path, raw_rendered)
+            render_with_remotion(render_props_path, raw_rendered)
             master_and_remux(raw_rendered, rendered_mp4)
             srt_path = os.path.splitext(rendered_mp4)[0] + ".srt"
-            export_srt(manifest.get("words") or sliced_words, srt_path)
+            export_srt(render_words, srt_path)
             print(f"[stream_clip] Mastered render complete: {rendered_mp4} (SRT: {srt_path})")
 
         if review_sheet and not eff_prepare_only:
             sheet_filename = f"{manifest_stem}_sheet.jpg" if clean_stem or len(target_windows) > 1 else "review_sheet.jpg"
             sheet_jpg = os.path.join(output_dir, sheet_filename)
             render_still_review_sheet(
-                manifest_path,
+                render_props_path,
                 sheet_jpg,
                 show_safe_zones=bool(debug_safe_zones),
             )

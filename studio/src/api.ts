@@ -1,10 +1,12 @@
 import {
   ClipDetail,
   ClipManifest,
+  ClipSegment,
   ClipSummary,
   CreateJobPayload,
   CreatorProfile,
   CropBox,
+  FilmstripResponse,
   HealthSnapshot,
   JobRecord,
   LiveRadarResponse,
@@ -111,6 +113,28 @@ export function getClipFrameUrl(clipId: string, t = 1.0): string {
   return `${API_BASE}/clips/${encodeURIComponent(clean)}/frame?t=${t}`;
 }
 
+export function getClipSourceUrl(clipId: string, side?: 'a' | 'b'): string {
+  const clean = (clipId || '').trim();
+  if (!clean) return '';
+  const qs = side ? `?side=${side}` : '';
+  return `${API_BASE}/clips/${encodeURIComponent(clean)}/source${qs}`;
+}
+
+export async function getClipFilmstrip(
+  clipId: string,
+  count = 10,
+  signal?: AbortSignal
+): Promise<FilmstripResponse> {
+  const clean = (clipId || '').trim();
+  if (!clean) {
+    return { ok: false, durationSec: 0, frames: [] };
+  }
+  return jsonFetch<FilmstripResponse>(
+    `${API_BASE}/clips/${encodeURIComponent(clean)}/filmstrip?count=${count}`,
+    { signal }
+  );
+}
+
 export interface ClipEditPayload {
   facecamCrop?: CropBox | null;
   gameplayCrop?: CropBox | null;
@@ -120,6 +144,7 @@ export interface ClipEditPayload {
   captionStyle?: string;
   trimStartSec?: number;
   trimEndSec?: number;
+  segments?: ClipSegment[];
   pacingMode?: PacingModeId;
   playbackSpeed?: number;
   words?: Word[];

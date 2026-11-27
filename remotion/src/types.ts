@@ -222,8 +222,20 @@ export const ClipManifestSchema = z.object({
   status: z.enum(['draft', 'exported']).optional(),
   sourceClipPath: z.string().optional(),
   sourceFramePath: z.string().optional(),
+  sourceDurationSec: z.number().min(0).optional(),
+  padBeforeSec: z.number().min(0).optional(),
+  padAfterSec: z.number().min(0).optional(),
   trimStartSec: z.number().min(0).optional(),
   trimEndSec: z.number().min(0).optional(),
+  segments: z
+    .array(
+      z.object({
+        id: z.string(),
+        start: z.number().min(0),
+        end: z.number().min(0),
+      })
+    )
+    .optional(),
   pacingMode: z.enum(['raw', 'normal', 'tight']).optional(),
   playbackSpeed: z.number().min(0.5).max(2.0).optional(),
   storyBeats: z.array(StoryBeatSchema).optional(),

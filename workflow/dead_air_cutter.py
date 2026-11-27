@@ -213,6 +213,134 @@ def adjust_words_for_cuts(
     return adjusted
 
 
+def normalize_segments(
+    segments: Optional[List[Dict[str, Any]]],
+    max_duration: Optional[float] = None,
+    min_len_sec: float = 0.05,
+) -> List[Tuple[float, float]]:
+    """
+    Parse ordered segment dicts (`{id, start, end}` or 2-tuples) into clean
+    `(start, end)` float pairs clamped to `[0, max_duration]`.
+    """
+    if not segments:
+        return []
+    out: List[Tuple[float, float]] = []
+    for seg in segments:
+        if isinstance(seg, dict):
+            raw_s = seg.get("start", 0.0)
+            raw_e = seg.get("end", 0.0)
+        elif isinstance(seg, (list, tuple)) and len(seg) >= 2:
+            raw_s, raw_e = seg[0], seg[1]
+        else:
+            continue
+        try:
+            s_val = max(0.0, float(raw_s))
+            e_val = max(0.0, float(raw_e))
+        except (TypeError, ValueError):
+            continue
+        if max_duration is not None and float(max_duration) > 0:
+            cap = float(max_duration)
+            s_val = min(cap, s_val)
+            e_val = min(cap, e_val)
+        if e_val - s_val >= min_len_sec:
+            out.append((round(s_val, 3), round(e_val, 3)))
+    return out
+
+
+def remap_words_for_segments(
+    words_data: List[Dict[str, Any]],
+    segments: List[Union[Dict[str, Any], Tuple[float, float]]],
+) -> List[Dict[str, Any]]:
+    """
+    Remap word timestamps from source media time onto the contiguous concatenated
+    timeline of ordered `segments` (`[{id, start, end}]` or `[(start, end)]`).
+    Words falling outside all kept segments are dropped; duplicate/reordered
+    segments preserve chronological order within each segment and advance offsets.
+    """
+    norm_segs = normalize_segments(segments)
+    if not norm_segs or not words_data:
+        return []
+
+    sorted_words = sorted(
+        (w for w in words_data if isinstance(w, dict)),
+        key=lambda x: float(x.get("start", 0.0)),
+    )
+
+    remapped: List[Dict[str, Any]] = []
+    out_offset = 0.0
+    for seg_s, seg_e in norm_segs:
+        seg_dur = seg_e - seg_s
+        for w in sorted_words:
+            ws = float(w.get("start", 0.0))
+            we = float(w.get("end", ws + 0.25))
+            if we <= ws:
+                mid = ws
+                in_seg = seg_s <= mid < seg_e
+            else:
+                mid = 0.5 * (ws + we)
+                # Midpoint strictly inside [seg_s, seg_e) prevents boundary duplication
+                # across adjacent split segments while catching boundary-ending words.
+                in_seg = (seg_s <= mid < seg_e) or (mid == seg_e and ws >= seg_s and we == seg_e)
+            if not in_seg:
+                continue
+
+            rel_s = max(0.0, ws - seg_s)
+            rel_e = max(rel_s + 0.05, min(seg_dur, we - seg_s))
+            item = dict(w)
+            item["start"] = round(out_offset + rel_s, 3)
+            item["end"] = round(max(item["start"] + 0.05, out_offset + rel_e), 3)
+            remapped.append(item)
+
+        out_offset += seg_dur
+
+    return remapped
+
+
+def subtract_cuts_from_segments(
+    segments: List[Tuple[float, float]],
+    cuts: List[Tuple[float, float]],
+    min_subseg_sec: float = 0.05,
+) -> List[Tuple[float, float]]:
+    """
+    Given ordered source segments `[(seg_s, seg_e), ...]` and dead-air cuts
+    `[(cut_s, cut_e), ...]` expressed on the concatenated timeline, return the
+    surviving ordered source-time sub-intervals ready for single-pass FFmpeg concat.
+    """
+    if not segments:
+        return []
+    if not cuts:
+        return list(segments)
+
+    sorted_cuts = sorted((float(cs), float(ce)) for cs, ce in cuts if float(ce) > float(cs))
+    surviving: List[Tuple[float, float]] = []
+    cat_cursor = 0.0
+
+    for seg_s, seg_e in segments:
+        seg_len = seg_e - seg_s
+        seg_cat_start = cat_cursor
+        seg_cat_end = cat_cursor + seg_len
+        pos = seg_cat_start
+
+        for cs, ce in sorted_cuts:
+            if ce <= seg_cat_start:
+                continue
+            if cs >= seg_cat_end:
+                break
+            if cs > pos + min_subseg_sec:
+                s_off = pos - seg_cat_start
+                e_off = min(seg_cat_end, cs) - seg_cat_start
+                surviving.append((round(seg_s + s_off, 3), round(seg_s + e_off, 3)))
+            pos = max(pos, min(seg_cat_end, ce))
+
+        if seg_cat_end - pos > min_subseg_sec:
+            s_off = pos - seg_cat_start
+            surviving.append((round(seg_s + s_off, 3), round(seg_e, 3)))
+
+        cat_cursor = seg_cat_end
+
+    return surviving
+
+
 def filter_loud_pauses_in_gap(
     cs: float,
     ce: float,

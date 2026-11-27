@@ -6,18 +6,23 @@ import {
   FileEdit,
   Gauge,
   Loader2,
+  Play,
+  Redo2,
   Rocket,
   Save,
   Scissors,
   Send,
   Sparkles,
   Trash2,
+  Undo2,
 } from 'lucide-react';
 import {
   addGlossaryEntry,
   bulkDeleteClips,
   getClip,
+  getClipFilmstrip,
   getClipFrameUrl,
+  getClipSourceUrl,
   patchClipDraft,
   reexportClip,
   saveCreatorLayout,
@@ -25,15 +30,18 @@ import {
 import { CAPTION_STYLES, LAYOUT_SPECS, normalizeCaptionStyleId } from '../presets';
 import {
   ClipManifest,
+  ClipSegment,
   ClipSummary,
   CreatorProfile,
   CropBox,
+  FilmstripFrame,
   JobRecord,
   PacingModeId,
   Word,
 } from '../types';
 import { CanvasPreview } from './CanvasPreview';
 import { CropEditorCanvas } from './CropEditorCanvas';
+import { FilmstripTimeline } from './FilmstripTimeline';
 
 interface ClipEditorViewProps {
   clips: ClipSummary[];
@@ -58,6 +66,38 @@ const PACING_OPTIONS: Array<{ id: PacingModeId; label: string; desc: string }> =
 const SPEED_OPTIONS = [1.0, 1.05, 1.1, 1.15, 1.25];
 
 type SaveState = 'saved' | 'unsaved' | 'settling' | 'saving';
+
+const MAX_UNDO_STEPS = 50;
+
+interface EditorSnapshot {
+  facecamCrop: CropBox;
+  gameplayCrop: CropBox;
+  faceSizePercent: number;
+  facePosition: 'top' | 'bottom';
+  layoutPreset: string;
+  captionStyle: string;
+  trimStartSec: number;
+  trimEndSec: number;
+  segments: ClipSegment[];
+  pacingMode: PacingModeId;
+  playbackSpeed: number;
+  words: Word[];
+}
+
+const cloneSnapshot = (s: EditorSnapshot): EditorSnapshot => ({
+  facecamCrop: { ...s.facecamCrop },
+  gameplayCrop: { ...s.gameplayCrop },
+  faceSizePercent: s.faceSizePercent,
+  facePosition: s.facePosition,
+  layoutPreset: s.layoutPreset,
+  captionStyle: s.captionStyle,
+  trimStartSec: s.trimStartSec,
+  trimEndSec: s.trimEndSec,
+  segments: s.segments.map((seg) => ({ ...seg })),
+  pacingMode: s.pacingMode,
+  playbackSpeed: s.playbackSpeed,
+  words: s.words.map((w) => ({ ...w })),
+});
 
 const normCrop = (c: any, fallback: CropBox): CropBox => {
   if (!c) return fallback;
@@ -95,10 +135,23 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
   const [captionStyle, setCaptionStyle] = useState<string>('viral_pop');
   const [trimStartSec, setTrimStartSec] = useState<number>(0);
   const [trimEndSec, setTrimEndSec] = useState<number>(30);
+  const [segments, setSegments] = useState<ClipSegment[]>([]);
+  const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const [pacingMode, setPacingMode] = useState<PacingModeId>('normal');
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
   const [words, setWords] = useState<Word[]>([]);
   const [origWords, setOrigWords] = useState<string[]>([]);
+
+  const [sourceDurationSec, setSourceDurationSec] = useState<number>(30);
+  const [padBeforeSec, setPadBeforeSec] = useState<number>(0);
+  const [padAfterSec, setPadAfterSec] = useState<number>(0);
+  const [filmstripFrames, setFilmstripFrames] = useState<FilmstripFrame[]>([]);
+  const [filmstripLoading, setFilmstripLoading] = useState<boolean>(false);
+  const [playheadTime, setPlayheadTime] = useState<number>(0);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+
+  const [undoStack, setUndoStack] = useState<EditorSnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<EditorSnapshot[]>([]);
 
   const [creatorName, setCreatorName] = useState<string>('');
   const [frameTime, setFrameTime] = useState<number>(1.0);
@@ -115,7 +168,14 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const isHydratingRef = useRef<boolean>(false);
-  const justHydratedRef = useRef<boolean>(false);
+  const justHydratedSaveRef = useRef<boolean>(false);
+  const justHydratedHistRef = useRef<boolean>(false);
+  const isApplyingHistoryRef = useRef<boolean>(false);
+  const lastCommittedSnapRef = useRef<EditorSnapshot | null>(null);
+  const pendingPrevSnapRef = useRef<EditorSnapshot | null>(null);
+  const historyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const segSeqRef = useRef<number>(1);
+
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const frameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -123,6 +183,93 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
   const pendingDraftRef = useRef<{ clipId: string; payload: Record<string, any>; dirty: boolean } | null>(null);
   const activeClipIdRef = useRef<string>(selectedClipId);
   activeClipIdRef.current = selectedClipId;
+
+  const currentSnapshot = useMemo<EditorSnapshot>(
+    () => ({
+      facecamCrop,
+      gameplayCrop,
+      faceSizePercent,
+      facePosition,
+      layoutPreset,
+      captionStyle,
+      trimStartSec,
+      trimEndSec,
+      segments,
+      pacingMode,
+      playbackSpeed,
+      words,
+    }),
+    [
+      facecamCrop,
+      gameplayCrop,
+      faceSizePercent,
+      facePosition,
+      layoutPreset,
+      captionStyle,
+      trimStartSec,
+      trimEndSec,
+      segments,
+      pacingMode,
+      playbackSpeed,
+      words,
+    ]
+  );
+
+  const applySnapshot = useCallback((snap: EditorSnapshot) => {
+    const c = cloneSnapshot(snap);
+    isApplyingHistoryRef.current = true;
+    lastCommittedSnapRef.current = cloneSnapshot(c);
+    pendingPrevSnapRef.current = null;
+    setFacecamCrop(c.facecamCrop);
+    setGameplayCrop(c.gameplayCrop);
+    setFaceSizePercent(c.faceSizePercent);
+    setFacePosition(c.facePosition);
+    setLayoutPreset(c.layoutPreset);
+    setCaptionStyle(c.captionStyle);
+    setTrimStartSec(c.trimStartSec);
+    setTrimEndSec(c.trimEndSec);
+    setSegments(c.segments);
+    setSelectedSegmentId((prev) =>
+      prev && c.segments.some((s) => s.id === prev) ? prev : c.segments[0]?.id ?? null
+    );
+    setPacingMode(c.pacingMode);
+    setPlaybackSpeed(c.playbackSpeed);
+    setWords(c.words);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    let baseUndo = undoStack;
+    if (pendingPrevSnapRef.current !== null) {
+      if (historyTimerRef.current) {
+        clearTimeout(historyTimerRef.current);
+        historyTimerRef.current = null;
+      }
+      baseUndo = [...undoStack, cloneSnapshot(pendingPrevSnapRef.current)].slice(-MAX_UNDO_STEPS);
+      lastCommittedSnapRef.current = cloneSnapshot(currentSnapshot);
+      pendingPrevSnapRef.current = null;
+    }
+    if (baseUndo.length === 0) return;
+    const target = baseUndo[baseUndo.length - 1];
+    const nextUndo = baseUndo.slice(0, -1);
+    const curClone = cloneSnapshot(currentSnapshot);
+    setUndoStack(nextUndo);
+    setRedoStack((prev) => [...prev, curClone].slice(-MAX_UNDO_STEPS));
+    applySnapshot(target);
+  }, [undoStack, currentSnapshot, applySnapshot]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    if (historyTimerRef.current) {
+      clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
+    pendingPrevSnapRef.current = null;
+    const target = redoStack[redoStack.length - 1];
+    const curClone = cloneSnapshot(currentSnapshot);
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev, curClone].slice(-MAX_UNDO_STEPS));
+    applySnapshot(target);
+  }, [redoStack, currentSnapshot, applySnapshot]);
 
   const creatorList = Object.keys(creators);
   const validSummary = useMemo(
@@ -169,11 +316,36 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
 
     const controller = new AbortController();
     isHydratingRef.current = true;
-    justHydratedRef.current = false;
+    justHydratedSaveRef.current = false;
+    justHydratedHistRef.current = false;
+    isApplyingHistoryRef.current = false;
+    pendingPrevSnapRef.current = null;
+    if (historyTimerRef.current) {
+      clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
     pendingDraftRef.current = null;
     setLoading(true);
+    setFilmstripLoading(true);
+    setFilmstripFrames([]);
+    setIsPlaying(false);
+    setUndoStack([]);
+    setRedoStack([]);
     setErrorMsg(null);
     setSaveState('saved');
+
+    getClipFilmstrip(selectedClipId, 10, controller.signal)
+      .then((fs) => {
+        if (controller.signal.aborted) return;
+        setFilmstripFrames(fs.frames || []);
+        if (fs.durationSec > 0) {
+          setSourceDurationSec(fs.durationSec);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setFilmstripLoading(false);
+      });
 
     getClip(selectedClipId, controller.signal)
       .then((detail) => {
@@ -184,33 +356,77 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
         }
         const m = detail.manifest;
         const dur = Number(m.durationSec || 30.0);
-        justHydratedRef.current = true;
-        setManifest(m);
-        setClipStatus(detail.summary?.status || m.status || (detail.summary?.has_mp4 ? 'exported' : 'draft'));
-        setGlossary(detail.glossary || {});
-        setFacecamCrop(normCrop(m.facecamCrop, { x: 0.74, y: 0.02, w: 0.24, h: 0.28 }));
-        setGameplayCrop(normCrop(m.gameplayCrop, { x: 0.08, y: 0.0, w: 0.56, h: 1.0 }));
+        const srcDur = Math.max(1, Number(m.sourceDurationSec || dur || 30.0));
+        const padB = Math.max(0, Number(m.padBeforeSec ?? 0));
+        const padA = Math.max(0, Number(m.padAfterSec ?? 0));
+        const tIn = Math.max(0, Math.min(srcDur - 0.5, Number(m.trimStartSec ?? padB)));
+        const tOut = Math.max(tIn + 0.5, Math.min(srcDur, Number(m.trimEndSec ?? srcDur)));
+        const segs: ClipSegment[] = Array.isArray(m.segments)
+          ? m.segments
+              .map((s, i) => ({
+                id: String(s.id || `seg_${i + 1}`),
+                start: Number(s.start || 0),
+                end: Number(s.end || 0),
+              }))
+              .filter((s) => s.end > s.start + 0.05)
+          : [];
+
+        const initFc = normCrop(m.facecamCrop, { x: 0.74, y: 0.02, w: 0.24, h: 0.28 });
+        const initGp = normCrop(m.gameplayCrop, { x: 0.08, y: 0.0, w: 0.56, h: 1.0 });
         const lay = m.layoutPreset || m.styleConfig?.layout?.name || 'split_50_50';
         const normLay = lay === 'blurred_pillarbox' ? 'blurred' : lay;
-        setLayoutPreset(normLay);
-        setFaceSizePercent(
-          Math.max(20, Math.min(60, m.faceSizePercent || (normLay === 'split_30_70' ? 30 : 50)))
-        );
-        setFacePosition(m.facePosition === 'bottom' ? 'bottom' : 'top');
-        setCaptionStyle(normalizeCaptionStyleId(m.styleConfig?.name || m.styleConfig?.caption_style));
-        setTrimStartSec(Number(m.trimStartSec ?? 0));
-        setTrimEndSec(Number(m.trimEndSec ?? dur));
-        setPacingMode((m.pacingMode as PacingModeId) || 'normal');
-        setPlaybackSpeed(Number(m.playbackSpeed ?? 1.0));
-        setFrameTime(1.0);
-        setDebouncedFrameTime(1.0);
-
+        const initFacePct = Math.max(20, Math.min(60, m.faceSizePercent || (normLay === 'split_30_70' ? 30 : 50)));
+        const initFacePos: 'top' | 'bottom' = m.facePosition === 'bottom' ? 'bottom' : 'top';
+        const initCapStyle = normalizeCaptionStyleId(m.styleConfig?.name || m.styleConfig?.caption_style);
+        const initPacing = (m.pacingMode as PacingModeId) || 'normal';
+        const initSpeed = Number(m.playbackSpeed ?? 1.0);
         const list = (m.words || []).map((w) => ({
           text: w.text || w.word || '',
           start: Number(w.start || 0),
           end: Number(w.end || 0),
           style: (w.style || 'normal') as Word['style'],
         }));
+
+        const initSnap: EditorSnapshot = {
+          facecamCrop: initFc,
+          gameplayCrop: initGp,
+          faceSizePercent: initFacePct,
+          facePosition: initFacePos,
+          layoutPreset: normLay,
+          captionStyle: initCapStyle,
+          trimStartSec: tIn,
+          trimEndSec: tOut,
+          segments: segs,
+          pacingMode: initPacing,
+          playbackSpeed: initSpeed,
+          words: list,
+        };
+        lastCommittedSnapRef.current = cloneSnapshot(initSnap);
+        justHydratedSaveRef.current = true;
+        justHydratedHistRef.current = true;
+
+        setManifest(m);
+        setClipStatus(detail.summary?.status || m.status || (detail.summary?.has_mp4 ? 'exported' : 'draft'));
+        setGlossary(detail.glossary || {});
+        setFacecamCrop(initFc);
+        setGameplayCrop(initGp);
+        setLayoutPreset(normLay);
+        setFaceSizePercent(initFacePct);
+        setFacePosition(initFacePos);
+        setCaptionStyle(initCapStyle);
+        setSourceDurationSec((prev) => Math.max(prev, srcDur));
+        setPadBeforeSec(padB);
+        setPadAfterSec(padA);
+        setTrimStartSec(tIn);
+        setTrimEndSec(tOut);
+        setSegments(segs);
+        setSelectedSegmentId(segs[0]?.id ?? null);
+        setPlayheadTime(segs[0]?.start ?? tIn);
+        setPacingMode(initPacing);
+        setPlaybackSpeed(initSpeed);
+        setFrameTime(Math.min(srcDur, padB + 1.0));
+        setDebouncedFrameTime(Math.min(srcDur, padB + 1.0));
+
         setWords(list);
         setOrigWords(list.map((w) => w.text));
         setFixedGlossaryIdx({});
@@ -232,6 +448,10 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
 
     return () => {
       controller.abort();
+      if (historyTimerRef.current) {
+        clearTimeout(historyTimerRef.current);
+        historyTimerRef.current = null;
+      }
     };
   }, [selectedClipId, validSummary?.id]);
 
@@ -275,10 +495,49 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     []
   );
 
+  // 50-step Undo/Redo history recorder (coalesces rapid pointer drags cleanly)
+  useEffect(() => {
+    if (justHydratedHistRef.current) {
+      justHydratedHistRef.current = false;
+      lastCommittedSnapRef.current = cloneSnapshot(currentSnapshot);
+      pendingPrevSnapRef.current = null;
+      return;
+    }
+    if (isApplyingHistoryRef.current) {
+      isApplyingHistoryRef.current = false;
+      lastCommittedSnapRef.current = cloneSnapshot(currentSnapshot);
+      pendingPrevSnapRef.current = null;
+      return;
+    }
+    if (isHydratingRef.current || !manifest || !validSummary) return;
+
+    if (pendingPrevSnapRef.current === null && lastCommittedSnapRef.current) {
+      if (JSON.stringify(lastCommittedSnapRef.current) === JSON.stringify(currentSnapshot)) {
+        return;
+      }
+      pendingPrevSnapRef.current = cloneSnapshot(lastCommittedSnapRef.current);
+    }
+
+    if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
+    historyTimerRef.current = setTimeout(() => {
+      const prevSnap = pendingPrevSnapRef.current;
+      pendingPrevSnapRef.current = null;
+      if (!prevSnap) return;
+      if (JSON.stringify(prevSnap) === JSON.stringify(currentSnapshot)) return;
+      lastCommittedSnapRef.current = cloneSnapshot(currentSnapshot);
+      setUndoStack((prev) => [...prev, prevSnap].slice(-MAX_UNDO_STEPS));
+      setRedoStack([]);
+    }, 220);
+
+    return () => {
+      if (historyTimerRef.current) clearTimeout(historyTimerRef.current);
+    };
+  }, [currentSnapshot, manifest, validSummary]);
+
   // 750ms Debounced & coalesced draft auto-save (Unsaved changes -> Waiting to settle -> Saved)
   useEffect(() => {
-    if (justHydratedRef.current) {
-      justHydratedRef.current = false;
+    if (justHydratedSaveRef.current) {
+      justHydratedSaveRef.current = false;
       isHydratingRef.current = false;
       return;
     }
@@ -293,6 +552,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
       captionStyle,
       trimStartSec,
       trimEndSec,
+      segments,
       pacingMode,
       playbackSpeed,
       words,
@@ -327,6 +587,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     captionStyle,
     trimStartSec,
     trimEndSec,
+    segments,
     pacingMode,
     playbackSpeed,
     words,
@@ -346,7 +607,8 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
         .then((detail) => {
           if (!detail.available || !detail.manifest || activeClipIdRef.current !== selectedClipId) return;
           const m = detail.manifest;
-          justHydratedRef.current = true;
+          justHydratedSaveRef.current = true;
+          justHydratedHistRef.current = true;
           isHydratingRef.current = true;
           setManifest(m);
           setClipStatus(detail.summary?.status || m.status || (detail.summary?.has_mp4 ? 'exported' : 'draft'));
@@ -419,6 +681,224 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     }
   };
 
+  const maxSrcDur = Math.max(
+    1,
+    Number(sourceDurationSec || manifest?.sourceDurationSec || manifest?.durationSec || validSummary?.duration || 30)
+  );
+
+  const nextSegId = useCallback(() => {
+    segSeqRef.current += 1;
+    return `seg_${Date.now()}_${segSeqRef.current}`;
+  }, []);
+
+  const handleChangeTrim = useCallback(
+    (nextIn: number, nextOut: number) => {
+      const clampedIn = Number(Math.max(0, Math.min(nextIn, maxSrcDur - 0.5)).toFixed(2));
+      const clampedOut = Number(Math.max(clampedIn + 0.5, Math.min(nextOut, maxSrcDur)).toFixed(2));
+      setTrimStartSec(clampedIn);
+      setTrimEndSec(clampedOut);
+    },
+    [maxSrcDur]
+  );
+
+  const handleUpdateSegment = useCallback(
+    (id: string, start: number, end: number) => {
+      setSegments((prev) =>
+        prev.map((s) =>
+          s.id === id
+            ? {
+                ...s,
+                start: Number(Math.max(0, Math.min(start, end - 0.3)).toFixed(2)),
+                end: Number(Math.min(maxSrcDur, Math.max(end, start + 0.3)).toFixed(2)),
+              }
+            : s
+        )
+      );
+    },
+    [maxSrcDur]
+  );
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    const t = Number(playheadTime.toFixed(2));
+    if (segments.length === 0) {
+      if (t < trimStartSec + 0.25 || t > trimEndSec - 0.25) return;
+      const id1 = nextSegId();
+      const id2 = nextSegId();
+      setSegments([
+        { id: id1, start: Number(trimStartSec.toFixed(2)), end: t },
+        { id: id2, start: t, end: Number(trimEndSec.toFixed(2)) },
+      ]);
+      setSelectedSegmentId(id2);
+      return;
+    }
+
+    let targetIdx = segments.findIndex(
+      (s) => s.id === selectedSegmentId && t >= s.start + 0.25 && t <= s.end - 0.25
+    );
+    if (targetIdx < 0) {
+      targetIdx = segments.findIndex((s) => t >= s.start + 0.25 && t <= s.end - 0.25);
+    }
+    if (targetIdx < 0) return;
+
+    const target = segments[targetIdx];
+    const rightId = nextSegId();
+    const leftSeg: ClipSegment = { ...target, end: t };
+    const rightSeg: ClipSegment = { id: rightId, start: t, end: target.end };
+    setSegments((prev) => [
+      ...prev.slice(0, targetIdx),
+      leftSeg,
+      rightSeg,
+      ...prev.slice(targetIdx + 1),
+    ]);
+    setSelectedSegmentId(rightId);
+  }, [playheadTime, segments, selectedSegmentId, trimStartSec, trimEndSec, nextSegId]);
+
+  const handleRemoveSegment = useCallback(() => {
+    if (segments.length <= 1) return;
+    const idx = Math.max(0, segments.findIndex((s) => s.id === selectedSegmentId));
+    const next = segments.filter((_, i) => i !== idx);
+    setSegments(next);
+    const nextSel = next[Math.min(idx, next.length - 1)]?.id ?? null;
+    setSelectedSegmentId(nextSel);
+  }, [segments, selectedSegmentId]);
+
+  const handleDuplicateSegment = useCallback(() => {
+    if (segments.length === 0) {
+      const id1 = nextSegId();
+      const id2 = nextSegId();
+      setSegments([
+        { id: id1, start: Number(trimStartSec.toFixed(2)), end: Number(trimEndSec.toFixed(2)) },
+        { id: id2, start: Number(trimStartSec.toFixed(2)), end: Number(trimEndSec.toFixed(2)) },
+      ]);
+      setSelectedSegmentId(id2);
+      return;
+    }
+    const idx = Math.max(0, segments.findIndex((s) => s.id === selectedSegmentId));
+    const target = segments[idx];
+    const copyId = nextSegId();
+    const copySeg: ClipSegment = { id: copyId, start: target.start, end: target.end };
+    setSegments((prev) => [...prev.slice(0, idx + 1), copySeg, ...prev.slice(idx + 1)]);
+    setSelectedSegmentId(copyId);
+  }, [segments, selectedSegmentId, trimStartSec, trimEndSec, nextSegId]);
+
+  const handleMoveSegment = useCallback(
+    (dir: -1 | 1) => {
+      if (segments.length < 2) return;
+      const idx = Math.max(0, segments.findIndex((s) => s.id === selectedSegmentId));
+      const targetIdx = idx + dir;
+      if (targetIdx < 0 || targetIdx >= segments.length) return;
+      setSegments((prev) => {
+        const copy = [...prev];
+        const tmp = copy[idx];
+        copy[idx] = copy[targetIdx];
+        copy[targetIdx] = tmp;
+        return copy;
+      });
+    },
+    [segments, selectedSegmentId]
+  );
+
+  const handleResetTimeline = useCallback(() => {
+    const defIn = Math.max(0, Math.min(maxSrcDur - 0.5, padBeforeSec));
+    const defOut =
+      padAfterSec > 0
+        ? Math.max(defIn + 0.5, Math.min(maxSrcDur, maxSrcDur - padAfterSec))
+        : maxSrcDur;
+    setSegments([]);
+    setSelectedSegmentId(null);
+    setTrimStartSec(Number(defIn.toFixed(2)));
+    setTrimEndSec(Number(defOut.toFixed(2)));
+    setPlayheadTime(Number(defIn.toFixed(2)));
+  }, [maxSrcDur, padBeforeSec, padAfterSec]);
+
+  const setInAtPlayhead = useCallback(() => {
+    const t = Number(Math.max(0, Math.min(playheadTime, maxSrcDur)).toFixed(2));
+    if (segments.length > 0) {
+      const idx = Math.max(0, segments.findIndex((s) => s.id === selectedSegmentId));
+      const seg = segments[idx];
+      if (!seg) return;
+      const nextS = Math.min(t, seg.end - 0.3);
+      handleUpdateSegment(seg.id, nextS, seg.end);
+    } else {
+      handleChangeTrim(Math.min(t, trimEndSec - 0.5), trimEndSec);
+    }
+  }, [playheadTime, maxSrcDur, segments, selectedSegmentId, handleUpdateSegment, handleChangeTrim, trimEndSec]);
+
+  const setOutAtPlayhead = useCallback(() => {
+    const t = Number(Math.max(0, Math.min(playheadTime, maxSrcDur)).toFixed(2));
+    if (segments.length > 0) {
+      const idx = Math.max(0, segments.findIndex((s) => s.id === selectedSegmentId));
+      const seg = segments[idx];
+      if (!seg) return;
+      const nextE = Math.max(t, seg.start + 0.3);
+      handleUpdateSegment(seg.id, seg.start, nextE);
+    } else {
+      handleChangeTrim(trimStartSec, Math.max(t, trimStartSec + 0.5));
+    }
+  }, [playheadTime, maxSrcDur, segments, selectedSegmentId, handleUpdateSegment, handleChangeTrim, trimStartSec]);
+
+  // Global Keyboard Shortcuts (strictly ignored when focus is inside <input>, <textarea>, or <select>)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!manifest) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+          return;
+        }
+        if ((k === 'z' && e.shiftKey) || k === 'y') {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+        return;
+      }
+
+      if (e.altKey) return;
+
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        setIsPlaying((p) => !p);
+      } else if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const delta = e.shiftKey ? -1.0 : -0.1;
+        setPlayheadTime((cur) => Number(Math.max(0, Math.min(maxSrcDur, cur + delta)).toFixed(2)));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const delta = e.shiftKey ? 1.0 : 0.1;
+        setPlayheadTime((cur) => Number(Math.max(0, Math.min(maxSrcDur, cur + delta)).toFixed(2)));
+      } else if (e.key === 'i' || e.key === 'I') {
+        e.preventDefault();
+        setInAtPlayhead();
+      } else if (e.key === 'o' || e.key === 'O') {
+        e.preventDefault();
+        setOutAtPlayhead();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    manifest,
+    maxSrcDur,
+    handleUndo,
+    handleRedo,
+    handleSplitAtPlayhead,
+    setInAtPlayhead,
+    setOutAtPlayhead,
+  ]);
+
   const handleReexport = async () => {
     if (!validSummary || reexporting || cooldownActive) return;
     if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
@@ -439,6 +919,7 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
         captionStyle,
         trimStartSec,
         trimEndSec,
+        segments,
         pacingMode,
         playbackSpeed,
         words,
@@ -466,11 +947,14 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
     if (patchAbortRef.current) patchAbortRef.current.abort();
     setConfirmDeleteOpen(false);
+    setIsPlaying(false);
     setDeletingClip(true);
+    setFilmstripFrames([]);
     setErrorMsg(null);
     setManifest(null);
     let deletedOk = false;
     try {
+      await new Promise((resolve) => setTimeout(resolve, 60));
       const res = await bulkDeleteClips([targetId], true);
       if (res.skipped_active.includes(targetId)) {
         setManifest(prevManifest);
@@ -492,17 +976,6 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     }
   };
 
-  // Compute live preview words BEFORE any early return (Rules of Hooks)
-  const previewWords = useMemo(() => {
-    return words
-      .filter((w) => w.end >= trimStartSec && w.start <= trimEndSec)
-      .map((w) => ({
-        ...w,
-        start: Math.max(0, (w.start - trimStartSec) / playbackSpeed),
-        end: Math.max(0.05, (Math.min(trimEndSec, w.end) - trimStartSec) / playbackSpeed),
-      }));
-  }, [words, trimStartSec, trimEndSec, playbackSpeed]);
-
   if (clips.length === 0) {
     return (
       <div className="h-full flex items-center justify-center p-8 text-sm text-zinc-500">
@@ -511,9 +984,20 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     );
   }
 
-  const maxDur = Math.max(1, Number(manifest?.durationSec || validSummary?.duration || 30));
+  const maxDur = maxSrcDur;
   const frameUrl = !deletingClip && validSummary ? getClipFrameUrl(validSummary.id, debouncedFrameTime) : null;
+  const sourceVideoUrl = !deletingClip && validSummary ? getClipSourceUrl(validSummary.id) : null;
+  const sourceVideoBUrl =
+    !deletingClip && validSummary && manifest?.mode === 'comparison_split'
+      ? getClipSourceUrl(validSummary.id, 'b')
+      : null;
   const isDraft = clipStatus === 'draft' || !validSummary?.has_mp4;
+  const canUndo = undoStack.length > 0 || pendingPrevSnapRef.current !== null;
+  const canRedo = redoStack.length > 0;
+  const activeLengthDisplay =
+    segments.length > 0
+      ? segments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0) / playbackSpeed
+      : Math.max(0.5, trimEndSec - trimStartSec) / playbackSpeed;
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
@@ -578,6 +1062,31 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            <div className="inline-flex items-center gap-1 mr-1">
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={!canUndo}
+                title="Undo (Ctrl+Z)"
+                aria-label="Undo"
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-35 border border-white/10 text-zinc-200 text-xs font-semibold transition"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                Undo
+              </button>
+              <button
+                type="button"
+                onClick={handleRedo}
+                disabled={!canRedo}
+                title="Redo (Ctrl+Shift+Z)"
+                aria-label="Redo"
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 disabled:opacity-35 border border-white/10 text-zinc-200 text-xs font-semibold transition"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+                Redo
+              </button>
+            </div>
+
             {validSummary && !confirmDeleteOpen && (
               <button
                 type="button"
@@ -804,28 +1313,51 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           </div>
         </div>
 
-        {/* Pacing & Trim Controls */}
-        <div className="p-4 rounded-2xl bg-dark-surface border border-white/10 space-y-3">
+        {/* Filmstrip Timeline, Segments, Pacing & Trim Controls */}
+        <div className="p-4 rounded-2xl bg-dark-surface border border-white/10 space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-bold text-white">
               <Clock className="w-4 h-4 text-amber-400" />
-              <span>Pacing & Trim Controls</span>
+              <span>Filmstrip Timeline, Segments & Pacing</span>
             </div>
             <span className="text-xs font-mono text-zinc-300">
               Active length:{' '}
               <span className="text-amber-300 font-semibold">
-                {((Math.max(0.5, trimEndSec - trimStartSec)) / playbackSpeed).toFixed(1)}s
+                {activeLengthDisplay.toFixed(1)}s
               </span>
             </span>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
-            {/* Trim In / Out Sliders */}
+          <FilmstripTimeline
+            frames={filmstripFrames}
+            loading={filmstripLoading}
+            sourceDurationSec={maxDur}
+            padBeforeSec={padBeforeSec}
+            padAfterSec={padAfterSec}
+            trimStartSec={trimStartSec}
+            trimEndSec={trimEndSec}
+            segments={segments}
+            selectedSegmentId={selectedSegmentId}
+            playheadTime={playheadTime}
+            playbackSpeed={playbackSpeed}
+            onSeek={(t) => setPlayheadTime(Math.max(0, Math.min(maxDur, t)))}
+            onChangeTrim={handleChangeTrim}
+            onSelectSegment={setSelectedSegmentId}
+            onUpdateSegment={handleUpdateSegment}
+            onSplitAtPlayhead={handleSplitAtPlayhead}
+            onRemoveSegment={handleRemoveSegment}
+            onDuplicateSegment={handleDuplicateSegment}
+            onMoveSegment={handleMoveSegment}
+            onResetTimeline={handleResetTimeline}
+          />
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs pt-2 border-t border-white/10">
+            {/* Trim In / Out Sliders spanning [0, sourceDurationSec] */}
             <div className="p-3 rounded-xl bg-dark-control border border-white/10 space-y-2">
               <div className="flex items-center justify-between font-semibold text-zinc-200">
                 <span className="flex items-center gap-1.5">
                   <Scissors className="w-3.5 h-3.5 text-amber-400" />
-                  In / Out Trim
+                  In / Out Fine Trim
                 </span>
                 <span className="font-mono text-amber-300">
                   {trimStartSec.toFixed(1)}s – {trimEndSec.toFixed(1)}s
@@ -837,10 +1369,10 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
                   <input
                     type="range"
                     min={0}
-                    max={Math.max(0, trimEndSec - 1.0)}
+                    max={Math.max(0, trimEndSec - 0.5)}
                     step={0.1}
                     value={trimStartSec}
-                    onChange={(e) => setTrimStartSec(Math.min(Number(e.target.value), trimEndSec - 1.0))}
+                    onChange={(e) => setTrimStartSec(Math.min(Number(e.target.value), trimEndSec - 0.5))}
                     className="flex-1 accent-amber-500"
                   />
                 </div>
@@ -848,11 +1380,11 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
                   <span className="w-8 text-[10px] text-zinc-400">Out</span>
                   <input
                     type="range"
-                    min={Math.min(maxDur, trimStartSec + 1.0)}
+                    min={Math.min(maxDur, trimStartSec + 0.5)}
                     max={maxDur}
                     step={0.1}
                     value={trimEndSec}
-                    onChange={(e) => setTrimEndSec(Math.max(Number(e.target.value), trimStartSec + 1.0))}
+                    onChange={(e) => setTrimEndSec(Math.max(Number(e.target.value), trimStartSec + 0.5))}
                     className="flex-1 accent-amber-500"
                   />
                 </div>
@@ -936,19 +1468,26 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
                 w.text.trim().length > 0 &&
                 orig.trim().toLowerCase() !== w.text.trim().toLowerCase();
               const isSaved = fixedGlossaryIdx[idx];
+              const isWordActive = playheadTime >= w.start && playheadTime <= w.end + 0.08;
 
               return (
                 <div
                   key={`${idx}-${w.start}`}
-                  className={`p-2 rounded-xl border flex items-center gap-1.5 ${
-                    isChanged
+                  onClick={() => setPlayheadTime(w.start)}
+                  className={`p-2 rounded-xl border flex items-center gap-1.5 cursor-pointer transition ${
+                    isWordActive
+                      ? 'bg-amber-500/20 border-amber-400 ring-1 ring-amber-400/50'
+                      : isChanged
                       ? 'bg-amber-500/10 border-amber-500/40'
-                      : 'bg-dark-control border-white/10'
+                      : 'bg-dark-control border-white/10 hover:border-white/25'
                   }`}
                 >
                   <button
                     type="button"
-                    onClick={() => handleCycleWordStyle(idx)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCycleWordStyle(idx);
+                    }}
                     title={`Click to cycle style (current: ${w.style || 'normal'})`}
                     className={`w-2 h-6 rounded-full shrink-0 ${
                       w.style === 'profanity'
@@ -962,17 +1501,33 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
                     <input
                       type="text"
                       value={w.text}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPlayheadTime(w.start);
+                      }}
                       onChange={(e) => handleWordEdit(idx, e.target.value)}
                       className="w-full bg-transparent text-xs font-semibold text-white focus:outline-none"
                     />
-                    <div className="text-[10px] font-mono text-zinc-500">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPlayheadTime(w.start);
+                      }}
+                      title="Jump video playhead to this word"
+                      className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-400 hover:text-amber-300"
+                    >
+                      <Play className="w-2.5 h-2.5" />
                       {w.start.toFixed(2)}s – {w.end.toFixed(2)}s
-                    </div>
+                    </button>
                   </div>
                   {isChanged && (
                     <button
                       type="button"
-                      onClick={() => handleAlwaysFix(idx)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleAlwaysFix(idx);
+                      }}
                       className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-[10px] font-bold shrink-0"
                     >
                       Always fix
@@ -990,11 +1545,11 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
         </div>
       </div>
 
-      {/* Right Rail Instant Canvas Preview synced live with 2-box crops & words */}
+      {/* Right Rail Instant Live-Video Canvas Preview synced with crops, segments & words */}
       <aside className="w-[320px] shrink-0 border-l border-white/10 bg-[#0B0B0E] overflow-y-auto p-4 space-y-4">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
           <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-          <span>Live Geometry Preview (60fps)</span>
+          <span>Live Video Canvas Preview (60fps)</span>
         </div>
 
         <CanvasPreview
@@ -1004,11 +1559,23 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           facePosition={facePosition}
           facecamCrop={facecamCrop}
           gameplayCrop={gameplayCrop}
-          words={previewWords}
+          words={words}
           mode={manifest?.mode || 'stream_clip'}
           hookText={manifest?.hookCard?.enabled ? manifest.hookCard.text : ''}
           gameBadge={manifest?.gameBadge || validSummary?.game_badge || 'GTA 6'}
+          labelA={manifest?.comparison?.topLabel || 'BEFORE'}
+          labelB={manifest?.comparison?.bottomLabel || 'AFTER'}
           sourceFrameUrl={frameUrl}
+          sourceVideoUrl={sourceVideoUrl}
+          sourceVideoBUrl={sourceVideoBUrl}
+          trimStartSec={trimStartSec}
+          trimEndSec={trimEndSec}
+          playbackSpeed={playbackSpeed}
+          segments={segments}
+          externalTime={playheadTime}
+          onTimeUpdate={setPlayheadTime}
+          isPlayingExternal={isPlaying}
+          onPlayingChange={setIsPlaying}
           showSafeZones={showSafeZones}
           onToggleSafeZones={onToggleSafeZones}
           compact

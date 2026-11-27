@@ -105,7 +105,7 @@ from workflow.core.storage_cleaner import (
 )
 from workflow.core.media_guard import probe_best_h264_encoder
 from workflow.core.tts_client import DEFAULT_VOICE_REF, DEFAULT_VOICE_REF_TEXT, resolve_qwen_python
-from workflow.media_utils import FFMPEG_BIN
+from workflow.media_utils import FFMPEG_BIN, probe_media
 from workflow.remotion_bridge import (
     REMOTION_DIR,
     REMOTION_JOB_DIR,
@@ -200,6 +200,108 @@ def _norm_crop(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
         "wPct": w,
         "hPct": h,
     }
+
+
+_ALLOWED_SOURCE_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+
+
+def _is_within_dir(real_path: str, real_base: str) -> bool:
+    np = os.path.normcase(real_path)
+    nb = os.path.normcase(real_base)
+    if np == nb:
+        return False
+    try:
+        return os.path.commonpath([nb, np]) == nb
+    except ValueError:
+        return False
+
+
+def _is_safe_source_video_path(cand_path: str, repo_root: str = _REPO_ROOT) -> Optional[str]:
+    """
+    Validate that `cand_path` resolves via `os.path.realpath` to a real video file
+    strictly inside `<repo_root>/output/` or `<repo_root>/remotion/public/job/`
+    and never inside `tokens/` or non-video files.
+    """
+    if not cand_path or not str(cand_path).strip():
+        return None
+    try:
+        real_p = os.path.realpath(str(cand_path).strip())
+    except OSError:
+        return None
+    if not os.path.isfile(real_p):
+        return None
+    if os.path.splitext(real_p)[1].lower() not in _ALLOWED_SOURCE_VIDEO_EXTS:
+        return None
+
+    real_output = os.path.realpath(os.path.join(repo_root, "output"))
+    real_remotion_job = os.path.realpath(os.path.join(repo_root, "remotion", "public", "job"))
+    real_tokens = os.path.realpath(os.path.join(repo_root, "output", "tmp", "tokens"))
+
+    if _is_within_dir(real_p, real_tokens) or os.path.normcase(real_p) == os.path.normcase(real_tokens):
+        return None
+
+    if _is_within_dir(real_p, real_output):
+        rel_parts = os.path.relpath(real_p, real_output).split(os.sep)
+        if any(part.lower() == "tokens" for part in rel_parts):
+            return None
+        return real_p
+
+    if _is_within_dir(real_p, real_remotion_job):
+        return real_p
+
+    return None
+
+
+def _expand_source_candidates(raw_val: Optional[str], repo_root: str) -> List[str]:
+    s = str(raw_val or "").strip()
+    if not s:
+        return []
+    if os.path.isabs(s):
+        return [s]
+    rel_clean = s.lstrip("/\\")
+    return [
+        os.path.join(repo_root, "remotion", "public", rel_clean),
+        os.path.join(repo_root, rel_clean),
+    ]
+
+
+def _resolve_clip_source_video(
+    clip_id: str,
+    manifest: Optional[Dict[str, Any]] = None,
+    side: Optional[str] = None,
+    repo_root: str = _REPO_ROOT,
+) -> Optional[str]:
+    """
+    Safely resolve the underlying playable MP4 source for `clip_id` (and optional
+    `side=a|b` for comparison_split clips), enforcing realpath containment.
+    """
+    side_norm = (side or "").strip().lower()
+    m = manifest if isinstance(manifest, dict) else {}
+    comp = m.get("comparison") if isinstance(m.get("comparison"), dict) else {}
+    candidates: List[str] = []
+
+    if side_norm == "b":
+        candidates.extend(_expand_source_candidates(comp.get("bottomSrc"), repo_root))
+        candidates.extend(_expand_source_candidates(m.get("bottomVideoSrc"), repo_root))
+        candidates.append(os.path.join(repo_root, "remotion", "public", "job", f"{clip_id}_comp_bottom.mp4"))
+    else:
+        if side_norm == "a":
+            candidates.extend(_expand_source_candidates(comp.get("topSrc"), repo_root))
+            candidates.extend(_expand_source_candidates(m.get("topVideoSrc"), repo_root))
+            candidates.append(os.path.join(repo_root, "remotion", "public", "job", f"{clip_id}_comp_top.mp4"))
+        candidates.extend(_expand_source_candidates(m.get("sourceClipPath"), repo_root))
+        if not side_norm and comp:
+            candidates.extend(_expand_source_candidates(comp.get("topSrc"), repo_root))
+        candidates.append(os.path.join(_tmp_dir(repo_root), clip_id, "source_clip.mp4"))
+        candidates.append(os.path.join(repo_root, "remotion", "public", "job", f"{clip_id}_source.mp4"))
+        candidates.extend(_expand_source_candidates(m.get("videoSrc"), repo_root))
+        candidates.append(os.path.join(_shorts_dir(repo_root), f"{clip_id}.mp4"))
+
+    for cand in candidates:
+        safe = _is_safe_source_video_path(cand, repo_root=repo_root)
+        if safe:
+            return safe
+    return None
 
 
 def _find_cached_source_clip(clip_id: str, manifest: Optional[Dict[str, Any]] = None, repo_root: str = _REPO_ROOT) -> Optional[str]:
@@ -598,11 +700,52 @@ def _apply_reexport_edits_to_manifest(
     if payload.get("preEffect") is not None and isinstance(payload["preEffect"], dict):
         manifest["preEffect"] = payload["preEffect"]
 
-    # Pacing & Trim fields (non-destructive)
+    # Pacing, Segments & Trim fields (non-destructive)
+    max_src_dur = float(manifest.get("sourceDurationSec") or 0.0)
     if payload.get("trimStartSec") is not None:
-        manifest["trimStartSec"] = round(max(0.0, float(payload["trimStartSec"])), 2)
+        ts_val = round(max(0.0, float(payload["trimStartSec"])), 3)
+        if max_src_dur > 0.0:
+            ts_val = min(max_src_dur, ts_val)
+        manifest["trimStartSec"] = ts_val
     if payload.get("trimEndSec") is not None:
-        manifest["trimEndSec"] = round(max(0.5, float(payload["trimEndSec"])), 2)
+        te_val = round(max(0.5, float(payload["trimEndSec"])), 3)
+        if max_src_dur > 0.0:
+            te_val = min(max_src_dur, te_val)
+        manifest["trimEndSec"] = te_val
+    if "segments" in payload:
+        raw_segs = payload.get("segments")
+        cleaned_segs: List[Dict[str, Any]] = []
+        if isinstance(raw_segs, list):
+            for idx, seg in enumerate(raw_segs):
+                if not isinstance(seg, dict):
+                    continue
+                try:
+                    s_v = max(0.0, float(seg.get("start", 0.0)))
+                    e_v = max(0.0, float(seg.get("end", 0.0)))
+                except (TypeError, ValueError):
+                    continue
+                if max_src_dur > 0.0:
+                    s_v = min(max_src_dur, s_v)
+                    e_v = min(max_src_dur, e_v)
+                if e_v - s_v >= 0.05:
+                    cleaned_segs.append({
+                        "id": str(seg.get("id") or f"seg_{idx + 1}"),
+                        "start": round(s_v, 3),
+                        "end": round(e_v, 3),
+                    })
+        manifest["segments"] = cleaned_segs
+        if cleaned_segs:
+            manifest["durationSec"] = round(sum(s["end"] - s["start"] for s in cleaned_segs), 2)
+        elif max_src_dur > 0.0 and manifest.get("trimEndSec") is not None:
+            t_in = float(manifest.get("trimStartSec") or 0.0)
+            t_out = float(manifest.get("trimEndSec") or max_src_dur)
+            manifest["durationSec"] = round(max(0.5, t_out - t_in), 2)
+    elif max_src_dur > 0.0 and (payload.get("trimStartSec") is not None or payload.get("trimEndSec") is not None):
+        if not (isinstance(manifest.get("segments"), list) and len(manifest["segments"]) > 0):
+            t_in = float(manifest.get("trimStartSec") or 0.0)
+            t_out = float(manifest.get("trimEndSec") or max_src_dur)
+            manifest["durationSec"] = round(max(0.5, t_out - t_in), 2)
+
     if payload.get("pacingMode") in ("raw", "normal", "tight"):
         manifest["pacingMode"] = payload["pacingMode"]
     if payload.get("playbackSpeed") is not None:
@@ -660,9 +803,10 @@ def _execute_reexport_job(
     cached_src = _find_cached_source_clip(clip_id, manifest, repo_root=repo_root)
     if not cached_src:
         raise FileNotFoundError(f"Cached source video missing for '{clip_id}'")
-    sync_assets_to_remotion()
+    sync_assets_to_remotion(repo_root=repo_root)
+    eff_remotion_job_dir = os.path.join(repo_root, "remotion", "public", "job")
 
-    # Non-destructive pacing / trim / speed transform for Remotion render
+    # Non-destructive pacing / trim / segments / speed transform for Remotion render
     paced_dest = os.path.join(tmp_clip_dir, f"{clip_id}_paced_export.mp4")
     render_src_path, paced_words, paced_dur = prepare_paced_clip_source(
         source_clip_path=cached_src,
@@ -672,12 +816,13 @@ def _execute_reexport_job(
         trim_end_sec=manifest.get("trimEndSec"),
         pacing_mode=str(manifest.get("pacingMode") or "normal"),
         playback_speed=float(manifest.get("playbackSpeed") or 1.0),
+        segments=manifest.get("segments"),
     )
 
     render_manifest = json.loads(json.dumps(manifest))
     target_video_name = f"{clip_id}_source.mp4"
-    dest_remotion_src = os.path.join(REMOTION_JOB_DIR, target_video_name)
-    os.makedirs(REMOTION_JOB_DIR, exist_ok=True)
+    dest_remotion_src = os.path.join(eff_remotion_job_dir, target_video_name)
+    os.makedirs(eff_remotion_job_dir, exist_ok=True)
     if os.path.abspath(render_src_path) != os.path.abspath(dest_remotion_src):
         shutil.copy2(render_src_path, dest_remotion_src)
     render_manifest["videoSrc"] = f"job/{target_video_name}"
@@ -699,7 +844,7 @@ def _execute_reexport_job(
         top_src, bot_src = preprocess_intermediate_panes(
             source_clip_path=render_src_path,
             facecam_crop=render_manifest.get("facecamCrop"),
-            dest_dir=REMOTION_JOB_DIR,
+            dest_dir=eff_remotion_job_dir,
             job_stem=clip_id,
             layout_preset=eff_layout,
             face_size_percent=int(render_manifest.get("faceSizePercent") or (30 if eff_layout == "split_30_70" else 50)),
@@ -854,6 +999,7 @@ class ReexportPayload(BaseModel):
     preEffect: Optional[Dict[str, Any]] = None
     trimStartSec: Optional[float] = None
     trimEndSec: Optional[float] = None
+    segments: Optional[List[Dict[str, Any]]] = None
     pacingMode: Optional[str] = None
     playbackSpeed: Optional[float] = None
     words: Optional[List[Dict[str, Any]]] = None
@@ -1258,12 +1404,16 @@ def create_app(
             "title": hook_tag,
             "mode": data.get("mode") or "stream_clip",
             "duration": float(data.get("durationSec", 30.0)),
+            "source_duration_sec": float(data.get("sourceDurationSec") or data.get("durationSec") or 30.0),
+            "pad_before_sec": float(data.get("padBeforeSec") or 0.0),
+            "pad_after_sec": float(data.get("padAfterSec") or 0.0),
             "fps": int(data.get("fps", 60)),
             "caption_style": caption_style,
             "layout_preset": layout_preset,
             "face_size_percent": int(data.get("faceSizePercent") or (30 if layout_preset == "split_30_70" else 50)),
             "trim_start_sec": float(data.get("trimStartSec") or 0.0),
             "trim_end_sec": float(data.get("trimEndSec") or data.get("durationSec") or 30.0),
+            "segments": data.get("segments") if isinstance(data.get("segments"), list) else [],
             "pacing_mode": data.get("pacingMode") or "normal",
             "playback_speed": float(data.get("playbackSpeed") or 1.0),
             "caption_route": data.get("captionRoute") or ("hinglish" if data.get("region") == "in" else "english"),
@@ -1403,6 +1553,158 @@ def create_app(
             media_type="image/png",
             headers={"Cache-Control": "no-store", "X-ClipHavoc-Placeholder": "true"},
         )
+
+    def _load_clip_manifest_safe(cid: str) -> Optional[Dict[str, Any]]:
+        if not cid:
+            return None
+        manifest_path = os.path.join(_shorts_dir(repo_root), f"{cid}.manifest.json")
+        if not os.path.isfile(manifest_path):
+            return None
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @application.get("/api/clips/{clip_id}/source")
+    def api_get_clip_source(clip_id: str, side: Optional[str] = Query(default=None)):
+        cid = _clean_id(clip_id)
+        if not cid:
+            raise HTTPException(status_code=404, detail="Clip not found")
+        side_norm = (side or "").strip().lower()
+        if side_norm and side_norm not in ("a", "b"):
+            raise HTTPException(status_code=400, detail="Invalid side parameter; expected 'a' or 'b'")
+
+        manifest = _load_clip_manifest_safe(cid)
+        src_path = _resolve_clip_source_video(cid, manifest=manifest, side=side_norm or None, repo_root=repo_root)
+        if not src_path:
+            raise HTTPException(status_code=404, detail=f"No playable source video found for '{cid}'")
+        return FileResponse(src_path, media_type="video/mp4")
+
+    @application.get("/api/clips/{clip_id}/filmstrip")
+    def api_get_clip_filmstrip(clip_id: str, count: int = Query(default=10)):
+        cid = _clean_id(clip_id)
+        eff_count = max(4, min(16, int(count)))
+        if not cid:
+            return {"ok": False, "durationSec": 0.0, "frames": []}
+
+        manifest = _load_clip_manifest_safe(cid)
+        src_path = _resolve_clip_source_video(cid, manifest=manifest, side="a", repo_root=repo_root)
+        if not src_path:
+            fallback_dur = float((manifest or {}).get("sourceDurationSec") or (manifest or {}).get("durationSec") or 0.0)
+            return {"ok": False, "durationSec": round(fallback_dur, 3), "frames": []}
+
+        try:
+            st = os.stat(src_path)
+            src_mtime = round(float(st.st_mtime), 3)
+            src_size = int(st.st_size)
+        except OSError:
+            return {"ok": False, "durationSec": 0.0, "frames": []}
+
+        filmstrip_dir = os.path.join(_tmp_dir(repo_root), cid, "filmstrip")
+        meta_path = os.path.join(filmstrip_dir, "meta.json")
+        real_src = os.path.realpath(src_path)
+
+        # Return cached thumbnails if source file & count match
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    cached = json.load(mf)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("source_path") == real_src
+                    and cached.get("mtime") == src_mtime
+                    and cached.get("size") == src_size
+                    and cached.get("count") == eff_count
+                    and isinstance(cached.get("frames"), list)
+                    and len(cached["frames"]) == eff_count
+                ):
+                    all_present = all(
+                        os.path.isfile(os.path.join(filmstrip_dir, f"frame_{idx:03d}.jpg"))
+                        and os.path.getsize(os.path.join(filmstrip_dir, f"frame_{idx:03d}.jpg")) > 0
+                        for idx in range(eff_count)
+                    )
+                    if all_present:
+                        return {
+                            "ok": True,
+                            "durationSec": float(cached.get("durationSec") or 0.0),
+                            "cached": True,
+                            "frames": cached["frames"],
+                        }
+            except Exception:
+                pass
+
+        try:
+            probe = probe_media(src_path)
+            dur = float(probe.get("duration") or 0.0)
+        except Exception:
+            dur = 0.0
+        if dur <= 0.0:
+            dur = float((manifest or {}).get("sourceDurationSec") or (manifest or {}).get("durationSec") or 1.0)
+        dur = max(0.1, dur)
+
+        os.makedirs(filmstrip_dir, exist_ok=True)
+        step = dur / float(eff_count)
+        frames: List[Dict[str, Any]] = []
+        mtime_tag = int(src_mtime)
+
+        for idx in range(eff_count):
+            t_sec = round(min(max(0.0, (idx + 0.5) * step), max(0.0, dur - 0.05)), 3)
+            fname = f"frame_{idx:03d}.jpg"
+            out_jpg = os.path.join(filmstrip_dir, fname)
+            cmd = [
+                FFMPEG_BIN, "-y", "-v", "error",
+                "-ss", f"{t_sec:.3f}",
+                "-i", src_path,
+                "-frames:v", "1",
+                "-vf", "scale=160:-2",
+                "-q:v", "5",
+                out_jpg,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if res.returncode != 0 or not os.path.isfile(out_jpg) or os.path.getsize(out_jpg) == 0:
+                fallback_cmd = [
+                    FFMPEG_BIN, "-y", "-v", "error",
+                    "-ss", "0.0",
+                    "-i", src_path,
+                    "-frames:v", "1",
+                    "-vf", "scale=160:-2",
+                    "-q:v", "5",
+                    out_jpg,
+                ]
+                subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=15)
+            if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 0:
+                frames.append({
+                    "time": t_sec,
+                    "url": f"/api/media/tmp/{cid}/filmstrip/{fname}?v={mtime_tag}",
+                })
+
+        # Prune extra frames if count decreased
+        for entry in os.listdir(filmstrip_dir):
+            if entry.startswith("frame_") and entry.endswith(".jpg"):
+                try:
+                    idx_num = int(entry[6:-4])
+                    if idx_num >= eff_count:
+                        os.remove(os.path.join(filmstrip_dir, entry))
+                except Exception:
+                    pass
+
+        meta_payload = {
+            "source_path": real_src,
+            "mtime": src_mtime,
+            "size": src_size,
+            "count": eff_count,
+            "durationSec": round(dur, 3),
+            "frames": frames,
+        }
+        _atomic_write_json(meta_path, meta_payload)
+        return {
+            "ok": len(frames) > 0,
+            "durationSec": round(dur, 3),
+            "cached": False,
+            "frames": frames,
+        }
 
     @application.patch("/api/clips/{clip_id}/draft")
     def api_patch_clip_draft(clip_id: str, payload: ReexportPayload):

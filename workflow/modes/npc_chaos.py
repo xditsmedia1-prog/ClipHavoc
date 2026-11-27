@@ -11,6 +11,7 @@ Targets no-commentary gameplay for funny NPC dialogue, arguments, and fights:
 import json
 import os
 import re
+import shutil
 import subprocess
 from typing import Any, Dict, List, Optional
 
@@ -47,10 +48,15 @@ from workflow.core.media_guard import (
 from workflow.media_utils import (
     FFMPEG_BIN,
     is_youtube_url,
+    probe_media,
 )
 from workflow.remotion_bridge import (
+    SLICE_PAD_SEC,
     build_clip_manifest,
+    compute_padded_slice_bounds,
+    compute_slice_padding_metadata,
     extract_preview_frame,
+    prepare_trimmed_render_props,
     render_still_review_sheet,
     render_with_remotion,
 )
@@ -177,6 +183,12 @@ def run_npc_chaos(
             skip_translit=direct_hinglish,
         )
 
+    try:
+        src_probe = probe_media(url_or_path if not is_yt else audio_path)
+        source_total_dur = float(src_probe.get("duration", 0.0) or 0.0)
+    except Exception:
+        source_total_dur = 0.0
+
     # 4. Audio DSP Epoch Analysis ('bang' sub-bass + vocal shout/screaming spikes)
     target_windows: List[Dict[str, Any]] = []
     if start is not None and end is not None:
@@ -257,74 +269,106 @@ def run_npc_chaos(
         os.makedirs(clip_tmp_dir, exist_ok=True)
         video_slice_path = os.path.join(clip_tmp_dir, "source_clip.mp4")
 
-        # 5. Precise HD Video Slicing into output/tmp/<clip_stem>/
+        # 5. Precise +/-15s Padded HD Video Slicing into output/tmp/<clip_stem>/
+        slice_start, slice_end = compute_padded_slice_bounds(
+            win_start=win_start,
+            win_end=win_end,
+            source_total_dur=source_total_dur,
+            pad_sec=SLICE_PAD_SEC,
+        )
         if is_yt:
-            print(f"[npc_chaos] Slicing gameplay #{clip_idx} from YouTube ({win_start:.1f}s to {win_end:.1f}s)...")
+            print(f"[npc_chaos] Slicing gameplay #{clip_idx} from YouTube ({slice_start:.1f}s to {slice_end:.1f}s, window {win_start:.1f}s-{win_end:.1f}s)...")
             download_youtube_video_slice_resilient(
                 url_or_path,
-                win_start,
-                win_end,
+                slice_start,
+                slice_end,
                 video_slice_path,
                 cookies_from_browser=cookies_from_browser,
                 temp_dir=clip_tmp_dir,
             )
         else:
-            print(f"[npc_chaos] Slicing local file #{clip_idx} via {encoder} ({win_start:.1f}s to {win_end:.1f}s)...")
-            slice_dur = max(1.0, win_end - win_start)
-            enc_args = get_encoder_video_args(encoder)
-            cmd = [
-                FFMPEG_BIN,
-                "-y",
-                "-ss",
-                str(win_start),
-                "-i",
-                url_or_path,
-                "-t",
-                str(slice_dur),
-                *enc_args,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-avoid_negative_ts",
-                "make_zero",
-                video_slice_path,
-            ]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if source_total_dur > 0 and slice_start <= 0.05 and abs(slice_end - source_total_dur) <= 0.25:
+                shutil.copy2(os.path.abspath(url_or_path), video_slice_path)
+            else:
+                print(f"[npc_chaos] Slicing local file #{clip_idx} via {encoder} ({slice_start:.1f}s to {slice_end:.1f}s, window {win_start:.1f}s-{win_end:.1f}s)...")
+                slice_dur = max(1.0, slice_end - slice_start)
+                enc_args = get_encoder_video_args(encoder)
+                cmd = [
+                    FFMPEG_BIN,
+                    "-y",
+                    "-ss",
+                    str(slice_start),
+                    "-i",
+                    url_or_path,
+                    "-t",
+                    str(slice_dur),
+                    *enc_args,
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-avoid_negative_ts",
+                    "make_zero",
+                    video_slice_path,
+                ]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         # 6. Frozen-Frame Safety Check
         if is_frozen_clip(video_slice_path):
             print(f"[npc_chaos:warning] Video slice #{clip_idx} detected as frozen.")
 
+        try:
+            slice_probe = probe_media(video_slice_path)
+            actual_slice_dur = float(slice_probe.get("duration") or 0.0)
+        except Exception:
+            actual_slice_dur = 0.0
+        if actual_slice_dur <= 0.0:
+            actual_slice_dur = max(1.0, slice_end - slice_start)
+
         # 7. Sample-Accurate GOP Keyframe Sync via PCM Cross-Correlation
         align_info = align_slice_by_pcm_correlation(
             master_audio_path=audio_path,
             slice_video_path=video_slice_path,
-            requested_start_sec=win_start,
+            requested_start_sec=slice_start,
         )
-        effective_start = align_info["real_start_sec"]
+        effective_slice_start = float(align_info["real_start_sec"])
         drift_sec = align_info["drift_sec"]
 
-        # 8. Sliced NPC Word Captions
+        pad_meta = compute_slice_padding_metadata(
+            win_start=win_start,
+            win_end=win_end,
+            slice_end=slice_end,
+            effective_slice_start=effective_slice_start,
+            source_dur=actual_slice_dur,
+        )
+        effective_start = round(effective_slice_start + pad_meta["padBeforeSec"], 3)
+
+        # 8. Sliced NPC Word Captions aligned to effective_slice_start across full padded slice
         sliced_words: List[Dict[str, Any]] = []
         if words:
             for w in words:
                 w_start = float(w.get("start", 0.0))
                 w_end = float(w.get("end", w_start + 0.25))
-                if effective_start <= w_start <= (effective_start + max(1.0, win_end - win_start)):
+                if (effective_slice_start - 0.05) <= w_start <= (effective_slice_start + actual_slice_dur):
                     txt = w.get("text") or w.get("word") or ""
+                    rel_s = max(0.0, round(w_start - effective_slice_start, 3))
+                    rel_e = max(round(rel_s + 0.05, 3), round(min(actual_slice_dur, w_end - effective_slice_start), 3))
                     sliced_words.append(
                         {
                             "text": txt,
-                            "start": max(0.0, round(w_start - effective_start, 3)),
-                            "end": max(0.05, round(w_end - effective_start, 3)),
+                            "start": rel_s,
+                            "end": rel_e,
                             "style": "scream" if any(p in txt for p in ["!", "?", "*"]) else "normal",
                         }
                     )
 
         effective_hook = hook_text
         if not effective_hook and sliced_words:
-            first_few = [w["text"] for w in sliced_words[:4]]
+            win_words = [
+                w for w in sliced_words
+                if (pad_meta["trimStartSec"] - 0.1) <= float(w.get("start", 0.0)) <= (pad_meta["trimEndSec"] + 0.1)
+            ] or sliced_words
+            first_few = [w["text"] for w in win_words[:4]]
             effective_hook = " ".join(first_few).upper()
 
         # 9. Pre-Effect Configuration (defaults to bw_zoom_freeze)
@@ -351,7 +395,7 @@ def run_npc_chaos(
         frame_jpg = extract_preview_frame(
             video_slice_path,
             os.path.join(clip_tmp_dir, "editor_frame.jpg"),
-            timestamp_sec=1.0,
+            timestamp_sec=pad_meta["padBeforeSec"] + 1.0,
         )
         clip_status = "exported" if eff_render else "draft"
 
@@ -373,6 +417,11 @@ def run_npc_chaos(
             mode="npc_chaos",
             face_size_percent=face_size_percent,
             status=clip_status,
+            trim_start_sec=pad_meta["trimStartSec"],
+            trim_end_sec=pad_meta["trimEndSec"],
+            source_duration_sec=pad_meta["sourceDurationSec"],
+            pad_before_sec=pad_meta["padBeforeSec"],
+            pad_after_sec=pad_meta["padAfterSec"],
             source_clip_path_meta=os.path.abspath(video_slice_path),
             source_frame_path=frame_jpg,
             skip_panes=eff_prepare_only,
@@ -385,21 +434,33 @@ def run_npc_chaos(
         # 11. Headless Render + Audio Mastering (-14 LUFS) if requested
         rendered_mp4: Optional[str] = None
         sheet_jpg: Optional[str] = None
+        render_props_path = manifest_path
+        render_words = manifest.get("words") or sliced_words
+        if eff_render or (review_sheet and not eff_prepare_only):
+            render_props_path, render_words = prepare_trimmed_render_props(
+                manifest=manifest,
+                manifest_path=manifest_path,
+                source_clip_path=video_slice_path,
+                clip_tmp_dir=clip_tmp_dir,
+                manifest_stem=manifest_stem,
+                repo_root=eff_repo_root,
+            )
+
         if eff_render:
             mp4_filename = f"{manifest_stem}.mp4" if clean_stem or len(target_windows) > 1 else "rendered_short.mp4"
             rendered_mp4 = os.path.join(output_dir, mp4_filename)
             raw_rendered = os.path.join(clip_tmp_dir, f"{manifest_stem}_remotion_raw.mp4")
             print(f"[npc_chaos] Triggering headless Remotion render: {rendered_mp4}...")
-            render_with_remotion(manifest_path, raw_rendered)
+            render_with_remotion(render_props_path, raw_rendered)
             master_and_remux(raw_rendered, rendered_mp4, target_lufs=-14.0)
             srt_path = os.path.splitext(rendered_mp4)[0] + ".srt"
-            export_srt(manifest.get("words") or sliced_words, srt_path)
+            export_srt(render_words, srt_path)
             print(f"[npc_chaos] Mastered render complete: {rendered_mp4} (SRT: {srt_path})")
 
         if review_sheet and not eff_prepare_only:
             sheet_filename = f"{manifest_stem}_sheet.jpg" if clean_stem or len(target_windows) > 1 else "review_sheet.jpg"
             sheet_jpg = os.path.join(output_dir, sheet_filename)
-            render_still_review_sheet(manifest_path, sheet_jpg, show_safe_zones=debug_safe_zones)
+            render_still_review_sheet(render_props_path, sheet_jpg, show_safe_zones=debug_safe_zones)
 
         prepared_clips.append(
             {

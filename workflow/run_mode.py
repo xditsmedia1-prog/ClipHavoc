@@ -391,6 +391,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
+        "--intent",
+        dest="intent",
+        type=str,
+        default="",
+        help="Natural-language intent prompt for moment selection (e.g. 'funny NPC banter').",
+    )
+
+    parser.add_argument(
         "--render",
         action="store_true",
         help="Trigger headless Remotion MP4 export after writing manifest.",
@@ -489,6 +497,7 @@ def main() -> int:
                 quality=args.quality,
                 prepare_only=eff_prepare_only,
                 count=eff_count,
+                intent_prompt=getattr(args, "intent", "") or "",
             )
 
         elif mode == "npc_chaos":
@@ -521,6 +530,7 @@ def main() -> int:
                 prepare_only=eff_prepare_only,
                 output_name=args.output_name,
                 count=eff_count,
+                intent_prompt=getattr(args, "intent", "") or "",
             )
 
         elif mode == "faceless_guide":

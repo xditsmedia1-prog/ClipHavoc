@@ -98,6 +98,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
   const [streamer, setStreamer] = useState<string>('');
   const [hookText, setHookText] = useState<string>('');
   const [gameBadge, setGameBadge] = useState<string>('');
+  const [intentPrompt, setIntentPrompt] = useState<string>('');
 
   // Draft-first & multi-clip count controls
   const [clipCount, setClipCount] = useState<number>(3);
@@ -235,6 +236,7 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
         streamer: streamer.trim() || undefined,
         hook_text: hookText.trim() || undefined,
         game_badge: gameBadge.trim() || undefined,
+        intent_prompt: intentPrompt.trim() || undefined,
         start: startSec ? Number(startSec) : undefined,
         end: endSec ? Number(endSec) : undefined,
         window_sec: windowSec ? Number(windowSec) : 35,
@@ -403,6 +405,22 @@ export const CreateClipsView: React.FC<CreateClipsViewProps> = ({
               </select>
             </div>
           </div>
+
+          {/* Intent Prompt — optional AI moment guidance */}
+          {mode !== 'comparison_split' && mode !== 'faceless_guide' && (
+            <div className="pt-3 border-t border-white/10">
+              <label className="block text-xs font-medium text-zinc-400 mb-1.5">
+                What moments should AI look for? <span className="text-zinc-500">(optional)</span>
+              </label>
+              <input
+                type="text"
+                value={intentPrompt}
+                onChange={(e) => setIntentPrompt(e.target.value)}
+                placeholder={'e.g. funny NPC banter, police chases, "12:30 ke paas", or "end mein"'}
+                className="w-full px-3 py-2 rounded-xl bg-dark-control border border-white/10 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-amber-500/60"
+              />
+            </div>
+          )}
 
           {mode === 'comparison_split' && (
             <div className="pt-3 border-t border-white/10 space-y-3">

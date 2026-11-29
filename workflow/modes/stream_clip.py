@@ -128,6 +128,7 @@ def run_stream_clip(
     no_sfx: bool = False,
     window_sec: float = 35.0,
     facecam_box: Optional[List[int]] = None,
+    intent_prompt: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Execute hardened audio-first stream clip pipeline with 5-layer Hinglish & temp isolation."""
@@ -352,6 +353,18 @@ def run_stream_clip(
     # Pre-resolve style preset once across multi-clip outputs
     style_config: Optional[Dict[str, Any]] = None
     eff_text_style: Optional[Dict[str, Any]] = None
+
+    # Compute viral scores for each selected window
+    try:
+        from workflow.core.moment_intel import compute_viral_score_and_features
+        for _tw in target_windows:
+            vs, sb, mf = compute_viral_score_and_features(_tw, words=words)
+            _tw["_viral_score"] = vs
+            _tw["_score_breakdown"] = sb
+            _tw["_moment_features"] = mf
+    except Exception as _vs_err:
+        print(f"[stream_clip] Viral scoring skipped: {_vs_err}")
+
     if style_name:
         style_config = load_preset(style_name)
         style_config.setdefault("layout", {})
@@ -573,6 +586,9 @@ def run_stream_clip(
             repo_root=eff_repo_root,
             caption_route=caption_route,
             detected_language=detected_language,
+            viral_score=sel_win.get("_viral_score"),
+            score_breakdown=sel_win.get("_score_breakdown"),
+            moment_features=sel_win.get("_moment_features"),
         )
         print(f"[stream_clip] Manifest ({clip_status}) written: {manifest_path}")
 

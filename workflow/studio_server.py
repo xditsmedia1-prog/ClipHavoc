@@ -969,6 +969,7 @@ class CreateJobPayload(BaseModel):
     render: bool = True
     review_sheet: bool = True
     output_name: Optional[str] = None
+    intent_prompt: Optional[str] = None
 
 
 class CreatorLayoutPayload(BaseModel):
@@ -1007,6 +1008,11 @@ class ReexportPayload(BaseModel):
     saveCreatorLayout: bool = False
     creatorName: Optional[str] = None
     reviewSheet: bool = False
+
+
+class RateClipPayload(BaseModel):
+    rating: int
+    tags: Optional[List[str]] = None
 
 
 class WatchlistUpdatePayload(BaseModel):
@@ -1435,6 +1441,9 @@ def create_app(
             "audio_qa": (meta.get("audio_qa") if isinstance(meta, dict) and meta.get("audio_qa") else None)
             or (data.get("audioQa") if isinstance(data.get("audioQa"), dict) else None),
             "game_badge": data.get("gameBadge", ""),
+            "viral_score": data.get("viralScore"),
+            "score_breakdown": data.get("scoreBreakdown"),
+            "user_rating": data.get("userRating"),
             "modified_at": iso_time,
             "modified_timestamp": mtime,
         }
@@ -1751,6 +1760,62 @@ def create_app(
             "job": job,
             "manifest": updated_manifest,
         }
+
+    # -----------------------------------------------------------------------
+    # 3A-bis. Clip Rating & Creator Preference Learning
+    # -----------------------------------------------------------------------
+    @application.post("/api/clips/{clip_id}/rate")
+    def api_rate_clip(clip_id: str, payload: RateClipPayload):
+        cid = _clean_id(clip_id)
+        if not cid:
+            raise HTTPException(status_code=400, detail="Invalid clip_id")
+        rating = max(1, min(5, int(payload.rating)))
+        shorts_dir = _shorts_dir(repo_root)
+        manifest_path = os.path.join(shorts_dir, f"{cid}.manifest.json")
+
+        # Read moment features from manifest (fallback to neutral defaults)
+        features: Dict[str, float] = {
+            "energy": 0.0, "shout": 0.0, "bang": 0.0,
+            "exclamation": 0.0, "heatmap": 0.0,
+            "speech_density": 0.0, "llm_score": 0.0,
+        }
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    mdata = json.load(f)
+                mf = mdata.get("momentFeatures")
+                if isinstance(mf, dict):
+                    for k in features:
+                        if k in mf:
+                            features[k] = float(mf[k])
+                # Persist userRating back into manifest
+                mdata["userRating"] = rating
+                _atomic_write_json(manifest_path, mdata)
+            except Exception:
+                pass
+
+        from workflow.core.preference_learner import PreferenceLearner
+        db_path = os.path.join(_tmp_dir(repo_root), "jobs.sqlite3")
+        learner = PreferenceLearner(db_path=db_path)
+        learner.rate_clip(cid, rating, features, tags=payload.tags)
+        summary = learner.get_summary()
+        return {"ok": True, "clip_id": cid, "rating": rating, "summary": summary}
+
+    @application.get("/api/preferences/summary")
+    def api_preferences_summary():
+        from workflow.core.preference_learner import PreferenceLearner
+        db_path = os.path.join(_tmp_dir(repo_root), "jobs.sqlite3")
+        learner = PreferenceLearner(db_path=db_path)
+        summary = learner.get_summary()
+        return {"ok": True, **summary}
+
+    @application.post("/api/preferences/reset")
+    def api_preferences_reset():
+        from workflow.core.preference_learner import PreferenceLearner
+        db_path = os.path.join(_tmp_dir(repo_root), "jobs.sqlite3")
+        learner = PreferenceLearner(db_path=db_path)
+        learner.reset_ratings()
+        return {"ok": True, "status": "reset"}
 
     # -----------------------------------------------------------------------
     # 3B. Multi-Game Live Streams Hub & VOD Auto-Watcher

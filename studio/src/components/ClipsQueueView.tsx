@@ -22,7 +22,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { bulkDeleteClips, getStorageSummary, purgeOrphanTemp } from '../api';
+import { bulkDeleteClips, getStorageSummary, purgeOrphanTemp, rateClip, getPreferenceSummary, resetPreferences, type PreferenceSummary } from '../api';
 import { ClipSummary, JobRecord, StorageSummary } from '../types';
 import CountUp from './CountUp';
 import SpotlightCard from './SpotlightCard';
@@ -192,6 +192,39 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
   const draftCount = clips.filter((c) => c.status === 'draft').length;
   const exportedCount = clips.filter((c) => c.status === 'exported').length;
 
+  const AiTasteChip: React.FC = () => {
+    const [pref, setPref] = React.useState<PreferenceSummary | null>(null);
+    React.useEffect(() => {
+      getPreferenceSummary().then((r) => setPref(r)).catch(() => {});
+    }, [clips]);
+    if (!pref) return null;
+    const label = pref.fitted
+      ? `AI Taste: Personalized (α=${pref.alpha.toFixed(2)})`
+      : `AI Taste: ${pref.ratings_count}/${pref.min_required} ratings`;
+    return (
+      <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+        <span className="px-2 py-0.5 rounded-full bg-white/5 border border-white/10">
+          {label}
+        </span>
+        {pref.fitted && (
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await resetPreferences();
+                const r = await getPreferenceSummary();
+                setPref(r);
+              } catch {}
+            }}
+            className="text-amber-400/70 hover:text-amber-300 underline"
+          >
+            Reset
+          </button>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="h-full overflow-y-auto p-6 pb-24 space-y-6 relative">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -228,6 +261,9 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* AI Taste Preference Chip */}
+      <AiTasteChip />
 
       {/* Storage Telemetry Cards */}
       {storage && (
@@ -614,6 +650,25 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
                         <span className="font-mono-numbers">{clip.id}</span>
                         <span>•</span>
                         <span>{clip.words_count} words</span>
+                        {typeof clip.viral_score === 'number' && (
+                          <>
+                            <span>•</span>
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 rounded-md font-bold text-[10px]"
+                              style={{
+                                background: clip.viral_score >= 70 ? '#22c55e22' : clip.viral_score >= 40 ? '#f59e0b22' : '#71717a22',
+                                color: clip.viral_score >= 70 ? '#4ade80' : clip.viral_score >= 40 ? '#fbbf24' : '#a1a1aa',
+                              }}
+                              title={
+                                clip.score_breakdown
+                                  ? `Hook: ${clip.score_breakdown.hook} | Engagement: ${clip.score_breakdown.engagement} | Value: ${clip.score_breakdown.value} | Shareability: ${clip.score_breakdown.shareability}`
+                                  : `Viral Score: ${clip.viral_score}`
+                              }
+                            >
+                              🔥 {clip.viral_score}
+                            </span>
+                          </>
+                        )}
                         {clip.audio_qa && (
                           <span
                             className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
@@ -628,6 +683,24 @@ export const ClipsQueueView: React.FC<ClipsQueueViewProps> = ({
                         )}
                       </div>
                     </div>
+                  </div>
+
+                  {/* Star Rating */}
+                  <div className="px-3.5 pb-1 flex items-center gap-0.5">
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <button
+                        key={star}
+                        type="button"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          try { await rateClip(clip.id, star); } catch {}
+                        }}
+                        className="text-zinc-600 hover:text-amber-400 transition text-sm leading-none"
+                        title={`Rate ${star}/5`}
+                      >
+                        {(clip.user_rating ?? 0) >= star ? '★' : '☆'}
+                      </button>
+                    ))}
                   </div>
 
                   <div className="p-3.5 pt-0 flex items-center gap-2">

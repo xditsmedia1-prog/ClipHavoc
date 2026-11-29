@@ -76,6 +76,7 @@ def run_npc_chaos(
     watermark: str = "CLIPHAVOC",
     hook_text: Optional[str] = None,
     glossary_dict: Optional[Dict[str, str]] = None,
+    intent_prompt: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Execute NPC Chaos pipeline targeting funny NPC dialogue/fights."""
@@ -250,6 +251,18 @@ def run_npc_chaos(
 
     style_config = None
     eff_text_style = None
+
+    # Compute viral scores for each selected window
+    try:
+        from workflow.core.moment_intel import compute_viral_score_and_features
+        for _tw in target_windows:
+            vs, sb, mf = compute_viral_score_and_features(_tw, words=words)
+            _tw["_viral_score"] = vs
+            _tw["_score_breakdown"] = sb
+            _tw["_moment_features"] = mf
+    except Exception as _vs_err:
+        print(f"[npc_chaos] Viral scoring skipped: {_vs_err}")
+
     if style_name:
         style_config = load_preset(style_name)
         style_config.setdefault("layout", {})
@@ -428,6 +441,9 @@ def run_npc_chaos(
             repo_root=eff_repo_root,
             caption_route=caption_route,
             detected_language=detected_language,
+            viral_score=sel_win.get("_viral_score"),
+            score_breakdown=sel_win.get("_score_breakdown"),
+            moment_features=sel_win.get("_moment_features"),
         )
         print(f"[npc_chaos] Manifest ({clip_status}) generated: {manifest_path}")
 

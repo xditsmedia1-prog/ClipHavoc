@@ -675,6 +675,10 @@ def build_clip_manifest(
     pad_before_sec: Optional[float] = None,
     pad_after_sec: Optional[float] = None,
     segments: Optional[List[Dict[str, Any]]] = None,
+    viral_score: Optional[int] = None,
+    score_breakdown: Optional[Dict[str, int]] = None,
+    moment_features: Optional[Dict[str, float]] = None,
+    user_rating: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Constructs the clip_manifest.json dictionary adhering strictly to the schema.
@@ -1185,6 +1189,14 @@ def build_clip_manifest(
     }
     if segments is not None:
         manifest["segments"] = segments
+    if viral_score is not None:
+        manifest["viralScore"] = viral_score
+    if score_breakdown is not None:
+        manifest["scoreBreakdown"] = score_breakdown
+    if moment_features is not None:
+        manifest["momentFeatures"] = moment_features
+    if user_rating is not None:
+        manifest["userRating"] = user_rating
 
     if output_manifest_path is None:
         output_manifest_path = os.path.join(eff_job_dir, "clip_manifest.json")

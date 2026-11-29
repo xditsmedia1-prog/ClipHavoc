@@ -391,6 +391,9 @@ def build_run_mode_command(
     if payload.get("pre_effect"):
         cmd.extend(["--pre-effect", str(payload["pre_effect"])])
 
+    if payload.get("intent_prompt"):
+        cmd.extend(["--intent", str(payload["intent_prompt"])])
+
     clip_count = int(payload.get("clip_count") or payload.get("count") or 3)
     clip_count = max(1, min(15, clip_count))
     cmd.extend(["--count", str(clip_count)])

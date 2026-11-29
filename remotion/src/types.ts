@@ -236,6 +236,17 @@ export const ClipManifestSchema = z.object({
       })
     )
     .optional(),
+  viralScore: z.number().min(0).max(99).optional(),
+  scoreBreakdown: z
+    .object({
+      hook: z.number().min(0).max(100),
+      engagement: z.number().min(0).max(100),
+      value: z.number().min(0).max(100),
+      shareability: z.number().min(0).max(100),
+    })
+    .optional(),
+  momentFeatures: z.record(z.string(), z.number()).optional(),
+  userRating: z.number().min(1).max(5).optional(),
   pacingMode: z.enum(['raw', 'normal', 'tight']).optional(),
   playbackSpeed: z.number().min(0.5).max(2.0).optional(),
   storyBeats: z.array(StoryBeatSchema).optional(),

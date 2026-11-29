@@ -394,3 +394,36 @@ export async function purgeOrphanTemp(): Promise<PurgeOrphansResponse> {
     method: 'POST',
   });
 }
+
+// ---------------------------------------------------------------------------
+// Preference Learning & Clip Rating
+// ---------------------------------------------------------------------------
+
+export interface PreferenceSummary {
+  ratings_count: number;
+  min_required: number;
+  fitted: boolean;
+  alpha: number;
+  weights: Record<string, number>;
+  default_weights: Record<string, number>;
+}
+
+export async function rateClip(
+  clipId: string,
+  rating: number,
+  tags?: string[]
+): Promise<{ ok: boolean; clip_id: string; rating: number; summary: PreferenceSummary }> {
+  return jsonFetch(`${API_BASE}/clips/${encodeURIComponent(clipId)}/rate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rating, tags }),
+  });
+}
+
+export async function getPreferenceSummary(): Promise<{ ok: boolean } & PreferenceSummary> {
+  return jsonFetch(`${API_BASE}/preferences/summary`);
+}
+
+export async function resetPreferences(): Promise<{ ok: boolean; status: string }> {
+  return jsonFetch(`${API_BASE}/preferences/reset`, { method: 'POST' });
+}

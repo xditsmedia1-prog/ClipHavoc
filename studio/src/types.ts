@@ -176,6 +176,9 @@ export interface ClipSummary {
   unreferenced_raw_mb?: number;
   audio_qa: AudioQA | null;
   game_badge: string;
+  viral_score?: number | null;
+  score_breakdown?: { hook: number; engagement: number; value: number; shareability: number } | null;
+  user_rating?: number | null;
   modified_at: string;
   modified_timestamp: number;
 }
@@ -231,6 +234,10 @@ export interface ClipManifest {
     bottomSrc?: string;
     audioSource?: string;
   } | null;
+  viralScore?: number | null;
+  scoreBreakdown?: { hook: number; engagement: number; value: number; shareability: number } | null;
+  momentFeatures?: Record<string, number> | null;
+  userRating?: number | null;
   styleConfig?: {
     name?: string;
     caption_style?: string;
@@ -302,6 +309,7 @@ export interface CreateJobPayload {
   no_sfx?: boolean;
   render?: boolean;
   review_sheet?: boolean;
+  intent_prompt?: string;
 }
 
 export interface StudioSettingsResponse {

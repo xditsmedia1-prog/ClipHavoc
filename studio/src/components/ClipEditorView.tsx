@@ -24,6 +24,7 @@ import {
   getClipFrameUrl,
   getClipSourceUrl,
   patchClipDraft,
+  rateClip,
   reexportClip,
   saveCreatorLayout,
 } from '../api';
@@ -1042,6 +1043,44 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
                 ? `AUTO · ${(manifest?.detectedLanguage || validSummary?.detected_language || 'NATIVE').toUpperCase()}`
                 : 'AUTO · EN'}
             </span>
+
+            {/* Viral Score Badge */}
+            {typeof manifest?.viralScore === 'number' && (
+              <span
+                className="px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1"
+                style={{
+                  background: manifest.viralScore >= 70 ? '#22c55e22' : manifest.viralScore >= 40 ? '#f59e0b22' : '#71717a22',
+                  color: manifest.viralScore >= 70 ? '#4ade80' : manifest.viralScore >= 40 ? '#fbbf24' : '#a1a1aa',
+                  borderColor: manifest.viralScore >= 70 ? '#22c55e40' : manifest.viralScore >= 40 ? '#f59e0b40' : '#71717a40',
+                }}
+                title={
+                  manifest.scoreBreakdown
+                    ? `Hook: ${manifest.scoreBreakdown.hook} | Engagement: ${manifest.scoreBreakdown.engagement} | Value: ${manifest.scoreBreakdown.value} | Shareability: ${manifest.scoreBreakdown.shareability}`
+                    : `Viral Score: ${manifest.viralScore}`
+                }
+              >
+                🔥 {manifest.viralScore}
+              </span>
+            )}
+
+            {/* Star Rating */}
+            {validSummary && (
+              <span className="flex items-center gap-0.5">
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={async () => {
+                      try { await rateClip(validSummary.id, star); } catch {}
+                    }}
+                    className="text-zinc-600 hover:text-amber-400 transition text-sm leading-none"
+                    title={`Rate ${star}/5`}
+                  >
+                    {(manifest?.userRating ?? 0) >= star ? '★' : '☆'}
+                  </button>
+                ))}
+              </span>
+            )}
 
             {/* Settle / Autosave Status Indicator */}
             <span className="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-white/5 border border-white/10 text-zinc-300 flex items-center gap-1.5">

@@ -455,6 +455,7 @@ def complete_json(
 def rank_candidates_bidirectional(
     candidates: List[Dict[str, Any]],
     task_prompt: str = "Rank moments by viral hook strength, pacing, and retention.",
+    intent_guidance: str = "",
 ) -> List[Dict[str, Any]]:
     """
     Evaluate finalist clips in forward order, then reversed order, and average
@@ -467,6 +468,8 @@ def rank_candidates_bidirectional(
             c["avg_rank"] = 1.0
             c["forward_rank"] = 1
             c["reverse_rank"] = 1
+            c["signal_rank"] = 1
+            c["anchored_rank"] = 1.0
         return candidates
 
     # Ensure every candidate has an explicit identifier
@@ -560,12 +563,20 @@ Return JSON:
         c["reverse_rank"] = r_rev
         c["avg_rank"] = round((r_fwd + r_rev) / 2.0, 2)
 
-    # Sort ascending by average rank (lower rank number = better)
-    enriched.sort(key=lambda x: (x["avg_rank"], -float(x.get("score", 0.0))))
+    # 4. Anchored Ranking: blend pre-LLM signal_rank with LLM avg_rank
+    # Sort by pre-LLM composite score descending to get signal_rank (1..N).
+    signal_sorted = sorted(enriched, key=lambda x: -float(x.get("score", 0.0)))
+    for rank_idx, c in enumerate(signal_sorted, start=1):
+        c["signal_rank"] = rank_idx
+    for c in enriched:
+        c["anchored_rank"] = round(0.60 * c["signal_rank"] + 0.40 * c["avg_rank"], 3)
+
+    # Sort ascending by anchored_rank, then avg_rank, then -score for determinism.
+    enriched.sort(key=lambda x: (x["anchored_rank"], x["avg_rank"], -float(x.get("score", 0.0))))
 
     print(
-        f"[llm_router:rank_bidirectional] Bi-directional ranking complete for {n} candidates. "
-        f"Top pick: {enriched[0]['id']} (avg_rank: {enriched[0]['avg_rank']})"
+        f"[llm_router:rank_bidirectional] Anchored ranking complete for {n} candidates. "
+        f"Top pick: {enriched[0]['id']} (anchored_rank: {enriched[0]['anchored_rank']}, avg_rank: {enriched[0]['avg_rank']})"
     )
     return enriched
 

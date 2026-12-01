@@ -35,6 +35,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
   const [clearKeys, setClearKeys] = useState<Record<string, boolean>>({});
   const [ollamaUrl, setOllamaUrl] = useState('http://127.0.0.1:11434');
   const [ollamaModel, setOllamaModel] = useState('llama3.1');
+  const [directorModel, setDirectorModel] = useState('gemini-3.5-flash-lite');
 
   useEffect(() => {
     if (!isOpen) return;
@@ -59,6 +60,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
         setYoutubeKey('');
         setOllamaUrl(res.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434');
         setOllamaModel(res.env.OLLAMA_MODEL || 'llama3.1');
+        setDirectorModel(res.env.DIRECTOR_MODEL || 'gemini-3.5-flash-lite');
       })
       .catch((e) => setErrMsg(e?.message || 'Failed loading settings'))
       .finally(() => setLoading(false));
@@ -115,6 +117,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
         default_llm_provider: llmProvider,
         OLLAMA_BASE_URL: ollamaUrl,
         OLLAMA_MODEL: ollamaModel,
+        DIRECTOR_MODEL: directorModel,
       };
       if (geminiKey.trim()) payload.GEMINI_API_KEY = geminiKey.trim();
       if (groqKey.trim()) payload.GROQ_API_KEY = groqKey.trim();
@@ -285,6 +288,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, o
                     className="flex-1 px-2.5 py-2 rounded-xl bg-dark-control border border-white/10 text-white"
                   />
                 </div>
+              </div>
+              <div>
+                <label className="block text-zinc-400 mb-1">Gemini Model (DIRECTOR_MODEL)</label>
+                <select
+                  value={directorModel}
+                  onChange={(e) => setDirectorModel(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-dark-control border border-white/10 text-white"
+                >
+                  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Default)</option>
+                  <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                  <option value="gemini-flash-latest">gemini-flash-latest</option>
+                  {directorModel &&
+                    !['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'].includes(directorModel) && (
+                      <option value={directorModel}>{directorModel}</option>
+                    )}
+                </select>
               </div>
             </div>
           </section>

@@ -1776,6 +1776,58 @@ class TestE2ECoordination(unittest.TestCase):
         for key in ("energy", "shout", "bang", "exclamation", "heatmap", "speech_density", "llm_score"):
             self.assertIn(key, mf)
 
+    def test_34_gemini_default_and_provider_cooldown(self):
+        """Default Gemini model is gemini-3.5-flash-lite and 503/429/timeout cools down for 180s."""
+        import socket
+        import time
+        import urllib.error
+
+        self.assertEqual(llm_router.DEFAULT_MODELS["director"], "gemini-3.5-flash-lite")
+        self.assertEqual(llm_router.DEFAULT_MODELS["fast_json"], "gemini-3.5-flash-lite")
+        self.assertEqual(llm_router.DEFAULT_MODELS["vision"], "gemini-3.5-flash-lite")
+        self.assertIn("gemini-3.5-flash-lite", llm_router._STABLE_GEMINI_MODELS)
+        self.assertIn("gemini-3.8-flash", llm_router._STABLE_GEMINI_MODELS)
+
+        try:
+            llm_router._PROVIDER_COOLDOWN_UNTIL.clear()
+            with tempfile.TemporaryDirectory() as td:
+                iso = _make_iso_repo(td)
+                with open(os.path.join(iso, "profiles", "studio_settings.json"), "w", encoding="utf-8") as sf:
+                    json.dump({"default_llm_provider": "auto"}, sf)
+
+                err_503 = urllib.error.HTTPError(
+                    url="https://generativelanguage.googleapis.com",
+                    code=503,
+                    msg="Service Unavailable",
+                    hdrs=None,
+                    fp=None,
+                )
+                with (
+                    patch.dict(os.environ, {"GEMINI_API_KEY": "gem_k", "GROQ_API_KEY": "groq_k"}, clear=False),
+                    patch.object(llm_router, "_REPO_ROOT", iso),
+                    patch.object(llm_router, "_call_gemini", side_effect=err_503) as m_gem,
+                    patch.object(llm_router, "_call_groq", return_value=("FROM_GROQ", 4, 4)) as m_groq,
+                ):
+                    out1 = llm_router.complete("chunk 1")
+                    self.assertEqual(out1, "FROM_GROQ")
+                    self.assertEqual(m_gem.call_count, 1)
+                    self.assertIn("gemini", llm_router._PROVIDER_COOLDOWN_UNTIL)
+                    self.assertGreater(llm_router._PROVIDER_COOLDOWN_UNTIL["gemini"], time.time() + 150.0)
+
+                    # Subsequent chunk skips Gemini in 0ms without calling _call_gemini again
+                    out2 = llm_router.complete("chunk 2")
+                    self.assertEqual(out2, "FROM_GROQ")
+                    self.assertEqual(m_gem.call_count, 1)
+                    self.assertEqual(m_groq.call_count, 2)
+
+                # Verify 429 and socket.timeout classification
+                err_429 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", None, None)
+                self.assertTrue(llm_router._is_transient_cooldown_error(err_429))
+                self.assertTrue(llm_router._is_transient_cooldown_error(socket.timeout("timed out")))
+                self.assertFalse(llm_router._is_transient_cooldown_error(ValueError("bad prompt")))
+        finally:
+            llm_router._PROVIDER_COOLDOWN_UNTIL.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

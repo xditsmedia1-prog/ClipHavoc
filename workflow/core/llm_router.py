@@ -14,6 +14,7 @@ import sys
 import json
 import logging
 import re
+import socket
 
 logger = logging.getLogger(__name__)
 import time
@@ -30,13 +31,63 @@ dotenv.load_dotenv(os.path.join(_REPO_ROOT, ".env"))
 
 # Model defaults by task
 DEFAULT_MODELS = {
-    "director": os.getenv("DIRECTOR_MODEL", "gemini-2.5-flash"),
-    "fast_json": os.getenv("FAST_JSON_MODEL", "gemini-2.5-flash"),
-    "vision": os.getenv("VISION_MODEL", "gemini-2.5-flash"),
+    "director": os.getenv("DIRECTOR_MODEL", "gemini-3.5-flash-lite"),
+    "fast_json": os.getenv("FAST_JSON_MODEL", "gemini-3.5-flash-lite"),
+    "vision": os.getenv("VISION_MODEL", "gemini-3.5-flash-lite"),
     "fallback": os.getenv("FALLBACK_MODEL", "llama3.1"),
 }
 
-_STABLE_GEMINI_MODELS = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash")
+_STABLE_GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-flash-latest")
+
+# Fast circuit-breaker cooldown tracker for providers hitting 503/429/timeouts
+_PROVIDER_COOLDOWN_UNTIL: Dict[str, float] = {}
+_PROVIDER_COOLDOWN_SEC = 180.0
+
+
+def _is_transient_cooldown_error(exc: Exception) -> bool:
+    """Return True if exc is an HTTP 503, HTTP 429, or socket/read timeout."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if status_code in (429, 503):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "503",
+            "service unavailable",
+            "overloaded",
+            "429",
+            "too many requests",
+            "rate limit",
+            "resource_exhausted",
+            "timed out",
+            "timeout",
+        )
+    )
+
+
+def _is_provider_on_cooldown(provider: str, now: Optional[float] = None) -> bool:
+    """Return True if provider is currently within its cooldown window."""
+    until = _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0)
+    cur = time.time() if now is None else now
+    if until > cur:
+        return True
+    if provider in _PROVIDER_COOLDOWN_UNTIL:
+        _PROVIDER_COOLDOWN_UNTIL.pop(provider, None)
+    return False
+
+
+def _mark_provider_cooldown(provider: str, duration_sec: float = _PROVIDER_COOLDOWN_SEC) -> None:
+    """Put provider on cooldown for duration_sec seconds."""
+    _PROVIDER_COOLDOWN_UNTIL[provider] = time.time() + max(0.0, float(duration_sec))
 
 
 def _load_preferred_llm_provider() -> str:
@@ -340,6 +391,11 @@ def complete(
     errors: List[str] = []
 
     for provider in provider_order:
+        if _is_provider_on_cooldown(provider):
+            remaining = int(max(1.0, _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0) - time.time()))
+            errors.append(f"{provider}: cooldown ({remaining}s)")
+            continue
+
         if provider == "gemini":
             gemini_key = os.getenv("GEMINI_API_KEY")
             if not gemini_key:
@@ -356,6 +412,8 @@ def complete(
                 _log_usage("gemini", target_model, p_tok, c_tok)
                 return text
             except Exception as e:
+                if _is_transient_cooldown_error(e):
+                    _mark_provider_cooldown("gemini")
                 errors.append(f"gemini({target_model}): {e}")
                 print(f"[llm_router:warning] Gemini call failed ({e}); failing over to next provider...")
 
@@ -376,6 +434,8 @@ def complete(
                 _log_usage("groq", groq_m, p_tok, c_tok)
                 return text
             except Exception as e:
+                if _is_transient_cooldown_error(e):
+                    _mark_provider_cooldown("groq")
                 errors.append(f"groq: {e}")
                 print(f"[llm_router:warning] Groq call failed ({e}); failing over to next provider...")
 
@@ -400,6 +460,8 @@ def complete(
                 _log_usage("openai", oai_m, p_tok, c_tok)
                 return text
             except Exception as e:
+                if _is_transient_cooldown_error(e):
+                    _mark_provider_cooldown("openai")
                 errors.append(f"openai: {e}")
                 print(f"[llm_router:warning] OpenAI call failed ({e}); failing over to next provider...")
 
@@ -417,6 +479,8 @@ def complete(
                 _log_usage("ollama", ollama_m, p_tok, c_tok)
                 return text
             except Exception as e:
+                if _is_transient_cooldown_error(e):
+                    _mark_provider_cooldown("ollama")
                 errors.append(f"ollama: {e}")
 
     raise RuntimeError(f"All LLM providers failed. Errors: {'; '.join(errors)}")

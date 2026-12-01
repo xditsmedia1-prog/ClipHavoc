@@ -1,0 +1,10 @@
+{
+  "default_cookie_browser": "none",
+  "words_to_avoid": "",
+  "default_tts_engine": "qwen3",
+  "default_voice_ref": "assets/voices/narrator.wav",
+  "default_voice_ref_text": "assets/voices/narrator.txt",
+  "default_qwen_model": "1.7b",
+  "default_llm_provider": "auto",
+  "cliphavoc_hinglish_model": ""
+}

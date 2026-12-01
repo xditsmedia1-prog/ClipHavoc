@@ -575,7 +575,7 @@ def compute_health_snapshot(repo_root: str = _REPO_ROOT, refresh: bool = False) 
     settings = _load_studio_settings(repo_root)
     pref_llm = str(settings.get("default_llm_provider") or "auto").lower()
 
-    gemini_model = env_vals.get("DIRECTOR_MODEL") or os.getenv("DIRECTOR_MODEL") or "gemini-2.5-flash"
+    gemini_model = env_vals.get("DIRECTOR_MODEL") or os.getenv("DIRECTOR_MODEL") or "gemini-3.5-flash-lite"
     groq_model = env_vals.get("GROQ_MODEL") or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
     openai_model = env_vals.get("OPENAI_MODEL") or os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
     ollama_model = env_vals.get("OLLAMA_MODEL") or os.getenv("OLLAMA_MODEL") or "llama3.1"
